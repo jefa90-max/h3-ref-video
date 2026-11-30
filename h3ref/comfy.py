@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from . import config, http, rh
+from . import config, control, http, rh
 from .i18n import message
 
 SAVE, PROMPT, DURATION, LENGTH, SIZE, SAMPLER, STEPS, SEED, CLIP = "92", "138", "132", "131", "136", "123", "124", "129", "128"
@@ -447,8 +447,11 @@ def submit_with_retry(
     record_submission=None,
     base_url: str | None = None,
     api_key: str | None = None,
+    should_pause=None,
 ) -> str:
     """Submit prompt to ComfyUI; never auto-retry ambiguous network failures."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
+    control.check_pause(should_pause=checker)
     if record_submission:
         record_submission(True)
     try:
@@ -991,10 +994,19 @@ class ComfyNodePool:
         with self._cond:
             self._cond.notify_all()
 
-    def acquire(self, *, exclude: set[str] | None = None, abort: threading.Event | None = None) -> str:
+    def acquire(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        abort: threading.Event | None = None,
+        should_pause=None,
+    ) -> str:
+        checker = should_pause if should_pause is not None else control.active_pause_checker()
         excluded = set(exclude or ())
         with self._cond:
             while True:
+                if checker is not None and checker():
+                    raise control.JobPaused()
                 if abort is not None and abort.is_set():
                     raise DispatchAbortedError("Segment dispatch aborted")
                 candidates = [u for u in self._order if u not in self._unhealthy and u not in excluded]
@@ -1007,7 +1019,7 @@ class ComfyNodePool:
                         self._busy.add(cand)
                         self._rr_index = (self._rr_index + offset + 1) % max(1, n)
                         return cand
-                self._cond.wait(timeout=0.5 if abort is not None else None)
+                self._cond.wait(timeout=0.5 if (abort is not None or checker is not None) else None)
 
     def release(self, base_url: str) -> None:
         if not base_url:

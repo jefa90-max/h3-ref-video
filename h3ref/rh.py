@@ -10,7 +10,7 @@ import json
 import time
 from pathlib import Path
 
-from . import config, http
+from . import config, control, http
 from .i18n import message
 
 # nodes of the workflow we fill in, and their types (checked when the graph is loaded)
@@ -115,10 +115,12 @@ def submit(g: dict) -> str:
     return str(task)
 
 
-def submit_with_retry(g: dict, log, *, record_submission=None) -> str:
+def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None) -> str:
     """Retry only explicit capacity rejections; never retry an ambiguous network failure."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     rejections = {421: 0, 415: 0}
     while True:
+        control.check_pause(should_pause=checker)
         if record_submission:
             record_submission(True)
         try:
@@ -134,7 +136,7 @@ def submit_with_retry(g: dict, log, *, record_submission=None) -> str:
                 log(detail)
                 raise SubmissionRejected(detail) from exc
             log(message("submission_retry", attempt=attempt, limit=limit, seconds=60, reason=exc))
-            time.sleep(60)
+            control.sleep_interruptible(60, should_pause=checker, step=1.0, sleep=time.sleep)
         except RuntimeError as exc:
             if isinstance(exc, SubmissionRejected) and record_submission:
                 record_submission(False)

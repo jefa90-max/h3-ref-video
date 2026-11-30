@@ -20,11 +20,11 @@ import stat
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import check, comfy, config, frames, http, media, preflight, rewrite, rh, staging
+from . import check, comfy, config, control, frames, http, media, preflight, rewrite, rh, staging
 from .i18n import message
 from .preflight import (
     DIALOGUE_RATE_CONFIG, FilmValidationError, check_dialogue_budget, escape_markdown_cell,
@@ -387,13 +387,25 @@ def saved_compositions(records: dict, *, reference_versions: dict[str, str]) -> 
             and rec['composition_reference_version'] == reference_versions.get(key)}
 
 
+def _prefer_error(current: BaseException | None, incoming: BaseException) -> BaseException | None:
+    if isinstance(incoming, (CancelledError, comfy.DispatchAbortedError)):
+        return current
+    if current is None or (isinstance(current, control.JobPaused) and not isinstance(incoming, control.JobPaused)):
+        return incoming
+    return current
+
+
 def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_tasks: bool = False,
-                 optimize_storyboard: bool = True):
+                 optimize_storyboard: bool = True, should_pause=None, drain_only: bool = False):
     """Plan in shot order, save before dispatch, and collect every independent drawing."""
     (job.dir / "frames").mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     wanted = [(i, p['shot']) for i, seg in enumerate(segs) for p in pics[i] if p['kind'] == 'frame']
-    versions = frame_reference_versions(film, segs, job.state['frames'])
-    effective = saved_compositions(job.state['frames'], reference_versions=versions)
+    wanted_set = set(wanted)
+    with job.lock:
+        frames_snapshot = copy.deepcopy(job.state['frames'])
+    versions = frame_reference_versions(film, segs, frames_snapshot)
+    effective = saved_compositions(frames_snapshot, reference_versions=versions)
     changing = staging.changing_wearables(film)
     known_scenes, locked_looks, previous, previous_key = {}, {}, None, None
 
@@ -404,30 +416,62 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
 
     def draw(key, text, references, task):
         out = job.dir / 'frames' / f'{key}.png'
+        if not task and (drain_only or (pause_check is not None and pause_check())):
+            return
         try:
-            cny = frames.draw(text, references, film['aspect'], out, record=lambda **k: job.put('frames', key, **k), task=task)
+            with control.admission_scope(pause_check if not task else None):
+                cny = frames.draw(text, references, film['aspect'], out, record=lambda **k: job.put('frames', key, **k), task=task)
             if not out.is_file():
                 raise RuntimeError(message('frame_output_missing', path=out))
             job.put('frames', key, file=str(out), cny=cny, error=None, moderation_error=None)
             job.log('frame', key, f'¥{cny:.3f}')
+        except control.JobPaused:
+            return
         except Exception as exc:
             failure(key, exc)
 
     futures = []
+    scheduled_keys: set[str] = set()
+    paused = False
     with ThreadPoolExecutor(4) as pool:
+        # Pass 1: schedule all pre-existing accepted tasks before admitting fresh shots so Pause never strands paid work.
+        for i, segment in enumerate(segs):
+            for j, shot in enumerate(segment['shots']):
+                if (i, j) not in wanted_set:
+                    continue
+                key = _frame_key(i, j)
+                rec = frames_snapshot.get(key) or {}
+                out = job.dir / 'frames' / f'{key}.png'
+                if not rec.get('task') or rec.get('task_failed') or rec.get('moderation_error'):
+                    continue
+                if out.exists() and not frames.task_pending(rec):
+                    continue
+                if (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec)):
+                    continue
+                who = [c for c in film.get('cast') or [] if in_shots(c, [shot])]
+                references = rec.get('reference_paths', frame_reference_paths(film, shot, rec))
+                text = rec.get('prompt') or frames.prompt(film, shot, who, bool(film.get('board')), rec.get('composition'))
+                scheduled_keys.add(key)
+                futures.append(pool.submit(draw, key, text, references, rec.get('task')))
+
+        # Pass 2: walk shots in order against frames_snapshot for continuity, skipping scheduled_keys.
         for i, segment in enumerate(segs):
             for j, shot in enumerate(segment['shots']):
                 key = _frame_key(i, j)
-                rec = job.state['frames'].get(key) or {}
+                rec = frames_snapshot.get(key) or {}
                 saved = effective.get(key)
                 composition = staging.scope_wearable_look(saved, film, shot, changing)
                 out = job.dir / 'frames' / f'{key}.png'
-                skip = ((i, j) not in wanted or (out.exists() and not frames.task_pending(rec))
+                skip = (key in scheduled_keys or (i, j) not in wanted_set or (out.exists() and not frames.task_pending(rec))
                         or ((rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec))))
                 if not skip:
+                    if drain_only or paused or (pause_check is not None and pause_check()):
+                        paused = True
+                        break
                     who = [c for c in film.get('cast') or [] if in_shots(c, [shot])]
                     references = frame_reference_paths(film, shot, rec)
                     try:
+                        control.check_pause(job.dir, should_pause=pause_check)
                         if rec.get('submission_unknown') and not rec.get('task'):
                             raise RuntimeError(message('frame_submission_unknown', path=job.file))
                         if rec.get('task'):
@@ -448,12 +492,13 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                         else:
                             job.log('staging plan', key, 'source', previous_key)
                             try:
-                                planned = frames.describe_composition(
-                                    film, shot,
-                                    previous_composition=copy.deepcopy(previous),
-                                    known_scenes=copy.deepcopy(known_scenes),
-                                    locked_looks=dict(locked_looks),
-                                )
+                                with control.admission_scope(pause_check):
+                                    planned = frames.describe_composition(
+                                        film, shot,
+                                        previous_composition=copy.deepcopy(previous),
+                                        known_scenes=copy.deepcopy(known_scenes),
+                                        locked_looks=dict(locked_looks),
+                                    )
                                 composition = staging.validate_composition(planned, film, shot, known_scenes)
                                 composition = staging.scope_wearable_look(composition, film, shot, changing)
                                 if composition.get('version') == 3:
@@ -470,7 +515,11 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                                 job.log('staging fallback', key, message('frame_composition_fallback', frame_key=key, detail=str(exc)))
                                 text = frames.prompt(film, shot, who, bool(film.get('board')), None)
                                 job.put('frames', key, composition=None, prompt=text, reference_paths=references)
+                        control.check_pause(job.dir, should_pause=pause_check)
                         futures.append(pool.submit(draw, key, text, references, rec.get('task')))
+                    except control.JobPaused:
+                        paused = True
+                        break
                     except Exception as exc:
                         if isinstance(exc, http.HTTPResponseError) and exc.status_code in frames.FATAL_COMPOSITION_STATUSES and not rec.get('task') and not rec.get('submission_unknown'):
                             for future in futures:
@@ -510,12 +559,28 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                             if ch.get('name') and ch.get('locked_look'):
                                 locked_looks.setdefault(ch['name'], ch['locked_look'])
                     previous, previous_key = composition, key
+            if paused:
+                break
         for future in futures:
             future.result()
+    incomplete = [
+        _frame_key(i, j) for i, j in wanted
+        if not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
+        or frames.task_pending(job.state['frames'].get(_frame_key(i, j), {}))
+    ]
+    if (paused or (pause_check is not None and pause_check())) and incomplete:
+        raise control.JobPaused(control_path=control.control_file(job.dir))
+    if drain_only and any(
+        not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
+        and not job.state['frames'].get(_frame_key(i, j), {}).get('error')
+        and not job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
+        for i, j in wanted
+    ):
+        raise control.JobPaused(control_path=control.control_file(job.dir))
     failures = [_frame_key(i, j) for i, j in wanted
-                if job.state['frames'].get(_frame_key(i,j), {}).get('error')
-                or job.state['frames'].get(_frame_key(i,j), {}).get('moderation_error')
-                or not (job.dir / 'frames' / f'{_frame_key(i,j)}.png').is_file()]
+                if job.state['frames'].get(_frame_key(i, j), {}).get('error')
+                or job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
+                or not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()]
     job.state['frame_failures'] = failures
     job.save()
     return failures
@@ -553,8 +618,9 @@ def frozen_segment(record: dict) -> bool:
                 or (record.get('file') and record.get('cny') is not None))
 
 
-def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
+def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict, *, should_pause=None):
     (job.dir / 'prompts').mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     compositions = saved_compositions(job.state['frames'], reference_versions=frame_reference_versions(film, segs, job.state['frames']))
 
     def one(seg):
@@ -582,8 +648,12 @@ def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
                     job.state['segs'][str(i)].pop('unapplied_edit', None)
                     job.save()
             return
+        control.check_pause(job.dir, should_pause=pause_check)
         try:
-            h3 = rewrite.rewrite(zh, len(pics[i]), seg['seconds'], film['aspect'])
+            with control.admission_scope(pause_check):
+                h3 = rewrite.rewrite(zh, len(pics[i]), seg['seconds'], film['aspect'])
+        except control.JobPaused:
+            raise
         except Exception as exc:
             (job.dir / 'prompts' / f'seg{i + 1}.zh.txt').write_text(zh, encoding='utf-8')
             (job.dir / 'prompts' / f'seg{i + 1}.h3.txt').unlink(missing_ok=True)
@@ -607,12 +677,29 @@ def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
             abort.set()
             raise
     pool = ThreadPoolExecutor(3)
+    first_error: BaseException | None = None
     try:
         futures = [pool.submit(run_one, seg) for seg in segs]
         for future in futures:
-            future.result()
+            try:
+                future.result()
+            except BaseException as exc:
+                first_error = _prefer_error(first_error, exc)
+                abort.set()
+                for pending_future in futures:
+                    pending_future.cancel()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+    if first_error is not None:
+        raise first_error
+    if pause_check is not None and pause_check():
+        missing_h3 = any(
+            not frozen_segment(job.state['segs'].get(str(seg['idx'])) or {})
+            and not (job.state['segs'].get(str(seg['idx'])) or {}).get('h3')
+            for seg in segs
+        )
+        if missing_h3:
+            raise control.JobPaused(control_path=control.control_file(job.dir))
 
 
 def picture_paths(output_dir: Path, seg: dict, pics: list[dict]) -> list[Path]:
@@ -640,10 +727,16 @@ def gen_segment(
     reference_paths: list[Path] | None = None,
     node_pool: comfy.ComfyNodePool | None = None,
     abort: threading.Event | None = None,
+    control_dir: Path | None = None,
+    should_pause=None,
 ) -> dict:
     try:
-        return _generate_segment(job, film, seg, pics, reference_paths=reference_paths, node_pool=node_pool, abort=abort)
-    except comfy.DispatchAbortedError:
+        return _generate_segment(
+            job, film, seg, pics,
+            reference_paths=reference_paths, node_pool=node_pool, abort=abort,
+            control_dir=control_dir, should_pause=should_pause,
+        )
+    except (comfy.DispatchAbortedError, control.JobPaused):
         raise
     except (Exception, SystemExit) as exc:
         rec = job.state['segs'].get(str(seg['idx']), {})
@@ -709,7 +802,11 @@ def _generate_segment(
     reference_paths: list[Path] | None = None,
     node_pool: comfy.ComfyNodePool | None = None,
     abort: threading.Event | None = None,
+    control_dir: Path | None = None,
+    should_pause=None,
 ) -> dict:
+    ctrl_dir = control_dir or job.dir
+    pause_check = control.make_pause_checker(ctrl_dir, should_pause)
     i = seg["idx"]
     out = job.dir / "clips" / f"seg{i + 1}.mp4"
     rec = job.state["segs"].get(str(i)) or {}
@@ -726,6 +823,7 @@ def _generate_segment(
     multi_node = bool(node_pool is not None and len(node_pool.urls) > 1)
     try:
         if not rec.get("task"):
+            control.check_pause(ctrl_dir, should_pause=pause_check)
             if rec.get("submission_unknown"):
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
                 raise RuntimeError(message(unknown_key, number=i + 1, path=str(job.file)))
@@ -737,14 +835,20 @@ def _generate_segment(
             if provider_name == "comfyui" and node_pool is not None:
                 tried: set[str] = set()
                 while True:
-                    cand = node_pool.acquire(exclude=tried, abort=abort)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
+                    with control.admission_scope(pause_check):
+                        cand = node_pool.acquire(exclude=tried, abort=abort)
                     tried.add(cand)
                     leased_endpoint = cand
                     endpoint_url = cand
                     ep_kw = _comfy_endpoint_kwargs(endpoint_url)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
                     job.put("segs", str(i), phase="upload", h3_reference_version=reference_version(paths))
                     try:
-                        names = comfy.upload_many(paths, **ep_kw)
+                        with control.admission_scope(pause_check):
+                            names = comfy.upload_many(paths, **ep_kw)
+                    except control.JobPaused:
+                        raise
                     except Exception as exc:
                         node_pool.mark_unhealthy(cand, f"{type(exc).__name__}: {str(exc)[:120]}")
                         leased_endpoint = None
@@ -753,6 +857,7 @@ def _generate_segment(
                             continue
                         raise
                     g = comfy.graph(rec["h3"], names, seg["seconds"], film["aspect"], seed)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
                     job.put("segs", str(i), phase="submit")
                     key_fp = comfy.key_fingerprint(comfy.key_for_endpoint(endpoint_url, config.comfy_key()))
                     extra_with_ep = {
@@ -761,14 +866,17 @@ def _generate_segment(
                         **({"comfyui_key_fp": key_fp} if key_fp else {}),
                     }
                     try:
-                        task = comfy.submit_with_retry(
-                            g,
-                            log=lambda detail: job.log(f"seg{i + 1}", detail),
-                            record_submission=lambda unknown, _ep=extra_with_ep: job.put(
-                                "segs", str(i), submission_unknown=unknown, seed=seed, **_ep
-                            ),
-                            **ep_kw,
-                        )
+                        with control.admission_scope(pause_check):
+                            task = comfy.submit_with_retry(
+                                g,
+                                log=lambda detail: job.log(f"seg{i + 1}", detail),
+                                record_submission=lambda unknown, _ep=extra_with_ep: job.put(
+                                    "segs", str(i), submission_unknown=unknown, seed=seed, **_ep
+                                ),
+                                **ep_kw,
+                            )
+                    except control.JobPaused:
+                        raise
                     except Exception as exc:
                         can_failover = (
                             (isinstance(exc, comfy.SubmissionRejected) and _is_auth_rejection(exc))
@@ -792,6 +900,7 @@ def _generate_segment(
                     rec = job.state["segs"][str(i)]
                     break
             else:
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 if provider_name == "comfyui":
                     endpoint_url = _select_single_comfy_endpoint(log=lambda detail: job.log("pool", detail))
                 ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
@@ -805,19 +914,23 @@ def _generate_segment(
                     **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {}),
                     **({"comfyui_key_fp": key_fp} if key_fp else {}),
                 }
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 job.put("segs", str(i), phase="upload", h3_reference_version=reference_version(paths))
-                if provider_name == "comfyui":
-                    names = comfy.upload_many(paths, **ep_kw)
-                else:
-                    names = backend.upload_many(paths) if hasattr(backend, "upload_many") else [backend.upload(p) for p in paths]
+                with control.admission_scope(pause_check):
+                    if provider_name == "comfyui":
+                        names = comfy.upload_many(paths, **ep_kw)
+                    else:
+                        names = backend.upload_many(paths) if hasattr(backend, "upload_many") else [backend.upload(p) for p in paths]
                 g = backend.graph(rec["h3"], names, seg["seconds"], film["aspect"], seed)
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 job.put("segs", str(i), phase="submit")
-                task = backend.submit_with_retry(
-                    g,
-                    log=lambda detail: job.log(f"seg{i + 1}", detail),
-                    record_submission=lambda unknown: job.put("segs", str(i), submission_unknown=unknown, seed=seed, **extra_with_ep),
-                    **ep_kw,
-                )
+                with control.admission_scope(pause_check):
+                    task = backend.submit_with_retry(
+                        g,
+                        log=lambda detail: job.log(f"seg{i + 1}", detail),
+                        record_submission=lambda unknown: job.put("segs", str(i), submission_unknown=unknown, seed=seed, **extra_with_ep),
+                        **ep_kw,
+                    )
                 job.put("segs", str(i), task=task, seed=seed, submitted=time.time(), submission_unknown=False, **extra_with_ep)
                 job.log("submitted", f"seg{i + 1}", f"seed {seed}", f"≈¥{backend.estimate_cny(seg['seconds'])}")
                 rec = job.state["segs"][str(i)]
@@ -929,8 +1042,18 @@ def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
     return None
 
 
-def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str):
+def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
+    for seg in segs:
+        rec = job.state["segs"].get(str(seg["idx"])) or {}
+        clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
+        if not (clip.exists() and rec.get("cny") is not None):
+            return False
+    return True
+
+
+def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
     (job.dir / "clips").mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     chained = any(p["kind"] == "prev" for ps in pics.values() for p in ps)
     blocker = preexisting_segment_blocker(job, segs)
     if blocker is not None:
@@ -939,45 +1062,58 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         if chained:
             for s in inflight_segs:
                 try:
-                    gen_segment(job, film, s, pics[s["idx"]])
+                    gen_segment(job, film, s, pics[s["idx"]], should_pause=pause_check)
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
         elif inflight_segs:
             pool = ThreadPoolExecutor(max(1, config.video_settings()["concurrency"]))
             try:
-                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]]) for s in inflight_segs]
+                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]], should_pause=pause_check) for s in inflight_segs]
                 for future in futures:
                     try:
                         future.result()
                     except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
+                        first_error = _prefer_error(first_error, exc)
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
         if first_error is not None:
             raise first_error
+        if drain_only or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
         blocker_rec = job.state["segs"].get(str(blocker["idx"])) or {}
         if blocker_rec.get("attempt_blocked") and not blocker_rec.get("terminal_failed"):
             raise RuntimeError(blocker_rec.get("error") or message(
                 "segment_generation_failed", number=blocker["idx"] + 1, phase="prepare", error_type="RuntimeError"))
-        gen_segment(job, film, blocker, pics[blocker["idx"]])
+        gen_segment(job, film, blocker, pics[blocker["idx"]], should_pause=pause_check)
         return
     if chained:                                         # each segment starts from the one before
         first_error = None
+        paused = False
         for seg in segs:
-            if first_error is not None and not _has_inflight_task(job, seg):
-                continue
+            is_inflight = _has_inflight_task(job, seg)
+            if not is_inflight:
+                if drain_only:
+                    continue
+                if first_error is not None:
+                    continue
+                if paused or (pause_check is not None and pause_check()):
+                    paused = True
+                    continue
             try:
-                gen_segment(job, film, seg, pics[seg["idx"]])
+                gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
             except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+                if isinstance(exc, control.JobPaused):
+                    paused = True
+                first_error = _prefer_error(first_error, exc)
         if first_error is not None:
             raise first_error
+        if paused or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        if drain_only and not _all_segments_complete(job, segs):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
     else:
         inflight_segs = [s for s in segs if _has_inflight_task(job, s)]
-        other_segs = [s for s in segs if not _has_inflight_task(job, s)]
+        other_segs = [] if drain_only else [s for s in segs if not _has_inflight_task(job, s)]
         vcfg = config.video_settings()
         node_pool: comfy.ComfyNodePool | None = None
         if vcfg["provider"] == "comfyui" and len(vcfg["comfyui_urls"]) > 1:
@@ -1001,8 +1137,8 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         def run_inflight(seg):
             try:
                 if node_pool is not None:
-                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool)
-                return gen_segment(job, film, seg, pics[seg["idx"]])
+                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, should_pause=pause_check)
+                return gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
             except BaseException:
                 abort.set()
                 if node_pool is not None:
@@ -1012,14 +1148,24 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         def run_other(seg):
             if abort.is_set():
                 return
+            if pause_check is not None and pause_check():
+                abort.set()
+                if node_pool is not None:
+                    node_pool.notify_all()
+                raise control.JobPaused(control_path=control.control_file(job.dir))
             with new_seg_sem:
                 if abort.is_set():
                     return
+                if pause_check is not None and pause_check():
+                    abort.set()
+                    if node_pool is not None:
+                        node_pool.notify_all()
+                    raise control.JobPaused(control_path=control.control_file(job.dir))
                 try:
                     if node_pool is not None:
-                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort)
+                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort, should_pause=pause_check)
                     else:
-                        gen_segment(job, film, seg, pics[seg["idx"]])
+                        gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
                 except comfy.DispatchAbortedError:
                     return
                 except BaseException:
@@ -1075,8 +1221,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 try:
                     future.result()
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
                     abort.set()
                     if node_pool is not None:
                         node_pool.notify_all()
@@ -1086,8 +1231,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 try:
                     future.result()
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
                     abort.set()
                     if node_pool is not None:
                         node_pool.notify_all()
@@ -1097,6 +1241,10 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 raise first_error
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+        if pause_check is not None and pause_check():
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        if drain_only and not _all_segments_complete(job, segs):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
 
 
 def stage_check(job: Job, film: dict, segs: list[dict]):
@@ -1341,22 +1489,31 @@ def invalidate_segments(job: Job, mode: str, redo: list[int] | None):
 _IN_WORKBENCH_RUNNER = threading.local()
 
 
-def _workbench_activity_locked(job_dir: Path) -> Path | None:
+def _posix_worker_lock_path(job_dir: Path) -> Path | None:
     in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
     if not in_wb and os.name != "nt":
         lock_path = job_dir / "inputs" / "worker.lock"
         if lock_path.exists():
             import fcntl
             try:
-                with lock_path.open("a+b") as handle:
+                with lock_path.open("rb") as handle:
                     try:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         return lock_path
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except FileNotFoundError:
+                return None
             except OSError as exc:
                 if exc.errno != errno.ENOENT:
                     return lock_path
+    return None
+
+
+def _workbench_activity_locked(job_dir: Path) -> Path | None:
+    locked = _posix_worker_lock_path(job_dir)
+    if locked is not None:
+        return locked
     pending_path = job_dir / "inputs" / "segment-edit.json"
     if pending_path.exists():
         try:
@@ -1393,8 +1550,10 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
 
 
 def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
-        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True) -> Path:
+        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
+        should_pause=None, drain_only: bool = False) -> Path:
     job = Job(job_dir)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     if film_path:
         job.state["film_path"] = str(Path(film_path).resolve())
         job.state["mode"] = mode
@@ -1416,20 +1575,40 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
     segs = plan(film["shots"])
     pics = {s["idx"]: refs(film, s, mode) for s in segs}
     _publish_preflight(job, *candidate, normalized_times=normalized_times)
-    if redo and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
+    if redo and not drain_only and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
         invalidate_segments(job, mode, redo)
     job.state["t_start"] = time.time()
     job.save()
     job.log("plan", f"{len(segs)} segments", " / ".join(f"{s['seconds']}s·{len(s['shots'])} shots·{len(pics[s['idx']])} pictures" for s in segs))
     for s in segs:
         job.put("segs", str(s["idx"]), pics=[p["kind"] for p in pics[s["idx"]]])
-    failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize)
+    frame_kw = {}
+    if pause_check is not None:
+        frame_kw["should_pause"] = pause_check
+    if drain_only:
+        frame_kw["drain_only"] = True
+    failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
     if failures:
         job.log("frames", message("frames_partial", count=len(failures)))
         return job.dir
-    if preexisting_segment_blocker(job, segs) is None:
-        stage_prompts(job, film, segs, pics)
-    stage_generate(job, film, segs, pics, mode)
+    if drain_only or (pause_check is not None and pause_check()):
+        if any(_has_inflight_task(job, s) for s in segs):
+            stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+        if (pause_check is not None and pause_check()) or not _all_segments_complete(job, segs):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+    else:
+        if preexisting_segment_blocker(job, segs) is None:
+            prompt_kw = {"should_pause": pause_check} if pause_check is not None else {}
+            stage_prompts(job, film, segs, pics, **prompt_kw)
+        if pause_check is not None and pause_check():
+            if any(_has_inflight_task(job, s) for s in segs):
+                stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        gen_kw = {}
+        if pause_check is not None:
+            gen_kw["should_pause"] = pause_check
+        stage_generate(job, film, segs, pics, mode, **gen_kw)
+    control.check_pause(job.dir, should_pause=pause_check)
     final = job.dir / "film.mp4"
     job.log("assemble", message("film_assembly_start", count=len(segs)))
     media.join([Path(job.state["segs"][str(s["idx"])]["file"]) for s in segs], final)

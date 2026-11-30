@@ -150,5 +150,6 @@
   "dialogue_rate_config_fallback": "语速覆盖配置无效，本次使用默认阈值。请检查 H3_DIALOGUE_RATE_CONFIG。",
   "dialogue_raw_shot": "{shot}（JSON 第 {raw_shot} 镜）",
   "dialogue_source_changed": "当前剧本内容与创建时源文件不同，已针对当前剧本重新估算；创建时快照保留。",
-  "dialogue_arguments_invalid": "请使用 preflight --film <路径|-> [--json] [--fail-on-warn]。"
+  "dialogue_arguments_invalid": "请使用 preflight --film <路径|-> [--json] [--fail-on-warn]。",
+  "job_paused_exit": "已按暂停请求停止新任务派发；已完成与已接单任务号均已保存到 state.json，可安全续跑。"
 }

@@ -6,7 +6,7 @@ import stat
 import sys
 from pathlib import Path
 
-from h3ref import config, film, frames, staging
+from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .jobs import write_json
@@ -99,7 +99,7 @@ def frame_edit_task_pending(pending: dict) -> bool:
 def can_edit_frames(request, status):
     if status == "succeeded":
         return True
-    if status not in ("failed", "interrupted"):
+    if status not in ("failed", "interrupted", "paused", "stopped"):
         return False
     pending = read_json(Path(request["output_dir"]) / "inputs" / "frame-edit.json", {})
     return request.get("operation") != "frame" or bool(
@@ -143,6 +143,7 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
         raw_prompt = pending_for_key.get("prompt") or rec.get("failed_prompt") or rec.get("prompt", description["prompt"])
         description.update(prompt=frames.without_anchor_reference(raw_prompt),
                            url=urls.get(description["path"]), error=error,
+                           cny=rec.get("cny"),
                            moderation_failed=bool(rec.get("moderation_error") or pending_for_key.get("moderation_error")),
                            task_pending=task_pending, submission_unknown=submission_unknown,
                            editable=can_edit and not missing, missing_references=missing,
@@ -232,9 +233,12 @@ def regenerate(request):
                reference_paths=[r["path"] for r in references if r["kind"] == "board"] + characters)
 
     if not pending.get("downloaded"):
+        pause_check = control.make_pause_checker(out)
+        if not pending.get("task"):
+            control.check_pause(out, should_pause=pause_check)
         if request["demo"]:
             from .demo import placeholder
-            placeholder(temporary, f"{pending['key']} / {pending['revision'][:6]}", script["aspect"])
+            placeholder(temporary, f"{pending['key']} / {pending['revision'][:6]}", script["aspect"], staging_dir=out / "inputs" / ".staging")
             cost = 0
         else:
             # Resume the saved task; a terminal failure waits for a new manual edit.
@@ -247,8 +251,11 @@ def regenerate(request):
                             raise frames.ContentPolicyError(status.get("error"))
                         record(task_failed=True, error=str(status.get("error")))
                         raise RuntimeError(str(status.get("error")))
-                cost = frames.draw(pending["prompt"], [Path(p) for p in pending.get("reference_paths", description["reference_paths"])], script["aspect"], temporary,
-                                   record=record, task=pending.get("task"))
+                with control.admission_scope(pause_check if not pending.get("task") else None):
+                    cost = frames.draw(pending["prompt"], [Path(p) for p in pending.get("reference_paths", description["reference_paths"])], script["aspect"], temporary,
+                                       record=record, task=pending.get("task"))
+            except control.JobPaused:
+                raise
             except frames.ContentPolicyError as exc:
                 save_frame_failure(request, pending, str(exc), exc.reason)
                 raise
@@ -309,13 +316,15 @@ def run(request):
         job.state.update(film_path=str(out / "inputs" / "film.json"), mode=request["frames"], optimize_storyboard=optimize)
         job.save()
         opt_kw = {} if optimize else {"optimize_storyboard": False}
+        if request.get("drain_only"):
+            opt_kw["drain_only"] = True
         failures = film.stage_frames(job, script, segments, pictures,
                                      resume_tasks=request.get("resume_frame_tasks", False), **opt_kw)
         print(message("frames_partial", request["lang"], count=len(failures)) if failures else message("frames_ready", request["lang"]), flush=True)
     else:
         # Apply the CLI's --redo rule once, before any new paid generation. Retries
         # use the saved tasks instead of resetting them again with repeated --redo.
-        if not request.get("reset_applied"):
+        if not request.get("reset_applied") and not request.get("drain_only"):
             fjob = film.Job(out)
             planned_count = None
             if (request.get("film") or {}).get("shots"):
@@ -332,6 +341,8 @@ def run(request):
         film._IN_WORKBENCH_RUNNER.active = True
         try:
             opt_kw = {} if request.get("optimize_storyboard", True) else {"optimize_storyboard": False}
+            if request.get("drain_only"):
+                opt_kw["drain_only"] = True
             film.run(out, out / "inputs" / "film.json", request["frames"], **opt_kw)
         finally:
             film._IN_WORKBENCH_RUNNER.active = False
@@ -341,6 +352,9 @@ if __name__ == "__main__":
     request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     try:
         run(request)
+    except control.JobPaused as exc:
+        control.emit_paused_diagnostic(exc, job_dir=Path(request["output_dir"]), lang=request.get("lang"))
+        raise SystemExit(control.EXIT_CODE_PAUSED) from exc
     except InputError as exc:
         raise SystemExit(exc.localized(request["lang"])) from exc
     except film.FilmValidationError as exc:

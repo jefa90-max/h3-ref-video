@@ -1,14 +1,15 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
+import inspect
 import json
 import shutil
 import sys
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
-from h3ref import config, film, media
+from h3ref import comfy, config, control, film, media
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .jobs import write_json
@@ -29,21 +30,29 @@ def read_context(request):
         clip_version(out / 'inputs' / 'segment-edit.json', out),
         clip_version(out / 'inputs' / 'prompt-rewrite.json', out),
     )
-    state = read_json(out / 'state.json', {'frames': {}, 'segs': {}})
-    pending = read_json(out / 'inputs' / 'segment-edit.json', {})
-    prompt_rewrite = read_json(out / 'inputs' / 'prompt-rewrite.json', {})
-    records = dict(state.get('segs', {}))
-    current = records.get(str(pending.get('number', 0) - 1), {})
+    raw_state = read_json(out / 'state.json', {'frames': {}, 'segs': {}})
+    state = raw_state if isinstance(raw_state, dict) else {'frames': {}, 'segs': {}}
+    if not isinstance(state.get('frames'), dict):
+        state = {**state, 'frames': {}}
+    if not isinstance(state.get('segs'), dict):
+        state = {**state, 'segs': {}}
+    raw_pending = read_json(out / 'inputs' / 'segment-edit.json', {})
+    pending = raw_pending if isinstance(raw_pending, dict) else {}
+    raw_prompt_rw = read_json(out / 'inputs' / 'prompt-rewrite.json', {})
+    prompt_rewrite = raw_prompt_rw if isinstance(raw_prompt_rw, dict) else {}
+    records = {k: v for k, v in (state.get('segs') or {}).items() if isinstance(v, dict)}
+    pending_num = pending.get('number') if isinstance(pending.get('number'), int) and not isinstance(pending.get('number'), bool) else 0
+    current = records.get(str(pending_num - 1), {})
     if pending.get('applied'):
         publication_current = bool(pending.get('active') and current.get('revision') == pending.get('revision'))
     else:
         publication_current = (not pending.get('active')
                                or current.get('revision') == pending.get('revision')
                                or current == pending.get('previous'))
-    if pending.get('publishing') and not pending.get('applied'):
-        records[str(pending['number'] - 1)] = pending['previous']
-    elif pending.get('publishing') and pending.get('applied') and pending.get('active') and publication_current:
-        records[str(pending['number'] - 1)] = pending['active']
+    if pending.get('publishing') and not pending.get('applied') and pending_num >= 1 and isinstance(pending.get('previous'), dict):
+        records[str(pending_num - 1)] = pending['previous']
+    elif pending.get('publishing') and pending.get('applied') and isinstance(pending.get('active'), dict) and publication_current and pending_num >= 1:
+        records[str(pending_num - 1)] = pending['active']
     return {'pending_stamp': pending_stamp, 'state': state, 'records': records, 'pending': pending, 'prompt_rewrite': prompt_rewrite, 'publication_current': publication_current, 'automatic': {}, 'path_versions': {}, 'file_versions': {}}
 
 
@@ -689,6 +698,8 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         pending_src_draft = _pending_source_edit(single_rw, pending, unapplied)
         src_rewrite_req = source_rewrite_required(record, pair, automatic['reference_version'], n_pictures=len(automatic['pictures']))
         clip_prompts = record.get('clip_prompts') if (version and isinstance(record.get('clip_prompts'), dict)) else None
+        attempted_url = str(attempted.get('comfyui_url') or '').strip()
+        node_label = comfy.endpoint_label(attempted_url) if attempted_url else None
         cards.append({'number': number, 'start': segment['start'], 'end': segment['end'], 'seconds': segment['seconds'],
                       'shots': len(segment['shots']), 'url': urls.get(str(out / f'clips/seg{number}.mp4')) if version else None,
                       'version': version, 'can_regenerate': can_generate, 'can_rewrite': can_edit_card, 'editable': can_edit_card,
@@ -704,6 +715,9 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
                       'automatic_source_prompt': automatic['source'], 'source_changed': bool(override.get('source_version') and override['source_version'] != automatic['source_version']),
                       'error': error, 'attempt_error': pending.get('attempt_error') or unapplied.get('attempt_error'), 'task_pending': task_pending,
                       'live_progress': attempted.get('live_progress') if (task_pending and isinstance(attempted.get('live_progress'), dict)) else None,
+                      'cny': record.get('cny'), 'run_s': record.get('run_s'), 'wall_s': record.get('wall_s'),
+                      'provider': record.get('provider') or attempted.get('provider'),
+                      'node_label': node_label or None,
                       'submission_unknown': unknown, 'terminal_failed': terminal, 'attempt_revision': single_rw.get('revision') or pending.get('revision') or unapplied.get('revision') or record.get('revision'),
                       'applied_revision': record.get('revision'), 'publishing': publishing, 'reference_images': references,
                       'reference_history_known': 'reference_images' in record, 'references_for_regeneration': True,
@@ -916,7 +930,9 @@ def prepare_prompt(staged, request, pending, segment):
             h3 = ''
         else:
             staged.log('segment rewrite', pending['revision'], 'format', prompt_format, 'cache miss')
-            h3 = film.rewrite.rewrite(pending['prompt'], len(pictures), segment['seconds'], request['film']['aspect'])
+            pause_check = control.make_pause_checker(Path(request['output_dir']))
+            with control.admission_scope(pause_check):
+                h3 = film.rewrite.rewrite(pending['prompt'], len(pictures), segment['seconds'], request['film']['aspect'])
         staged.put('segs', index, h3=h3, h3_source=pending['prompt'])
     if prompt_format and not legacy:
         if pending.get('preserve_paired_source'):
@@ -944,6 +960,18 @@ def publish_file(source, target):
     config.atomic_replace(temporary, target)
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check_fn)
+    except (TypeError, ValueError):
+        return True
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def _regenerate(request):
     out = Path(request["output_dir"])
     pending_path = out / "inputs" / "segment-edit.json"
@@ -966,9 +994,15 @@ def _regenerate(request):
     candidate = staged.dir / "clips" / target.name
     candidate_tail = candidate.with_name(tail.name)
     if not pending.get("generated"):
+        staged_rec = staged.state["segs"].get(index, {})
+        has_accepted_task = bool(staged_rec.get("task"))
+        if not has_accepted_task:
+            control.check_pause(out)
         pending.update(phase="rewrite", error=None)
         write_json(pending_path, pending)
         prepare_prompt(staged, request, pending, segment)
+        if not staged.state["segs"].get(index, {}).get("task"):
+            control.check_pause(out)
         pending["phase"] = "generation"
         write_json(pending_path, pending)
         if request["demo"]:
@@ -981,7 +1015,10 @@ def _regenerate(request):
             paths = film.picture_paths(out, segment, pics)
             if not staged.state['segs'][index].get('task'):
                 staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
-            film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths)
+            gen_kw = {"reference_paths": paths}
+            if _accepts_kwarg(film.gen_segment, "control_dir"):
+                gen_kw["control_dir"] = out
+            film.gen_segment(staged, request["film"], segment, pics, **gen_kw)
             film.stage_check(staged, request["film"], [segment])
         if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
             raise InputError("segment_media", path=str(candidate))
@@ -1017,6 +1054,8 @@ def _regenerate(request):
 def regenerate(request):
     try:
         _regenerate(request)
+    except control.JobPaused:
+        raise
     except (Exception, SystemExit):
         out = Path(request['output_dir'])
         path = out / 'inputs' / 'segment-edit.json'
@@ -1066,6 +1105,7 @@ def assemble(request):
         raise InputError("assembly_changed")
     candidate = out / "inputs" / f"assembled-{pending['revision']}.mp4"
     if not pending.get("generated"):
+        control.check_pause(out)
         media.join(clip_paths(request), candidate)
         if media.duration(candidate) <= 0:
             raise InputError("segment_media", path=str(candidate))
@@ -1079,7 +1119,7 @@ def assemble(request):
     if request["demo"]:
         planned = film.plan(request["film"]["shots"])
         report = message("demo_report", request["lang"], kind="film", mode=request["frames"], segments=len(planned),
-                         frames=len(list((out / "frames").glob("*.png"))), seconds=sum(s["seconds"] for s in planned),
+                         frames=len([p for p in (out / "frames").glob("*.png") if not p.name.startswith(".")]), seconds=sum(s["seconds"] for s in planned),
                          path=out, video=message("demo_video", request["lang"]))
         notes = film.preflight_report_lines(film.Job(out), request["film"])
         if notes:
@@ -1293,13 +1333,17 @@ def _execute_rewrite_targets(request):
         zh_text = item['prompt']
         automatic = context['automatic'][number]
         n_images = len(automatic['pictures'])
+        pause_check = control.make_pause_checker(out)
+        control.check_pause(out, should_pause=pause_check)
         try:
             if request['demo']:
                 from .demo import demo_h3_prompt
                 h3_text = demo_h3_prompt(n_images, seg['seconds'], request['film']['aspect'], number)
             else:
-                with use_lang(request.get('lang')):
+                with use_lang(request.get('lang')), control.admission_scope(pause_check):
                     h3_text = film.rewrite.rewrite(zh_text, n_images, seg['seconds'], request['film']['aspect'])
+        except control.JobPaused:
+            raise
         except BaseException as exc:
             with save_lock:
                 plan_data.setdefault('errors', {})[str(number)] = f"{type(exc).__name__}: {exc}"
@@ -1374,10 +1418,12 @@ def _execute_rewrite_targets(request):
             run_target(item)
     else:
         abort = threading.Event()
+        pause_check = control.make_pause_checker(out)
 
         def guarded(item):
             if abort.is_set():
                 return
+            control.check_pause(out, should_pause=pause_check)
             try:
                 run_target(item)
             except BaseException:
@@ -1385,12 +1431,23 @@ def _execute_rewrite_targets(request):
                 raise
 
         pool = ThreadPoolExecutor(min(3, len(pending_items)))
+        first_error = None
         try:
             futures = [pool.submit(guarded, item) for item in pending_items]
             for future in futures:
-                future.result()
+                try:
+                    future.result()
+                except BaseException as exc:
+                    first_error = film._prefer_error(first_error, exc)
+                    abort.set()
+                    for pending_future in futures:
+                        pending_future.cancel()
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+        if first_error is not None:
+            raise first_error
+        if pause_check is not None and pause_check() and len(completed) < len(targets):
+            raise control.JobPaused(control_path=control.control_file(out))
 
     plan_data['applied'] = True
     write_json(plan_path, plan_data)
@@ -1411,9 +1468,13 @@ def rewrite_prompts(request):
 
 if __name__ == "__main__":
     request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    {
-        "segment": regenerate,
-        "assemble": assemble,
-        "rewrite_segment": rewrite_segment,
-        "rewrite_prompts": rewrite_prompts,
-    }[request["operation"]](request)
+    try:
+        {
+            "segment": regenerate,
+            "assemble": assemble,
+            "rewrite_segment": rewrite_segment,
+            "rewrite_prompts": rewrite_prompts,
+        }[request["operation"]](request)
+    except control.JobPaused as exc:
+        control.emit_paused_diagnostic(exc, job_dir=Path(request["output_dir"]), lang=request.get("lang"))
+        raise SystemExit(control.EXIT_CODE_PAUSED) from exc

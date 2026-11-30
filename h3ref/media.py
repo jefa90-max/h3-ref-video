@@ -29,13 +29,25 @@ def shrink(src: Path, out: Path, longest: int = 1024) -> Path:
     return out
 
 
-def last_frame(video: Path, out: Path) -> Path:
-    out.unlink(missing_ok=True)
-    for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
-        ff("-sseof", offset, "-i", str(video), "-frames:v", "1", "-update", "1", "-q:v", "2", str(out))
-        if out.is_file() and out.stat().st_size > 0:
-            return out
-    raise RuntimeError(f"last_frame failed to extract a frame from {video}")
+def last_frame(video: Path, out: Path, *, staging_dir: Path | None = None) -> Path:
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if staging_dir is not None:
+        staging_dir = Path(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        tmp = staging_dir / f"{out.stem}-{id(out):x}.jpg"
+    else:
+        tmp = out.with_name(f".{out.name}.tmp.jpg")
+    try:
+        for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
+            tmp.unlink(missing_ok=True)
+            ff("-sseof", offset, "-i", str(video), "-frames:v", "1", "-update", "1", "-q:v", "2", str(tmp))
+            if tmp.is_file() and tmp.stat().st_size > 0:
+                config.atomic_replace(tmp, out)
+                return out
+        raise RuntimeError(f"last_frame failed to extract a frame from {video}")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def sample_frames(video: Path, out_dir: Path, n: int = 8, width: int = 480) -> list[Path]:

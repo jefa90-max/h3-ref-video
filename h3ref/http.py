@@ -545,8 +545,9 @@ def _response_status(resp) -> int:
 
 
 def request(url: str, key: str, body: dict | None = None, method: str | None = None, timeout: float = 120, tries: int = 3,
-            extra_headers: dict | None = None) -> dict:
+            extra_headers: dict | None = None, *, should_pause=None) -> dict:
     """POST (with body) or GET; network errors and 5xx retry, 4xx answers come back as they are."""
+    from . import control
     data = json.dumps(body).encode() if body is not None else None
     headers = {"User-Agent": config.UA}
     if data is not None:
@@ -558,6 +559,8 @@ def request(url: str, key: str, body: dict | None = None, method: str | None = N
     last = None
     error_cls = RuntimeError
     for attempt in range(tries):
+        if should_pause is not None:
+            control.check_pause(should_pause=should_pause)
         req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"), headers=headers)
         req._deadline = time.monotonic() + float(timeout)
         open_fn = _open_fn()
@@ -588,13 +591,18 @@ def request(url: str, key: str, body: dict | None = None, method: str | None = N
                 parsed["_http_status"] = exc.code
                 return parsed
             last = f"{exc.code}: {_summarize_error_body(raw_text, key, limit=200)}"
+        except control.JobPaused:
+            raise
         except Exception as exc:
             error_cls = TransportError if isinstance(exc, urllib.error.URLError) else RuntimeError
             last = _scrub(f"{type(exc).__name__}: {exc}", key)
             if isinstance(exc, (_UnsafeRedirectError, _UnsafeProxyError)):
                 break
         if attempt + 1 < tries:
-            time.sleep(4 * (attempt + 1))
+            if should_pause is not None:
+                control.sleep_interruptible(4 * (attempt + 1), should_pause=should_pause, step=1.0, sleep=time.sleep)
+            else:
+                time.sleep(4 * (attempt + 1))
     raise error_cls(f"{url}: {_scrub(str(last), key)[:300]}")
 
 

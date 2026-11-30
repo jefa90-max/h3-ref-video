@@ -150,5 +150,6 @@
   "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG.",
   "dialogue_raw_shot": "{shot} (JSON #{raw_shot})",
   "dialogue_source_changed": "The current script differs from the original source. This estimate uses the current script. The original snapshot is preserved.",
-  "dialogue_arguments_invalid": "Use preflight --film <path|-> [--json] [--fail-on-warn]."
+  "dialogue_arguments_invalid": "Use preflight --film <path|-> [--json] [--fail-on-warn].",
+  "job_paused_exit": "Paused before dispatching new paid work; completed assets and accepted task IDs are saved in state.json for safe resume."
 }

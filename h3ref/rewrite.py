@@ -17,7 +17,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from . import config, http
+from . import config, control, http
 from .i18n import message
 
 SECTIONS = ["subject_definitions", "summary", "retention_analysis", "detailed_description", "overall_soundscape", "non_diegetic_music"]
@@ -271,12 +271,15 @@ def _claude(prompt: str) -> str:
     return result
 
 
-def _llm(prompt: str, *, tries: int = 3) -> str:
+def _llm(prompt: str, *, tries: int = 3, should_pause=None) -> str:
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
+    control.check_pause(should_pause=checker)
     llm = config.llm_settings()
+    req_kw = {"should_pause": checker} if checker is not None else {}
     try:
         out = http.request(llm["base_url"] + "/chat/completions", config.llm_key(),
                            {"model": llm["rewrite_model"], "messages": [{"role": "user", "content": prompt}], "max_tokens": 8000, "stream": False},
-                           timeout=600, tries=tries)
+                           timeout=600, tries=tries, **req_kw)
     except http.HTTPResponseError as exc:
         err_cls = RewriteFatalError if exc.status_code in FATAL_REWRITE_STATUSES else RewriteError
         raise err_cls("改写模型请求失败：" + str(exc)[:300]) from None
@@ -313,16 +316,27 @@ def backend(rewriter_override: str | None = None) -> str:
 
 
 def rewrite(prompt_zh: str, n_images: int, seconds: float, aspect: str, *, max_retries: int = 6,
-            rewriter_override: str | None = None, infer=None, **request_overrides) -> str:
+            rewriter_override: str | None = None, infer=None, should_pause=None, **request_overrides) -> str:
     """The H3 prompt for one clip. Retries up to `max_retries` times with concrete validation feedback."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     selected = backend() if rewriter_override is None else backend(rewriter_override)
-    call = infer if infer is not None else (_claude if selected == "claude" else _llm)
+    if infer is not None:
+        call = infer
+    elif selected == "claude":
+        call = _claude
+    elif checker is not None:
+        call = lambda p: _llm(p, should_pause=checker)
+    else:
+        call = _llm
     attempts = max(1, int(max_retries) + 1)
     feedback = ""
     for _ in range(attempts):
+        control.check_pause(should_pause=checker)
         req_text = request(prompt_zh, n_images, seconds, aspect, feedback, **request_overrides)
         try:
             raw = call(req_text)
+        except control.JobPaused:
+            raise
         except RewriteFatalError:
             raise
         except RewriteError as exc:

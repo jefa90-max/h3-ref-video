@@ -29,13 +29,17 @@ if __name__ == "__main__" and sys.argv[1:2] == ["preflight"]:
 
 
 from h3ref import preflight  # noqa: E402
-from h3ref import check, comfy, config, film, http, media, rewrite, rh  # noqa: E402
+from h3ref import check, comfy, config, control, film, http, media, rewrite, rh  # noqa: E402
 from h3ref.i18n import message  # noqa: E402
 
 
 def cmd_one(a):
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    locked = film._posix_worker_lock_path(out)
+    if locked is not None:
+        raise RuntimeError(message("segment_publication_pending", path=locked))
+    pause_check = control.make_pause_checker(out)
     state_file = out / "state.json"
     st = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
 
@@ -55,6 +59,7 @@ def cmd_one(a):
                 raise SystemExit(f"找不到参考图：{p}")
     t0 = time.time()
     if not st.get("h3"):
+        control.check_pause(out, should_pause=pause_check)
         text = Path(a.prompt).read_text(encoding="utf-8")
         if rewrite.is_rewritten(text):
             issues = rewrite.cached_problems(text, len(images))
@@ -62,7 +67,8 @@ def cmd_one(a):
                 raise rewrite.RewriteError("; ".join(issues))
             st["h3"] = rewrite.strip_h3_wrappers(text)
         else:
-            st["h3"] = rewrite.rewrite(text, len(images), a.seconds, a.aspect)
+            with control.admission_scope(pause_check):
+                st["h3"] = rewrite.rewrite(text, len(images), a.seconds, a.aspect)
         (out / "prompt.h3.txt").write_text(st["h3"], encoding="utf-8")
         save()
         print("改写好了：", out / "prompt.h3.txt")
@@ -74,16 +80,19 @@ def cmd_one(a):
     backend = comfy if provider_name == "comfyui" else rh
     endpoint_url = str(st.get("comfyui_url") or "").strip() or None
     if not st.get("task"):
+        control.check_pause(out, should_pause=pause_check)
         if st.get("submission_unknown"):
             unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
             raise RuntimeError(message(unknown_key, number=1, path=state_file))
         if provider_name == "comfyui":
             endpoint_url = film._select_single_comfy_endpoint(log=lambda detail: print(detail, flush=True))
         ep_kw = film._comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
-        if provider_name == "comfyui":
-            names = comfy.upload_many(images, **ep_kw)
-        else:
-            names = backend.upload_many(images) if hasattr(backend, "upload_many") else [backend.upload(p) for p in images]
+        control.check_pause(out, should_pause=pause_check)
+        with control.admission_scope(pause_check):
+            if provider_name == "comfyui":
+                names = comfy.upload_many(images, **ep_kw)
+            else:
+                names = backend.upload_many(images) if hasattr(backend, "upload_many") else [backend.upload(p) for p in images]
         st["seed"] = a.seed if a.seed is not None else random.randrange(10 ** 14, 10 ** 15)
         g = backend.graph(st["h3"], names, a.seconds, a.aspect, st["seed"])
         def record_submission(unknown):
@@ -95,12 +104,14 @@ def cmd_one(a):
                     st["comfyui_key_fp"] = key_fp
             st["submission_unknown"] = unknown
             save()
-        st["task"] = backend.submit_with_retry(
-            g,
-            log=lambda detail: print(detail, flush=True),
-            record_submission=record_submission,
-            **ep_kw,
-        )
+        control.check_pause(out, should_pause=pause_check)
+        with control.admission_scope(pause_check):
+            st["task"] = backend.submit_with_retry(
+                g,
+                log=lambda detail: print(detail, flush=True),
+                record_submission=record_submission,
+                **ep_kw,
+            )
         st["provider"] = provider_name
         if provider_name == "comfyui" and endpoint_url:
             st["comfyui_url"] = endpoint_url
@@ -218,12 +229,19 @@ def main():
             raise SystemExit(f"--image 要 1 到 {config.MAX_IMAGES} 张")
         if not config.MIN_SECONDS <= a.seconds <= config.MAX_SECONDS:
             raise SystemExit("--seconds 只能是 5 到 15")
-        cmd_one(a)
+        try:
+            cmd_one(a)
+        except control.JobPaused as exc:
+            control.emit_paused_diagnostic(exc, job_dir=Path(a.out).resolve())
+            raise SystemExit(control.EXIT_CODE_PAUSED) from exc
     elif a.cmd == "preflight":
         raise SystemExit(preflight.cli(sys.argv[2:]))
     elif a.cmd == "film":
         try:
             film.run(a.job, a.film, a.frames, a.redo, resume_frame_tasks=True, optimize_storyboard=a.optimize_storyboard)
+        except control.JobPaused as exc:
+            control.emit_paused_diagnostic(exc, job_dir=a.job.resolve())
+            raise SystemExit(control.EXIT_CODE_PAUSED) from exc
         except film.FilmValidationError as exc:
             raise SystemExit(str(exc)) from exc
         failed = film.Job(a.job).state.get("frame_failures") or []

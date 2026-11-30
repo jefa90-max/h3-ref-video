@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import config, http, media, rewrite, staging
+from . import config, control, http, media, rewrite, staging
 from .i18n import message
 
 ORIENT = {"9:16": "竖屏", "16:9": "横屏", "1:1": "方形"}
@@ -75,8 +75,12 @@ def is_moderation_error(error) -> bool:
 
 
 def task_pending(record) -> bool:
-    return bool(record.get("task") and record.get("error")
-                and not record.get("task_failed") and not record.get("moderation_error"))
+    return bool(
+        record.get("task")
+        and not record.get("task_failed")
+        and not record.get("moderation_error")
+        and (record.get("error") or not record.get("file"))
+    )
 
 
 def without_anchor_reference(text: str) -> str:
@@ -101,8 +105,10 @@ COMPOSITION_RULES = (
 
 def describe_composition(film: dict, shot: dict, *, previous_composition: dict | None = None,
                          known_scenes: dict | None = None, locked_looks: dict[str, str] | None = None,
-                         max_retries: int = 3, rules_override: str | None = None, infer=None) -> dict:
+                         max_retries: int = 3, rules_override: str | None = None, infer=None,
+                         should_pause=None) -> dict:
     """Describe only this shot's opening image, using earlier shots for continuity."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     shots = film.get("shots") or [shot]
     number = shots.index(shot) + 1
     visible = lambda item: {key: item.get(key, "") for key in ("camera", "action", "line")}
@@ -119,10 +125,11 @@ def describe_composition(film: dict, shot: dict, *, previous_composition: dict |
         key = config.llm_key()
 
         def infer(messages):
+            req_kw = {"should_pause": checker} if checker is not None else {}
             return http.request(llm["base_url"] + "/chat/completions", key,
                                 {"model": llm["composition_model"], "messages": messages,
                                  "max_tokens": 8000, "stream": False},
-                                timeout=600, tries=1)
+                                timeout=600, tries=1, **req_kw)
 
     base_messages = [{"role": "system", "content": COMPOSITION_RULES if rules_override is None else rules_override},
                      {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
@@ -130,6 +137,7 @@ def describe_composition(film: dict, shot: dict, *, previous_composition: dict |
     attempts = max(1, int(max_retries) + 1)
     last_error = ""
     for _ in range(attempts):
+        control.check_pause(should_pause=checker)
         out = infer(base_messages + retry_messages)
         http_status = out.get("_http_status") if isinstance(out, dict) else None
         if isinstance(out, dict) and ((isinstance(http_status, int) and http_status >= 400)
@@ -264,9 +272,11 @@ def _upload(path: Path) -> str:
     return url
 
 
-def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: None) -> str:
+def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: None, should_pause=None) -> str:
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     if len(refs) > config.MAX_IMAGES:
         raise SubmissionRejected(message("frame_too_many_refs", count=len(refs), limit=config.MAX_IMAGES))
+    control.check_pause(should_pause=checker)
     with tempfile.TemporaryDirectory() as tmp:
         urls = [_upload(media.shrink(Path(p), Path(tmp) / f"ref{i}.jpg")) for i, p in enumerate(refs)]
     body = {"model": config.IMAGE_MODEL, "prompt": text, "size": aspect, "resolution": config.IMAGE_RESOLUTION,
@@ -274,6 +284,7 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
     if urls:
         body["image_urls"] = urls
     key = config.apimart_key()
+    control.check_pause(should_pause=checker)
     before_submit()
     try:
         # A rejected submission must reach the caller before any HTTP-level retry.
@@ -357,12 +368,13 @@ def poll(task: str) -> dict:
 
 
 def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k: None, task: str | None = None,
-         *, settle=None) -> float:
+         *, settle=None, should_pause=None) -> float:
     """Draw one frame to `out`; `record(task=…)` is called with the task id before waiting, so a rerun resumes it.
     Returns the cost in CNY."""
     if not task:
+        submit_kw = {"should_pause": should_pause} if should_pause is not None else {}
         try:
-            task = submit(text, refs, aspect, before_submit=lambda: record(submission_unknown=True))
+            task = submit(text, refs, aspect, before_submit=lambda: record(submission_unknown=True), **submit_kw)
         except SubmissionRejected:
             record(submission_unknown=False)
             raise
