@@ -21,7 +21,7 @@ function renderResultActions() {
   const job = state.selectedJob;
   if (!job) return;
   const locked = state.submitting || running(job);
-  $("resume-job").disabled = locked || job.can_resume_video === false;
+  $("resume-job").disabled = locked || (job.can_resume_video === false && job.recovery_action !== "retrieve_only");
   $("continue-job").disabled = locked || !canGenerateVideo(job);
   $("assemble-job").disabled = locked || !job.can_assemble;
   $("rewrite-missing-prompts").disabled = locked || !job.can_rewrite_prompts || !(job.missing_h3_count > 0);
@@ -122,6 +122,10 @@ function createStoryboardCard(frame, job, carousel) {
     if (!frame.url) media.replaceChildren(element("p", "frame-placeholder hint", failureMessage));
     information.append(element("p", "hint", failureMessage),
       element("p", "hint", t("frameGenerationReason", { reason: frame.error })));
+  } else if (!running(job) && (frame.submission_unknown || frame.task_pending)) {
+    const pendingMessage = t(frame.submission_unknown ? "frameSubmissionUnknown" : "frameTaskPending");
+    if (!frame.url) media.replaceChildren(element("p", "frame-placeholder hint", pendingMessage));
+    information.append(element("p", "hint", pendingMessage));
   }
   const draftNote = element("p", "hint frame-draft-note", t("frameDraftUnapplied"));
   function updateDraftNote() {
@@ -334,9 +338,10 @@ function renderJob(job) {
   $("job-operation").textContent = t({ frames: "operationFrames", frame: "operationFrame", segment: "operationSegment", assemble: "operationAssemble", rewrite_segment: "operationRewriteSegment", rewrite_prompts: "operationRewritePrompts" }[job.operation] || "operationPipeline");
   $("job-created").textContent = dateLabel(job.created_at);
   const failed = ["failed", "interrupted"].includes(job.status);
+  const resumableStatus = failed || ["paused", "stopped"].includes(job.status);
   const activeStage = { pipeline: "stageGeneratingVideo", segment: "stageRegeneratingSegment", assemble: "stageAssembling", rewrite_segment: "stageRewritingPrompts", rewrite_prompts: "stageRewritingPrompts" }[job.operation] || "stageGeneratingFrames";
   const unfinishedClips = Boolean(job.can_resume_pipeline || (job.kind === "film" && (job.segments || []).length > 0 && (job.segments || []).some((segment) => !segment.url)));
-  const stage = failed ? "stageFailed" : running(job) ? activeStage : job.frame_failures ? "stageFramesIncomplete" : job.review_needed ? "stageReview" : (job.pending_assembly && job.assembly?.ready !== false) ? "stageAwaitingAssembly" : unfinishedClips ? "stagePromptsReady" : "stageFinished";
+  const stage = failed ? "stageFailed" : job.status === "paused" ? "stagePaused" : job.status === "stopped" ? "stageStopped" : running(job) ? activeStage : job.frame_failures ? "stageFramesIncomplete" : job.review_needed ? "stageReview" : (job.pending_assembly && job.assembly?.ready !== false) ? "stageAwaitingAssembly" : unfinishedClips ? "stagePromptsReady" : "stageFinished";
   $("stage-title").textContent = t(stage);
   $("stage-hint").textContent = t(stage === "stageReview" && review.kind === "script" ? "stageScriptReviewHint" : `${stage}Hint`);
   $("job-error").hidden = !job.error;
@@ -345,9 +350,9 @@ function renderJob(job) {
   $("frames-count").textContent = job.progress?.frames ?? 0;
   $("clips-count").textContent = job.progress?.clips ?? 0;
   $("files-count").textContent = job.artifacts?.length ?? 0;
-  $("resume-job").hidden = !failed && !job.can_resume_frames && !job.can_resume_pipeline;
-  $("resume-job").textContent = t(job.can_resume_frames ? "resumeFrames" : "resumeJob");
-  $("resume-hint").hidden = !failed && !job.can_resume_frames && !job.can_resume_pipeline;
+  $("resume-job").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline;
+  $("resume-job").textContent = t(job.recovery_action === "retrieve_only" ? "resumeRetrieveOnly" : job.can_resume_frames ? "resumeFrames" : "resumeJob");
+  $("resume-hint").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline;
   const blockedSegment = ["pipeline", "segment", "rewrite_segment", "rewrite_prompts"].includes(job.operation)
     ? (job.segments || []).find((segment) => (!job.segment_number || segment.number === job.segment_number) && (segment.submission_unknown || (segment.terminal_failed && (job.operation !== "rewrite_segment" && job.operation !== "rewrite_prompts" || job.can_resume_pipeline))))
     : null;
@@ -466,7 +471,12 @@ $("continue-job").addEventListener("click", async () => {
   if (canGenerateVideo(job)) await runJobAction(`/api/jobs/${encodeURIComponent(job.id)}/continue`, { review_version: job.review.version, approved: true });
 });
 $("resume-job").addEventListener("click", async () => {
-  if (state.selectedJob) await runJobAction(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, {});
+  const job = state.selectedJob;
+  if (!job) return;
+  const payload = {};
+  if (job.operation_id) payload.operation_id = job.operation_id;
+  if (job.recovery_action === "retrieve_only") payload.intent = "retrieve_only";
+  await runJobAction(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, payload);
 });
 renderPage = () => renderJob(state.selectedJob);
 

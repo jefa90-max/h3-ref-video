@@ -562,5 +562,14 @@
   "dialogue_limit": "Use CLI preflight to see {count} additional notes.",
   "dialogue_clean": "Dialogue preflight complete. No current notes.",
   "dialogue_submit_echo": "Review {count} preflight notes",
-  "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG."
+  "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG.",
+  "status_pausing": "Pausing",
+  "status_stopping": "Stopping",
+  "status_paused": "Paused",
+  "status_stopped": "Stopped",
+  "stagePaused": "Job paused",
+  "stagePausedHint": "No new paid items were dispatched after pause. Resume when ready to continue.",
+  "stageStopped": "Job stopped",
+  "stageStoppedHint": "Local worker stopped and saved remote task IDs remain preserved. Resume to retrieve or continue.",
+  "resumeRetrieveOnly": "Retrieve pending results (no new charges)"
 }
