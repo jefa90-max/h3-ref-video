@@ -26,6 +26,52 @@ Windows 使用 `python -m venv .venv` 创建环境，再运行 `.venv\Scripts\py
 
 演示媒体含 DEMO 标记，不联网、不收费，不模拟模型理解新提示词的效果。缺 ffmpeg 时仍能产出计划、图片和报告，日志会说明没有视频。
 
+<a id="first-offline-job"></a>
+## 首次离线演示接口闭环（First Offline Job）
+
+以下命令无需配置任何 API key，也不会发起外网或付费调用。所有写操作必须携带 `X-Workbench: 1` 请求头：
+
+```bash
+# 1. 拉取示例剧本并启动离线演示整片任务（首次会停在分镜审核态）
+JOB_ID=$(curl -sS http://127.0.0.1:7860/api/film/example | python3 -c '
+import json, sys
+film = json.load(sys.stdin)
+print(json.dumps({
+    "kind": "film", "demo": True, "demo_placeholders": True,
+    "frames": "shot", "film": film, "reference_bindings": {}
+}, ensure_ascii=False))
+' | curl -sS -X POST \
+  -H 'X-Workbench: 1' -H 'Accept-Language: zh-CN' -H 'Content-Type: application/json' \
+  --data-binary @- http://127.0.0.1:7860/api/jobs \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+echo "JOB_ID=$JOB_ID"
+
+# 2. 有界轮询分镜阶段（?include_logs=0 避免重复读取整份日志），并用 /logs 增量读取日志
+for _ in $(seq 1 40); do
+  SNAP=$(curl -sS "http://127.0.0.1:7860/api/jobs/${JOB_ID}?include_logs=0")
+  STATUS=$(echo "$SNAP" | python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+  [ "$STATUS" = "succeeded" ] && break
+  sleep 0.5
+done
+curl -sS "http://127.0.0.1:7860/api/jobs/${JOB_ID}/logs?offset=0&limit=100000"
+
+# 3. 提交分镜审核确认，继续生成演示视频与报告
+REVIEW_VER=$(echo "$SNAP" | python3 -c 'import json, sys; print(json.load(sys.stdin)["review"]["version"])')
+curl -sS -X POST \
+  -H 'X-Workbench: 1' -H 'Accept-Language: zh-CN' -H 'Content-Type: application/json' \
+  -d "{\"review_version\":\"${REVIEW_VER}\",\"approved\":true}" \
+  "http://127.0.0.1:7860/api/jobs/${JOB_ID}/continue" >/dev/null
+
+# 4. 有界轮询直至完整出片，核对 report.md 与 film.mp4（装有 ffmpeg 时产出 film.mp4）
+for _ in $(seq 1 60); do
+  FINAL=$(curl -sS "http://127.0.0.1:7860/api/jobs/${JOB_ID}?include_logs=0")
+  READY=$(echo "$FINAL" | python3 -c 'import json, sys; d=json.load(sys.stdin); print("1" if d["status"]=="succeeded" and not d["review_needed"] else "0")')
+  [ "$READY" = "1" ] && break
+  sleep 0.5
+done
+echo "$FINAL" | python3 -c 'import json, sys; print([a["name"] for a in json.load(sys.stdin)["artifacts"]])'
+```
+
 ## 配置真实 key
 
 打开「环境与密钥」，选择视频生成后端（`ComfyUI` 或 `RunningHub`）并填写对应参数与 `APIMART_API_KEY`，默认勾选保存到本机 `.env`，点击保存；保存后立即用于后续任务，服务重启也会沿用。选择 `ComfyUI` 时填写 `COMFYUI_URL`（支持英文逗号或换行填写多节点并发）、`COMFYUI_API_KEY`（公网 HTTPS 隧道必填，本机 HTTP 可留空）及可选的 `COMFYUI_CONCURRENCY`、`COMFYUI_PRESET`（默认 `full20`，可选 `8step` / `4step`）、`COMFYUI_RESOLUTION`（默认 `768p` 3D 潜空间二采，可选 `1088p` 3D 潜空间二采或 `544p` 单采快速档）、`COMFYUI_UPSCALE`（默认关闭）、`COLAB_GPU`（默认 `G4`，可选 `A100` / `H100`）、`COLAB_AUTO_START`（默认关闭）；页面顶部提供 ComfyUI / Colab 运行状态卡片用于只读探活、网页端 Google 账号登录授权（支持跨电脑复制链接）、按需一键启动主节点及第 2 节点、确认 Google Drive 授权与带在途保护的终止实例。选择 `RunningHub` 时填写 `RUNNINGHUB_API_KEY`。不勾选保存则只存当前服务内存。空白 key 保持已有值，已保存的 key 不回传浏览器。`.env` 已被 git 忽略，支持 POSIX 权限的平台使用 0600；key 不写入浏览器存储或任务 JSON。也可预先按 `.env.example` 手动配置；已 export 的环境变量在启动时优先于 .env。
@@ -210,7 +256,49 @@ curl -X POST -H 'X-Workbench: 1' -H 'Accept-Language: en' \
 
 校验与冲突沿用 HTTP 400，任务不存在 404，意外本地异常 500。此 POST 及单段／批量提示词转化接口（`/rewrite`）均返回 `application/problem+json`：`type=urn:workbench:error:<code>`、`title/status/detail/code/doc_anchor`，字段问题带 `field`，意外异常带 `instance` 关联本地脱敏日志；兼容保留 `error=detail`。异步改写／生成失败保存在对应片段 `error/attempt_error`，包含阶段、revision、恢复动作和费用副作用，不将 POST 接收成功当作视频已成功。
 
-升级前先停下正在运行的任务并备份任务输出目录（尤其 `state.json`、`inputs/`、`clips/`、`prompts/`）。旧任务不会自动迁移或重新规划。Python 和语言 JSON 已修改，**请自行重启工作台**后体验；本次没有启动或重启服务。
+升级前先停下正在运行的任务并备份**两处数据**：任务输出目录（`state.json`、`inputs/`、`clips/`、`frames/`、`prompts/`）以及 `.workbench/jobs/*.json`。旧任务不会自动迁移或重新规划。Python 和语言 JSON 已修改，**请自行重启工作台**后体验；本次没有启动或重启服务。
+
+<a id="job-control-errors"></a>
+## 任务控制接口、退出码 75 与安全回滚
+
+工作台新增一组面向运维与 Agent 的任务管理接口（所有写接口均要求同源与 `X-Workbench: 1`，可选 JSON 请求体允许空字节，非空须为 `Content-Type: application/json` 对象；错误统一返回 RFC 9457 `application/problem+json`，含 `code`、`detail`、`fix`、`recovery`、`context`、`doc_anchor` 及兼容字段 `error`；`/api/config` 字段校验错误亦返回 RFC 9457 并附带 `field`）：
+
+| 接口 | 方法 | 作用与参数 | 付费副作用 | 典型错误码 |
+| --- | --- | --- | --- | --- |
+| `/api/jobs/<id>/pause` | `POST` | 优雅暂停：写入运行作用域 `inputs/control.json`，仅等待已接单在途项落盘，不再派发新付费请求；可选 `{"operation_id": "..."}` | 无新扣费；已接单远端任务保留并等待落盘 | `400 job_not_active`、`409 job_operation_mismatch`、`415 request_content_type_invalid` |
+| `/api/jobs/<id>/stop` | `POST` | 立即停止本地进程树并释放工作台锁；可选 `{"operation_id": "...", "wait_seconds": 1.5}`（`0..15`） | 不取消已接单远端任务，全部 `task_id` 保留在 `state.json` | 见下方权威响应表 |
+| `/api/jobs/<id>/resume` | `POST` | 续跑原任务；可选 `{"operation_id": "...", "intent": "retrieve_only"}`。传 `intent="retrieve_only"` 时强制只轮询取回已接单任务，禁止派发新付费项 | `retrieve_only` 为零新扣费；普通续跑继续未提交项（可能产生新费用） | `400 resume`、`400 resume_retrieve_none`、`409 job_operation_mismatch` |
+| `/api/jobs/<id>` | `DELETE` | 仅删除 `.workbench/jobs/<id>.{json,log}`，**绝不删除**磁盘 `output_dir`；默认阻止删除存在未结清远端任务或状态损坏的记录；放弃时可带 `?force=1` 与 `{"acknowledge_unsettled": true}`（仍禁止删除运行中任务） | 无本地文件删除，无远端扣费 | `400 job_delete_active`、`400 job_delete_unsettled_tasks`、`404 not_found`、`500 job_delete_io_error` |
+| `/api/jobs/<id>/open-folder` | `POST` | 在本机文件管理器打开已登记的 `output_dir`（禁止请求体传 `path`；macOS 使用 `open -a Finder --` 并拒绝 `.app`/`.bundle`/`.pkg` 等包及符号链接；Windows 使用 `os.startfile(..., "explore")` 并拒绝 UNC；Linux 检查 `xdg-open` 与 `DISPLAY`/`WAYLAND_DISPLAY`） | 无 | `400 open_folder_client_path_forbidden`、`400 open_folder_unsafe_target`、`400 open_folder_headless`、`400 open_folder_unavailable`、`404 job_output_dir_missing`、`500 open_folder_failed` |
+| `/api/jobs/<id>/prefill` | `GET` | 递归白名单投影复刻参数（彻底剥离本地路径与未知嵌套键，返回 `references_omitted`、`omitted_reference_count`、`demo_placeholders` 并将超 `3600s` 累计时间线转为合法原始镜长） | 无 | `404 job_prefill_missing`、`400 job_prefill_corrupt` |
+| `/api/jobs/<id>/logs` | `GET` | 增量日志游标读取：`?offset=<n>&limit=<m>&generation=<g>`（`limit` 范围 `4096..262144`，默认 `100000`），返回 `next_offset`、`chunk`、`truncated`、`reset`、`generation`；`GET /api/jobs/<id>?include_logs=0` 可省略日志体（默认 `1` 兼容旧版结果页） | 无 | `400 invalid_log_offset`、`400 job_log_unsafe`、`404 not_found` |
+
+### `POST /api/jobs/<id>/stop` 权威响应与重放契约
+
+| 场景 | HTTP 状态码 | 响应形态 | 说明 |
+| --- | --- | --- | --- |
+| 在 `wait_seconds` 内完成停止 | `200 OK` | 扁平任务快照（`status: "stopped"`） | 本地进程树已退出并释放锁，已接单 `task_id` 保留 |
+| 超出 `wait_seconds` 仍在停止 | `202 Accepted` | 扁平任务快照（`status: "stopping"`）+ 顶层 `poll_url` | 客户端按 `poll_url` 轮询至终态 |
+| 本地进程树清理无法验证 | `500 Internal Server Error` | RFC 9457 `job_stop_cleanup_failed` + `job` 扩展字段 | 工作台保持锁定，避免孤儿进程与新任务并发扣费 |
+| 任务已处于 `stopped` 且 `operation_id` 匹配 | `200 OK` | 扁平任务快照（幂等重放） | 可安全重试 |
+| 携带的 `operation_id` 与当前运行不匹配 | `409 Conflict` | RFC 9457 `job_operation_mismatch` | 先 `GET /api/jobs/<id>` 刷新后再决定动作 |
+| 其他终态，或未带匹配 `operation_id` 的 `stopped` | `400 Bad Request` | RFC 9457 `job_not_active` | 终态任务请使用 `/resume` 或重新创建 |
+
+### 子进程退出码 `75`（`JOB_PAUSED`）
+
+受工作台托管的 worker（带 `H3_WORKBENCH_WORKER=1` 与 `H3_WORKBENCH_OPERATION_ID`）在命中同一次运行的 `inputs/control.json` 暂停信号时，会在任意新付费请求提交前优雅退出，仅向 `stderr` 输出含 `JOB_PAUSED`、`operation_id`、`side_effects: partial` 与恢复指引的结构化诊断，并以退出码 `75` 结束（工作台将其结算为 `status: "paused", error: null`）。直接运行的 CLI 命令不会受历史 `control.json` 阻断；工作台运行期间，应优先通过 `POST /api/jobs/<id>/resume` 恢复，避免与直接 CLI 并发写入同一目录。
+
+### 安全静默回滚（Downgrade）
+
+如需回滚到旧版代码，请先等待或停止全部运行中任务并确认工作台已完全退出，备份 `output_dir` 与 `.workbench/jobs/*.json`，然后执行离线降级脚本：
+
+```bash
+.venv/bin/python scripts/prepare_downgrade.py
+# 如需预检不落盘：
+.venv/bin/python scripts/prepare_downgrade.py --dry-run
+```
+
+该脚本全程持有工作台单实例锁（`server.lock`），若检测到活跃进程、锁未释放，或存在旧版无法识别的无错 `task_pending` 分镜任务，会直接拒绝转换并提示先用 `POST /api/jobs/<id>/resume`（`{"intent": "retrieve_only"}`）取回；全部检查通过后，仅将静止的 `paused`/`stopped` 记录转为旧版可续跑的 `interrupted`，不修改任何 `state.json`，可幂等重复执行。Windows 离线发布包已内置 `scripts/prepare_downgrade.py`。
 
 单段修复完成后，若原整片仍有未决任务或未开始片段，全局「续跑」会继续原整片范围：已接单段只轮询原 task，完成段不重画、不重生成，未开始段按原计划继续。终态失败和未知接单仍各自受门禁保护。原词的旧 `{version}` 请求只复用旧 H3，不增加文字改写；未改源词也不会被自动标成手改覆盖。
 
