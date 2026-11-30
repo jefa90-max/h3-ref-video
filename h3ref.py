@@ -127,15 +127,18 @@ def cmd_one(a):
         print(f"已提交，预计 ¥{backend.estimate_cny(a.seconds)}、4–6 分钟", flush=True)
     else:
         if provider_name == "comfyui":
-            endpoint_url = str(st.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
+            vcfg = film._safe_video_settings(drain_only=drain_only)
+            endpoint_url = str(st.get("comfyui_url") or "").strip() or (vcfg["comfyui_url"] or None)
             if endpoint_url and film._is_trycloudflare_url(endpoint_url):
-                cur_urls = config.video_settings()["comfyui_urls"]
+                cur_urls = vcfg["comfyui_urls"]
                 if endpoint_url not in cur_urls:
                     for cand in cur_urls:
                         if cand == endpoint_url or not film._is_trycloudflare_url(cand):
                             continue
                         try:
-                            comfy.assert_resume_endpoint_key_allowed(cand, expected_key_fp=st.get("comfyui_key_fp"))
+                            comfy.assert_resume_endpoint_key_allowed(
+                                cand, expected_key_fp=st.get("comfyui_key_fp"), allow_invalid_config=drain_only
+                            )
                         except RuntimeError:
                             continue
                         if comfy.has_task(st["task"], base_url=cand):
@@ -144,13 +147,15 @@ def cmd_one(a):
                             st["comfyui_url"] = cand
                             save()
                             break
-            comfy.assert_resume_endpoint_key_allowed(endpoint_url, expected_key_fp=st.get("comfyui_key_fp"))
+            comfy.assert_resume_endpoint_key_allowed(
+                endpoint_url, expected_key_fp=st.get("comfyui_key_fp"), allow_invalid_config=drain_only
+            )
     provider_name = str(st.get("provider") or "runninghub").strip().lower()
     backend = comfy if provider_name == "comfyui" else rh
     if provider_name == "comfyui" and not endpoint_url:
-        endpoint_url = str(st.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
-    ep_kw = film._comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
-    multi_node = provider_name == "comfyui" and len(config.video_settings()["comfyui_urls"]) > 1
+        endpoint_url = str(st.get("comfyui_url") or "").strip() or (film._safe_video_settings(drain_only=drain_only)["comfyui_url"] or None)
+    ep_kw = film._comfy_endpoint_kwargs(endpoint_url, drain_only=drain_only) if provider_name == "comfyui" else {}
+    multi_node = provider_name == "comfyui" and len(film._safe_video_settings(drain_only=drain_only)["comfyui_urls"]) > 1
     poll_interval = 5 if provider_name == "comfyui" else 20
     poll_limit = 1440 if provider_name == "comfyui" else 360
     last_progress_sig = None

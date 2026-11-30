@@ -321,10 +321,7 @@ def resumable_comfyui_state(job, env):
             return None
         if not cleaned:
             return None
-        key_env = (
-            {**env, "COMFYUI_URL": cleaned, "COMFYUI_URLS": "", "COMFYUI_PRESET": ""}
-            if vcfg_invalid else env
-        )
+        key_env = config.drain_video_env(env) if vcfg_invalid else env
         try:
             comfy.assert_resume_endpoint_key_allowed(
                 cleaned,
@@ -510,7 +507,11 @@ def preflight(job, env):
             saved_urls, needs_pool = resumable_comfyui_state(job, env)
             if saved_urls:
                 if not needs_pool:
-                    check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(saved_urls)}
+                    check_env = (
+                        config.drain_video_env(env, comfyui_urls=saved_urls)
+                        if drain_only
+                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(saved_urls)}
+                    )
                 elif env.get("COMFYUI_URL", "").strip():
                     merged_urls = list(dict.fromkeys([*config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL"), *saved_urls]))
                     check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}

@@ -347,8 +347,45 @@ def comfy_url(environ=None) -> str:
     return comfy_urls(environ)[0]
 
 
+_VIDEO_NON_KEY_VARS = (
+    "VIDEO_PROVIDER",
+    "COMFYUI_URL",
+    "COMFYUI_PRESET",
+    "COMFYUI_RESOLUTION",
+    "COMFYUI_UPSCALE",
+    "COMFYUI_CONCURRENCY",
+    "RUNNINGHUB_CONCURRENCY",
+    "COLAB_GPU",
+    "COLAB_AUTO_START",
+    "COLAB_AUTH",
+)
+
+
+def drain_video_env(environ=None, *, comfyui_urls: list[str] | None = None) -> dict[str, str]:
+    """Return a copy of environ with non-key video_settings() vars reset for drain-only recovery.
+
+    Preserves API keys and valid configured COMFYUI_URL (unless comfyui_urls overrides it),
+    never injecting unverified saved URLs into configured origins.
+    """
+    source = os.environ if environ is None else environ
+    out = dict(source)
+    for var in _VIDEO_NON_KEY_VARS:
+        out[var] = ""
+    if comfyui_urls is not None:
+        out["COMFYUI_URL"] = format_endpoint_urls(list(comfyui_urls))
+    else:
+        raw_urls = str(source.get("COMFYUI_URL") or "").strip()
+        if raw_urls:
+            try:
+                out["COMFYUI_URL"] = format_endpoint_urls(parse_endpoint_urls(raw_urls, "COMFYUI_URL"))
+            except ValueError:
+                out["COMFYUI_URL"] = ""
+    return out
+
+
 def comfy_key(environ=None) -> str:
-    return video_settings(environ)["comfyui_api_key"]
+    values = os.environ if environ is None else environ
+    return str(values.get("COMFYUI_API_KEY") or "").strip()
 
 
 def apimart_key() -> str:

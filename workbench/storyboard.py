@@ -343,9 +343,14 @@ def run(request):
         film._IN_WORKBENCH_RUNNER.active = True
         try:
             opt_kw = {} if request.get("optimize_storyboard", True) else {"optimize_storyboard": False}
+            run_redo = None
             if request.get("drain_only"):
                 opt_kw["drain_only"] = True
-            film.run(out, out / "inputs" / "film.json", request["frames"], **opt_kw)
+                if request.get("redo") and not request.get("reset_applied"):
+                    run_redo = list(request.get("redo") or [])
+                if request.get("drain_no_assemble") or review_state(out).get("dirty_segments"):
+                    opt_kw["no_assemble"] = True
+            film.run(out, out / "inputs" / "film.json", request["frames"], run_redo, **opt_kw)
         finally:
             film._IN_WORKBENCH_RUNNER.active = False
 

@@ -201,16 +201,19 @@ def create_app(storage=None, env_path=None):
                 if stopping and (stopping & check_urls):
                     raise InputError("comfy_runtime_action", detail=colab_runtime.message("colab_busy"))
             _check_not_stopping()
-            probe_env = (
-                {**env_with_lang, "COMFYUI_URLS": "", "COMFYUI_PRESET": ""}
-                if vcfg_invalid else env_with_lang
-            )
             probe_urls = list(vcfg["comfyui_urls"])
-            if not needs_pool_url and saved_resume_urls:
+            if vcfg_invalid:
+                if not saved_resume_urls:
+                    raise InputError("comfy_offline")
+                probe_urls = list(saved_resume_urls)
+                probe_env = config.drain_video_env(env_with_lang, comfyui_urls=probe_urls)
+            elif not needs_pool_url and saved_resume_urls:
                 has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
                 reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
                 probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
-                probe_env = {**probe_env, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
+                probe_env = {**env_with_lang, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
+            else:
+                probe_env = env_with_lang
             probe = colab_runtime.probe_comfyui(probe_env)
             if probe["online"]:
                 _check_not_stopping()

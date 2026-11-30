@@ -798,7 +798,11 @@ def preflight(request, env):
     if seg_provider == 'comfyui' and staged.get('task'):
         saved_urls, needs_pool = resumable_comfyui_state(request, env)
         if saved_urls and not needs_pool:
-            check_env = {**env, 'COMFYUI_URL': config.format_endpoint_urls(saved_urls)}
+            check_env = (
+                config.drain_video_env(env, comfyui_urls=saved_urls)
+                if request.get('drain_only')
+                else {**env, 'COMFYUI_URL': config.format_endpoint_urls(saved_urls)}
+            )
     missing_video = video_provider_missing_keys(seg_provider, check_env)
     if missing_video:
         raise InputError('keys', names=', '.join(missing_video))

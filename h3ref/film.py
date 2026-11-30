@@ -10,6 +10,7 @@ Frame modes (--frames):
 """
 import copy
 import errno
+import contextvars
 import hashlib
 import json
 import math
@@ -49,20 +50,39 @@ def _is_trycloudflare_url(url: str | None) -> bool:
     return parts.scheme.lower() == "https" and host.endswith(".trycloudflare.com") and len(host) > len(".trycloudflare.com")
 
 
+_DRAIN_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("h3ref_film_drain_only", default=False)
+
+
+def _is_drain_only(drain_only: bool = False) -> bool:
+    return bool(drain_only or _DRAIN_ONLY.get() or os.environ.get("H3_DRAIN_ONLY") == "1")
+
+
+def _safe_video_settings(drain_only: bool = False) -> dict:
+    try:
+        return config.video_settings()
+    except ValueError:
+        if not _is_drain_only(drain_only):
+            raise
+        return config.video_settings(config.drain_video_env())
+
+
 def _relocate_trycloudflare_endpoint(job, seg_idx: int, rec: dict, endpoint_url: str | None) -> str | None:
     if not endpoint_url or not _is_trycloudflare_url(endpoint_url):
         return endpoint_url
     task_id = str(rec.get("task") or "").strip()
     if not task_id:
         return endpoint_url
-    cur_urls = config.video_settings()["comfyui_urls"]
+    drain_mode = _is_drain_only()
+    cur_urls = _safe_video_settings(drain_mode)["comfyui_urls"]
     if endpoint_url in cur_urls:
         return endpoint_url
     for cand in cur_urls:
         if cand == endpoint_url or not _is_trycloudflare_url(cand):
             continue
         try:
-            comfy.assert_resume_endpoint_key_allowed(cand, expected_key_fp=rec.get("comfyui_key_fp"))
+            comfy.assert_resume_endpoint_key_allowed(
+                cand, expected_key_fp=rec.get("comfyui_key_fp"), allow_invalid_config=drain_mode
+            )
         except RuntimeError:
             continue
         if comfy.has_task(task_id, base_url=cand):
@@ -752,11 +772,11 @@ def _video_provider_name(rec: dict | None = None) -> str:
     return config.video_settings()["provider"]
 
 
-def _comfy_endpoint_kwargs(endpoint_url: str | None) -> dict:
+def _comfy_endpoint_kwargs(endpoint_url: str | None, *, drain_only: bool = False) -> dict:
     """Pass base_url explicitly when routing across multiple nodes or to a non-default saved endpoint."""
     if not endpoint_url:
         return {}
-    vcfg = config.video_settings()
+    vcfg = _safe_video_settings(drain_only)
     urls = vcfg["comfyui_urls"]
     if len(urls) > 1 or (urls and endpoint_url != urls[0]) or not urls:
         return {"base_url": endpoint_url}
@@ -935,9 +955,12 @@ def _generate_segment(
                 job.log("submitted", f"seg{i + 1}", f"seed {seed}", f"≈¥{backend.estimate_cny(seg['seconds'])}")
                 rec = job.state["segs"][str(i)]
         elif provider_name == "comfyui":
-            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
+            drain_mode = _is_drain_only()
+            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (_safe_video_settings(drain_mode)["comfyui_url"] or None)
             endpoint_url = _relocate_trycloudflare_endpoint(job, i, rec, endpoint_url)
-            comfy.assert_resume_endpoint_key_allowed(endpoint_url, expected_key_fp=rec.get("comfyui_key_fp"))
+            comfy.assert_resume_endpoint_key_allowed(
+                endpoint_url, expected_key_fp=rec.get("comfyui_key_fp"), allow_invalid_config=drain_mode
+            )
             if node_pool is not None and endpoint_url:
                 node_pool.reserve_inflight(endpoint_url)
                 reserved_inflight_endpoint = endpoint_url
@@ -945,7 +968,7 @@ def _generate_segment(
         provider_name = _video_provider_name(rec)
         backend = comfy if provider_name == "comfyui" else rh
         if provider_name == "comfyui" and not endpoint_url:
-            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
+            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (_safe_video_settings()["comfyui_url"] or None)
         ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
         extra_provider = {"provider": provider_name, **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {})}
         job.put("segs", str(i), phase="poll")
@@ -1052,6 +1075,15 @@ def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
 
 
 def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
+    token = _DRAIN_ONLY.set(True) if drain_only else None
+    try:
+        return _stage_generate_impl(job, film, segs, pics, mode, should_pause=should_pause, drain_only=drain_only)
+    finally:
+        if token is not None:
+            _DRAIN_ONLY.reset(token)
+
+
+def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
     (job.dir / "clips").mkdir(exist_ok=True)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     chained = any(p["kind"] == "prev" for ps in pics.values() for p in ps)
@@ -1075,7 +1107,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
             pool = ThreadPoolExecutor(max_workers)
             try:
                 pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
-                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]], **pause_kw) for s in inflight_segs]
+                futures = [pool.submit(contextvars.copy_context().run, gen_segment, job, film, s, pics[s["idx"]], **pause_kw) for s in inflight_segs]
                 for future in futures:
                     try:
                         future.result()
@@ -1155,6 +1187,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
 
         def run_inflight(seg):
+            drain_tok = _DRAIN_ONLY.set(True) if drain_only else None
             try:
                 if node_pool is not None:
                     return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, **pause_kw)
@@ -1164,6 +1197,9 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 if node_pool is not None:
                     node_pool.notify_all()
                 raise
+            finally:
+                if drain_tok is not None:
+                    _DRAIN_ONLY.reset(drain_tok)
 
         def run_other(seg):
             if abort.is_set():
@@ -1571,7 +1607,7 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
 
 def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
         *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
-        should_pause=None, drain_only: bool = False) -> Path:
+        should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
     job = Job(job_dir)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     if film_path:
@@ -1610,7 +1646,7 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
     try:
         failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
     except control.JobPaused:
-        if drain_only and any(_has_inflight_task(job, s) for s in segs):
+        if (drain_only or (pause_check is not None and pause_check())) and any(_has_inflight_task(job, s) for s in segs):
             stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
         raise
     if failures:
@@ -1624,12 +1660,21 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
     if drain_only or (pause_check is not None and pause_check()):
         if any(_has_inflight_task(job, s) for s in segs):
             stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
-        if (pause_check is not None and pause_check()) or not _all_segments_complete(job, segs):
+        if (
+            (pause_check is not None and pause_check())
+            or (drain_only and (bool(redo) or no_assemble))
+            or not _all_segments_complete(job, segs)
+        ):
             raise control.JobPaused(control_path=control.control_file(job.dir))
     else:
         if preexisting_segment_blocker(job, segs) is None:
             prompt_kw = {"should_pause": pause_check} if pause_check is not None else {}
-            stage_prompts(job, film, segs, pics, **prompt_kw)
+            try:
+                stage_prompts(job, film, segs, pics, **prompt_kw)
+            except control.JobPaused:
+                if any(_has_inflight_task(job, s) for s in segs):
+                    stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+                raise
         if pause_check is not None and pause_check():
             if any(_has_inflight_task(job, s) for s in segs):
                 stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)

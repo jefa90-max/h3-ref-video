@@ -145,11 +145,17 @@ def assert_resume_endpoint_key_allowed(
     *,
     expected_key_fp: str | None = None,
     environ=None,
+    allow_invalid_config: bool = False,
 ) -> None:
     """Block sending a rotated/new COMFYUI_API_KEY to a previously removed remote endpoint."""
     if not endpoint_url:
         return
-    vcfg = config.video_settings(environ)
+    try:
+        vcfg = config.video_settings(environ)
+    except ValueError:
+        if not (allow_invalid_config or (environ is None and os.environ.get("H3_DRAIN_ONLY") == "1")):
+            raise
+        vcfg = config.video_settings(config.drain_video_env(environ))
     key = key_for_endpoint(endpoint_url, vcfg["comfyui_api_key"])
     if not key:
         return
