@@ -1481,6 +1481,63 @@ class ColabRuntimeTest(unittest.TestCase):
                 proc.kill.assert_called_once()
             run_mock.assert_not_called()
 
+    def test_bounded_logs_env_clamping_alerts_and_chunk_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+
+            # 1. H3_COLAB_MAX_LOGS safe parsing, clamping (20..2000), default 200.
+            self.assertEqual(colab_runtime._max_slot_logs({}), 200)
+            self.assertEqual(colab_runtime._max_slot_logs({"H3_COLAB_MAX_LOGS": "not-a-number"}), 200)
+            self.assertEqual(colab_runtime._max_slot_logs({"H3_COLAB_MAX_LOGS": "5"}), 20)
+            self.assertEqual(colab_runtime._max_slot_logs({"H3_COLAB_MAX_LOGS": "99999"}), 2000)
+            self.assertEqual(colab_runtime._max_slot_logs({"H3_COLAB_MAX_LOGS": "50"}), 50)
+
+            # 2. Ring buffer truncation + logs_truncated + log_alert_seq/counts in status().
+            with patch.dict(os.environ, {"H3_COLAB_MAX_LOGS": "25"}):
+                for idx in range(30):
+                    mgr._append_log(f"line {idx}", slot="primary")
+                mgr._append_log("[WARN] disk low", slot="primary")
+                mgr._append_log("Traceback (most recent call last):", slot="primary")
+                mgr._append_log("  File 'a.py', line 1, in <module>", slot="primary")
+                mgr._append_log("RuntimeError: boom", slot="primary")
+                self.assertEqual(len(mgr._logs_tail("primary")), 25)
+                env = {"COMFYUI_URL": "https://demo.trycloudflare.com", "COLAB_BIN": ""}
+                with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+                     patch.object(colab_runtime, "find_colab_bin", return_value=None):
+                    st = mgr.status({**env, "H3_COLAB_MAX_LOGS": "25"})
+                self.assertEqual(len(st["logs"]), 25)
+                self.assertTrue(st["logs_truncated"])
+                self.assertEqual(st["log_alert_counts"], {"warn": 1, "error": 1})
+                self.assertEqual(st["log_alert_seq"], 2)
+                pri_node = st["managed_nodes"][0]
+                self.assertTrue(pri_node["logs_truncated"])
+                self.assertEqual(pri_node["log_alert_counts"], {"warn": 1, "error": 1})
+                self.assertEqual(pri_node["log_alert_seq"], 2)
+
+            # 3. _run_command chunk reader caps single oversized line (64KB) & total collected (2 MiB head/tail).
+            script = Path(tmp) / "chatty.py"
+            script.write_text(
+                "import sys\n"
+                "sys.stdout.write('HEAD_MARKER\\n')\n"
+                "sys.stdout.write('A' * 100000 + '\\n')\n"
+                "for i in range(400):\n"
+                "    sys.stdout.write(f'mid-{i}-' + ('B' * 8000) + '\\n')\n"
+                "sys.stdout.write('[start_colab] TUNNEL READY (AUTH PROTECTED): https://tail-ok-1.trycloudflare.com\\n')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            rc, output = mgr._run_command(sys.executable, "", [str(script)], timeout=15.0, slot="secondary")
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(len(output.encode("utf-8")), 2 * 1024 * 1024 + 4096)
+            self.assertIn("HEAD_MARKER", output)
+            self.assertEqual(
+                colab_runtime.parse_tunnel_ready_url(output),
+                "https://tail-ok-1.trycloudflare.com",
+            )
+            # Stored slot log line was capped <= 64KB + marker.
+            for entry in mgr._logs_tail("secondary"):
+                self.assertLessEqual(len(entry), 65536 + 64)
+
 
 if __name__ == "__main__":
     unittest.main()

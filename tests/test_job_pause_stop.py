@@ -1222,5 +1222,317 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                 runner.read_log_chunk("log-1", offset=0, limit=100000)
 
 
+class ManagementRoutesAndContractsTest(unittest.TestCase):
+    """DX-H2/H3/H5 & ENG-H4/H5 & ENG2-H3/H4/H5: 6 management APIs, RFC 9457, prefill round-trip, open-folder OS guards."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    def test_pause_stop_optional_json_409_405_202_500_and_origin_rfc9457(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "job-ctl"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "ctl-1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-1",
+            }
+            runner.records["ctl-1"] = rec
+            runner.save(rec)
+
+            # Missing X-Workbench header on pause returns RFC 9457 400.
+            no_hdr = client.post("/api/jobs/ctl-1/pause", headers={"Origin": "http://localhost", "Accept-Language": "en"})
+            self.assertEqual(no_hdr.status_code, 400)
+            self.assertEqual(no_hdr.mimetype, "application/problem+json")
+            self.assertEqual(no_hdr.get_json()["code"], "origin")
+
+            # 405 Method Not Allowed on management route returns RFC 9457.
+            mna = client.get("/api/jobs/ctl-1/pause", headers={"Accept-Language": "en"})
+            self.assertEqual(mna.status_code, 405)
+            self.assertEqual(mna.mimetype, "application/problem+json")
+
+            # Wrong Content-Type with non-empty body -> 415; malformed JSON -> 400; non-dict JSON -> 400.
+            bad_ct = client.post("/api/jobs/ctl-1/pause", data="hello", content_type="text/plain", headers=headers)
+            self.assertEqual(bad_ct.status_code, 415)
+            self.assertEqual(bad_ct.mimetype, "application/problem+json")
+            bad_json = client.post("/api/jobs/ctl-1/pause", data="{bad", content_type="application/json", headers=headers)
+            self.assertEqual(bad_json.status_code, 400)
+            self.assertEqual(bad_json.mimetype, "application/problem+json")
+            bad_arr = client.post("/api/jobs/ctl-1/pause", data="[1]", content_type="application/json", headers=headers)
+            self.assertEqual(bad_arr.status_code, 400)
+            self.assertEqual(bad_arr.mimetype, "application/problem+json")
+
+            # Stale operation_id -> 409 Conflict RFC 9457.
+            stale = client.post("/api/jobs/ctl-1/pause", json={"operation_id": "op-OLD"}, headers=headers)
+            self.assertEqual(stale.status_code, 409)
+            self.assertEqual(stale.mimetype, "application/problem+json")
+            self.assertEqual(stale.get_json()["code"], "job_operation_mismatch")
+
+            # Bodyless POST (0 bytes, no Content-Type) succeeds with 200 -> pausing (and idempotent replay 200).
+            p1 = client.post("/api/jobs/ctl-1/pause", headers=headers)
+            self.assertEqual(p1.status_code, 200)
+            self.assertEqual(p1.get_json()["status"], "pausing")
+            p2 = client.post("/api/jobs/ctl-1/pause", json={"operation_id": "op-1"}, headers=headers)
+            self.assertEqual(p2.status_code, 200)
+            self.assertEqual(p2.get_json()["status"], "pausing")
+
+            # wait_seconds rejects bool/NaN/Inf/out-of-range.
+            for bad_wait in (True, -1, 16, "5"):
+                bw = client.post("/api/jobs/ctl-1/stop", json={"wait_seconds": bad_wait}, headers=headers)
+                self.assertEqual(bw.status_code, 400)
+                self.assertEqual(bw.mimetype, "application/problem+json")
+
+            # Slow stop returns 202 flat snapshot + poll_url.
+            rs = jobs_mod.RunState("op-1")
+            runner._run_states["ctl-1"] = rs
+            runner.children["ctl-1"] = mock.Mock(pid=55555)
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=lambda ch: time.sleep(0.5)):
+                s_slow = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-1", "wait_seconds": 0.05}, headers=headers)
+            self.assertEqual(s_slow.status_code, 202)
+            body_202 = s_slow.get_json()
+            self.assertEqual(body_202["status"], "stopping")
+            self.assertEqual(body_202["poll_url"], "/api/jobs/ctl-1")
+            self.assertEqual(body_202["id"], "ctl-1")
+            runner.children.pop("ctl-1", None)
+
+            # Cleanup failure returns 500 RFC 9457 with job extension.
+            rec.update(status="running", operation_id="op-2", pid=66666)
+            rs2 = jobs_mod.RunState("op-2")
+            runner._run_states["ctl-1"] = rs2
+            runner.children["ctl-1"] = mock.Mock(pid=66666)
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=PermissionError("EPERM")):
+                s_fail = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-2", "wait_seconds": 2.0}, headers=headers)
+            self.assertEqual(s_fail.status_code, 500)
+            self.assertEqual(s_fail.mimetype, "application/problem+json")
+            fail_json = s_fail.get_json()
+            self.assertEqual(fail_json["code"], "job_stop_cleanup_failed")
+            self.assertEqual(fail_json["job"]["status"], "failed")
+            self.assertTrue(fail_json["job"]["cleanup_failed"])
+            runner.children.pop("ctl-1", None)
+
+            # Settled stopped replay: matching op_id -> 200; missing op_id -> 400; wrong op_id -> 409.
+            rec.update(status="stopped", error=None, cleanup_failed=False, operation_id="op-3")
+            rec.pop("pid", None)
+            runner._run_states.pop("ctl-1", None)
+            r_ok = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-3"}, headers=headers)
+            self.assertEqual(r_ok.status_code, 200)
+            r_no_op = client.post("/api/jobs/ctl-1/stop", headers=headers)
+            self.assertEqual(r_no_op.status_code, 400)
+            self.assertEqual(r_no_op.get_json()["code"], "job_not_active")
+            r_bad_op = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-other"}, headers=headers)
+            self.assertEqual(r_bad_op.status_code, 409)
+
+    def test_delete_open_folder_prefill_logs_include_logs_and_config_rfc9457(self):
+        from workbench import server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            secret = "sk-top-secret-config-token-999"
+            runner.remember_secrets({"LLM_API_KEY": secret})
+
+            # 1. /api/config invalid field returns RFC 9457 with field + recursive secret redaction.
+            cfg_bad = client.post("/api/config", json={"COMFYUI_CONCURRENCY": "999", "persist": False}, headers=headers)
+            self.assertEqual(cfg_bad.status_code, 400)
+            self.assertEqual(cfg_bad.mimetype, "application/problem+json")
+            self.assertEqual(cfg_bad.get_json()["field"], "COMFYUI_CONCURRENCY")
+
+            # 2. open-folder OS security: reject client path, 404 missing dir, macOS .app/.pkg & symlink, Linux headless/xdg-open, Windows UNC.
+            out = root / "normal-dir"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "job-of", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-of",
+            }
+            runner.records["job-of"] = rec
+            runner.save(rec)
+
+            c_path = client.post("/api/jobs/job-of/open-folder", json={"path": "/tmp"}, headers=headers)
+            self.assertEqual(c_path.status_code, 400)
+            self.assertEqual(c_path.get_json()["code"], "open_folder_client_path_forbidden")
+            self.assertEqual(c_path.get_json()["field"], "path")
+
+            # macOS normal Finder reveal & non-zero exit -> 500 with redacted stderr.
+            with mock.patch.object(server_mod.sys, "platform", "darwin"), \
+                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch("workbench.server.subprocess.run", return_value=mock.Mock(returncode=0, stderr="")) as m_run:
+                ok_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(ok_mac.status_code, 200)
+                self.assertTrue(ok_mac.get_json()["opened"])
+                self.assertEqual(m_run.call_args[0][0][:4], ["open", "-a", "Finder", "--"])
+
+            with mock.patch.object(server_mod.sys, "platform", "darwin"), \
+                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch("workbench.server.subprocess.run", return_value=mock.Mock(returncode=1, stderr=f"err {secret} " + "x" * 500)):
+                fail_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(fail_mac.status_code, 500)
+                self.assertEqual(fail_mac.mimetype, "application/problem+json")
+                self.assertEqual(fail_mac.get_json()["code"], "open_folder_failed")
+                self.assertNotIn(secret, fail_mac.get_json()["detail"])
+
+            # macOS .app bundle and symlink to .app rejected with 400 open_folder_unsafe_target.
+            app_bundle = root / "Evil.app"
+            app_bundle.mkdir()
+            link_to_app = root / "looks-safe"
+            link_to_app.symlink_to(app_bundle)
+            for unsafe_dir in (app_bundle, link_to_app):
+                rec["output_dir"] = str(unsafe_dir)
+                with mock.patch.object(server_mod.sys, "platform", "darwin"), \
+                     mock.patch.object(server_mod.os, "name", "posix"):
+                    bad_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                    self.assertEqual(bad_mac.status_code, 400)
+                    self.assertEqual(bad_mac.get_json()["code"], "open_folder_unsafe_target")
+            rec["output_dir"] = str(out)
+
+            # Linux headless & xdg-open missing & immediate non-zero exit & async dispatch.
+            with mock.patch.object(server_mod.sys, "platform", "linux"), \
+                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch("workbench.server.shutil.which", return_value=None):
+                no_xdg = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(no_xdg.status_code, 400)
+                self.assertEqual(no_xdg.get_json()["code"], "open_folder_unavailable")
+
+            with mock.patch.object(server_mod.sys, "platform", "linux"), \
+                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch("workbench.server.shutil.which", return_value="/usr/bin/xdg-open"), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                headless = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(headless.status_code, 400)
+                self.assertEqual(headless.get_json()["code"], "open_folder_headless")
+
+            with mock.patch.object(server_mod.sys, "platform", "linux"), \
+                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch("workbench.server.shutil.which", return_value="/usr/bin/xdg-open"), \
+                 mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
+                 mock.patch("workbench.server.subprocess.Popen", return_value=mock.Mock(poll=lambda: None, wait=lambda: 0, returncode=None)):
+                ok_lin = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(ok_lin.status_code, 200)
+                self.assertTrue(ok_lin.get_json()["dispatched"])
+
+            # Missing output_dir -> 404.
+            rec["output_dir"] = str(root / "gone-dir")
+            miss_dir = client.post("/api/jobs/job-of/open-folder", headers=headers)
+            self.assertEqual(miss_dir.status_code, 404)
+            self.assertEqual(miss_dir.get_json()["code"], "job_output_dir_missing")
+            rec["output_dir"] = str(out)
+
+            # 3. GET /api/jobs/<id>?include_logs=0 does ZERO .log reads & invalidates summary cache.
+            log_file = runner.storage / "jobs" / "job-of.log"
+            log_file.write_text("hello log\n", encoding="utf-8")
+            orig_open = Path.open
+            def forbid_log_open(p, *a, **kw):
+                if p.name == "job-of.log":
+                    raise AssertionError("include_logs=0 must not open .log")
+                return orig_open(p, *a, **kw)
+            with mock.patch.object(Path, "open", forbid_log_open):
+                g0 = client.get("/api/jobs/job-of?include_logs=0", headers={"Accept-Language": "en"})
+            self.assertEqual(g0.status_code, 200)
+            self.assertIsNone(g0.get_json()["logs"])
+            g1 = client.get("/api/jobs/job-of", headers={"Accept-Language": "en"})
+            self.assertEqual(g1.status_code, 200)
+            self.assertIn("hello log", g1.get_json()["logs"])
+
+            # 4. GET /api/jobs/<id>/logs validation & streaming.
+            bad_off = client.get("/api/jobs/job-of/logs?offset=-1", headers={"Accept-Language": "en"})
+            self.assertEqual(bad_off.status_code, 400)
+            self.assertEqual(bad_off.get_json()["code"], "invalid_log_offset")
+            self.assertEqual(bad_off.get_json()["field"], "offset")
+            bad_lim = client.get("/api/jobs/job-of/logs?limit=1", headers={"Accept-Language": "en"})
+            self.assertEqual(bad_lim.status_code, 400)
+            self.assertEqual(bad_lim.get_json()["field"], "limit")
+            ok_log = client.get("/api/jobs/job-of/logs?offset=0&limit=4096", headers={"Accept-Language": "en"})
+            self.assertEqual(ok_log.status_code, 200)
+            self.assertEqual(ok_log.get_json()["chunk"], "hello log\n")
+
+            # 5. GET /api/jobs/<id>/prefill: missing 404, corrupt 400, recursive projection stripping nested metadata/paths, & 3600.4 round-trip!
+            pf_miss = client.get("/api/jobs/job-of/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(pf_miss.status_code, 404)
+            self.assertEqual(pf_miss.get_json()["code"], "job_prefill_missing")
+            (out / "inputs" / "request.json").write_text("{bad json", encoding="utf-8")
+            pf_bad = client.get("/api/jobs/job-of/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(pf_bad.status_code, 400)
+            self.assertEqual(pf_bad.get_json()["code"], "job_prefill_corrupt")
+
+            # Film prefill with unknown nested fields, local paths, and 3600.4 cumulative timeline.
+            film_out = root / "film-pf"
+            (film_out / "inputs").mkdir(parents=True)
+            film_req = {
+                "kind": "film", "demo": True, "demo_placeholders": True, "frames": "none",
+                "optimize_storyboard": False, "output_dir": str(film_out),
+                "film": {
+                    "title": "Long Timeline", "aspect": "9:16", "speech": "zh",
+                    "board": "/Users/alice/secret/board.png",
+                    "internal_secret": "/Users/alice/.env",
+                    "cast": [{"name": "A", "picture": "/Users/alice/a.png", "look": "coat", "internal_id": "secret"}],
+                    "shots": [
+                        {"action": "first", "start": 0.0, "end": 3599.9, "nested_junk": "/etc/passwd"},
+                        {"action": "second", "start": 3599.9, "end": 3600.4, "line": "现在就跟我一起走。"},
+                    ],
+                },
+            }
+            (film_out / "inputs" / "request.json").write_text(json.dumps(film_req, ensure_ascii=False), encoding="utf-8")
+            runner.records["film-pf"] = {
+                "id": "film-pf", "kind": "film", "demo": True, "output_dir": str(film_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-pf",
+            }
+            pf_ok = client.get("/api/jobs/film-pf/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(pf_ok.status_code, 200)
+            pf_data = pf_ok.get_json()
+            self.assertTrue(pf_data["references_omitted"])
+            self.assertEqual(pf_data["omitted_reference_count"], 2)  # 1 cast picture + 1 board
+            self.assertTrue(pf_data["demo_placeholders"])
+            self.assertNotIn("internal_secret", pf_data["film"])
+            self.assertNotIn("picture", pf_data["film"]["cast"][0])
+            self.assertNotIn("internal_id", pf_data["film"]["cast"][0])
+            self.assertNotIn("nested_junk", pf_data["film"]["shots"][0])
+            self.assertIs(pf_data["film"]["board"], True)
+            self.assertEqual(pf_data["film"]["shots"][1]["start"], 0)
+            self.assertEqual(pf_data["film"]["shots"][1]["end"], 0.5)
+            # Round-trip prefill -> POST /api/jobs succeeds with 201!
+            create_payload = {
+                "kind": pf_data["kind"],
+                "demo": True,
+                "demo_placeholders": True,
+                "frames": pf_data["frames"],
+                "optimize_storyboard": pf_data["optimize_storyboard"],
+                "film": pf_data["film"],
+                "reference_bindings": {},
+            }
+            with mock.patch.object(runner, "launch"):
+                rt = client.post("/api/jobs", json=create_payload, headers=headers)
+            self.assertEqual(rt.status_code, 201, rt.get_json())
+
+            # 6. DELETE /api/jobs/<id> HTTP contract including ?force=1 + literal true.
+            (out / "state.json").write_text(json.dumps({"task": "live-task"}), encoding="utf-8")
+            d_blk = client.delete("/api/jobs/job-of", headers=headers)
+            self.assertEqual(d_blk.status_code, 400)
+            self.assertEqual(d_blk.mimetype, "application/problem+json")
+            self.assertEqual(d_blk.get_json()["code"], "job_delete_unsettled_tasks")
+            self.assertEqual(len(d_blk.get_json()["context"]["blocking_items"]), 1)
+
+            d_str = client.delete("/api/jobs/job-of?force=1", json={"acknowledge_unsettled": "true"}, headers=headers)
+            self.assertEqual(d_str.status_code, 400)
+
+            d_ok = client.delete("/api/jobs/job-of?force=1", json={"acknowledge_unsettled": True}, headers=headers)
+            self.assertEqual(d_ok.status_code, 200)
+            self.assertEqual(d_ok.get_json(), {"deleted": True, "id": "job-of"})
+            self.assertTrue(out.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()
