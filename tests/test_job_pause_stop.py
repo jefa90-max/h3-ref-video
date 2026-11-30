@@ -340,7 +340,10 @@ class WorkerAdmissionPauseTest(unittest.TestCase):
             self.assertGreaterEqual(len(segs), 2)
             pics = {s["idx"]: film.refs(script, s, "none") for s in segs}
 
+            barrier = threading.Barrier(2)
+
             def fake_rewrite(zh, n_images, seconds, aspect, **kw):
+                barrier.wait(timeout=5)
                 if "第 1 镜" in zh:
                     raise control.JobPaused()
                 raise rewrite.RewriteFatalError("auth 401")
@@ -965,7 +968,9 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             self.assertNotIn("launch-fail", runner._run_states)
             runner.available()
 
-            # 3. pause() / stop() control.json write failure rolls back status and raises ControlWriteError.
+            # 3. pause() control.json write failure rolls back status and raises ControlWriteError;
+            #    stop() rolls back on record save failure, but on control.json failure logs [WARN]
+            #    and continues killing the local child process tree.
             live_rec = {
                 "id": "ctrl-fail", "kind": "one", "demo": True, "output_dir": str(out),
                 "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
@@ -983,9 +988,40 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                 with self.assertRaises(jobs.ControlWriteError):
                     runner.pause("ctrl-fail", operation_id="op-cf2")
                 self.assertEqual(live_rec["status"], "running")
+
+            # If record save itself fails, both pause() and stop() roll back and raise ControlWriteError.
+            with mock.patch.object(runner, "save", side_effect=OSError("disk full")):
+                with self.assertRaises(jobs.ControlWriteError):
+                    runner.pause("ctrl-fail", operation_id="op-cf2")
+                self.assertEqual(live_rec["status"], "running")
                 with self.assertRaises(jobs.ControlWriteError):
                     runner.stop("ctrl-fail", operation_id="op-cf2")
                 self.assertEqual(live_rec["status"], "running")
+
+            # On /stop, control.json OSError warns in job log and still invokes stop_child().
+            stop_rs = jobs.RunState("op-cf2")
+            runner._run_states["ctrl-fail"] = stop_rs
+            fake_child = mock.Mock(pid=44444)
+            runner.children["ctrl-fail"] = fake_child
+            killed_event = threading.Event()
+
+            def _fake_kill(ch):
+                killed_event.set()
+                with runner.lock:
+                    live_rec.update(status="stopped", error=None)
+                    runner.children.pop("ctrl-fail", None)
+                    stop_rs.outcome = jobs.RunOutcome("ctrl-fail", "stopped", "op-cf2")
+                    stop_rs.event.set()
+
+            with mock.patch.object(jobs, "write_json", side_effect=fail_control_write), \
+                 mock.patch.object(jobs, "stop_child", side_effect=_fake_kill):
+                code, body = runner.stop("ctrl-fail", operation_id="op-cf2", wait_seconds=2.0)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["status"], "stopped")
+            self.assertTrue(killed_event.is_set())
+            log_text = (runner.storage / "jobs" / "ctrl-fail.log").read_text(encoding="utf-8")
+            self.assertIn("[WARN]", log_text)
+            runner._run_states.pop("ctrl-fail", None)
 
     @unittest.skipIf(os.name == "nt", "POSIX setsid leaked stdout FD test")
     def test_jobs_run_settles_with_setsid_leaked_stdout_fd_and_exit_75(self):
@@ -1294,12 +1330,23 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 self.assertEqual(bw.status_code, 400)
                 self.assertEqual(bw.mimetype, "application/problem+json")
 
-            # Slow stop returns 202 flat snapshot + poll_url.
+            # Slow stop returns 202 flat snapshot + poll_url (event-synchronized, no sleep race).
             rs = jobs_mod.RunState("op-1")
             runner._run_states["ctl-1"] = rs
             runner.children["ctl-1"] = mock.Mock(pid=55555)
-            with mock.patch.object(jobs_mod, "stop_child", side_effect=lambda ch: time.sleep(0.5)):
-                s_slow = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-1", "wait_seconds": 0.05}, headers=headers)
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+
+            def _slow_stop_child(_ch):
+                stop_entered.set()
+                stop_release.wait(timeout=5.0)
+
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=_slow_stop_child):
+                try:
+                    s_slow = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-1", "wait_seconds": 0.05}, headers=headers)
+                    self.assertTrue(stop_entered.wait(timeout=2.0))
+                finally:
+                    stop_release.set()
             self.assertEqual(s_slow.status_code, 202)
             body_202 = s_slow.get_json()
             self.assertEqual(body_202["status"], "stopping")
@@ -1368,7 +1415,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
 
             # macOS normal Finder reveal & non-zero exit -> 500 with redacted stderr.
             with mock.patch.object(server_mod.sys, "platform", "darwin"), \
-                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
                  mock.patch("workbench.server.subprocess.run", return_value=mock.Mock(returncode=0, stderr="")) as m_run:
                 ok_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
                 self.assertEqual(ok_mac.status_code, 200)
@@ -1376,7 +1423,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 self.assertEqual(m_run.call_args[0][0][:4], ["open", "-a", "Finder", "--"])
 
             with mock.patch.object(server_mod.sys, "platform", "darwin"), \
-                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
                  mock.patch("workbench.server.subprocess.run", return_value=mock.Mock(returncode=1, stderr=f"err {secret} " + "x" * 500)):
                 fail_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
                 self.assertEqual(fail_mac.status_code, 500)
@@ -1384,15 +1431,19 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 self.assertEqual(fail_mac.get_json()["code"], "open_folder_failed")
                 self.assertNotIn(secret, fail_mac.get_json()["detail"])
 
-            # macOS .app bundle and symlink to .app rejected with 400 open_folder_unsafe_target.
+            # macOS .app bundle, ancestor .app/Contents, and symlink rejected with 400 open_folder_unsafe_target.
             app_bundle = root / "Evil.app"
             app_bundle.mkdir()
+            nested_bundle = app_bundle / "Contents" / "Resources"
+            nested_bundle.mkdir(parents=True)
             link_to_app = root / "looks-safe"
             link_to_app.symlink_to(app_bundle)
-            for unsafe_dir in (app_bundle, link_to_app):
+            link_to_normal = root / "link-normal"
+            link_to_normal.symlink_to(out)
+            for unsafe_dir in (app_bundle, nested_bundle, link_to_app, link_to_normal):
                 rec["output_dir"] = str(unsafe_dir)
                 with mock.patch.object(server_mod.sys, "platform", "darwin"), \
-                     mock.patch.object(server_mod.os, "name", "posix"):
+                     mock.patch.object(server_mod, "_is_windows", return_value=False):
                     bad_mac = client.post("/api/jobs/job-of/open-folder", headers=headers)
                     self.assertEqual(bad_mac.status_code, 400)
                     self.assertEqual(bad_mac.get_json()["code"], "open_folder_unsafe_target")
@@ -1400,14 +1451,14 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
 
             # Linux headless & xdg-open missing & immediate non-zero exit & async dispatch.
             with mock.patch.object(server_mod.sys, "platform", "linux"), \
-                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
                  mock.patch("workbench.server.shutil.which", return_value=None):
                 no_xdg = client.post("/api/jobs/job-of/open-folder", headers=headers)
                 self.assertEqual(no_xdg.status_code, 400)
                 self.assertEqual(no_xdg.get_json()["code"], "open_folder_unavailable")
 
             with mock.patch.object(server_mod.sys, "platform", "linux"), \
-                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
                  mock.patch("workbench.server.shutil.which", return_value="/usr/bin/xdg-open"), \
                  mock.patch.dict(os.environ, {}, clear=True):
                 headless = client.post("/api/jobs/job-of/open-folder", headers=headers)
@@ -1415,13 +1466,41 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 self.assertEqual(headless.get_json()["code"], "open_folder_headless")
 
             with mock.patch.object(server_mod.sys, "platform", "linux"), \
-                 mock.patch.object(server_mod.os, "name", "posix"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
                  mock.patch("workbench.server.shutil.which", return_value="/usr/bin/xdg-open"), \
                  mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
                  mock.patch("workbench.server.subprocess.Popen", return_value=mock.Mock(poll=lambda: None, wait=lambda: 0, returncode=None)):
                 ok_lin = client.post("/api/jobs/job-of/open-folder", headers=headers)
                 self.assertEqual(ok_lin.status_code, 200)
                 self.assertTrue(ok_lin.get_json()["dispatched"])
+
+            with mock.patch.object(server_mod.sys, "platform", "linux"), \
+                 mock.patch.object(server_mod, "_is_windows", return_value=False), \
+                 mock.patch("workbench.server.shutil.which", return_value="/usr/bin/xdg-open"), \
+                 mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
+                 mock.patch("workbench.server.subprocess.Popen", return_value=mock.Mock(poll=lambda: 1, wait=lambda: 1, returncode=1)):
+                fail_lin = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(fail_lin.status_code, 500)
+                self.assertEqual(fail_lin.get_json()["code"], "open_folder_failed")
+
+            # Windows UNC rejected & local dir invokes os.startfile.
+            rec["output_dir"] = r"\\evil-host\share\dir"
+            with mock.patch.object(server_mod, "_is_windows", return_value=True), \
+                 mock.patch.object(server_mod.sys, "platform", "win32"), \
+                 mock.patch.object(Path, "is_dir", return_value=True), \
+                 mock.patch.object(Path, "is_symlink", return_value=False):
+                bad_unc = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(bad_unc.status_code, 400)
+                self.assertEqual(bad_unc.get_json()["code"], "open_folder_unsafe_target")
+            rec["output_dir"] = str(out)
+            startfile_mock = mock.Mock()
+            with mock.patch.object(server_mod, "_is_windows", return_value=True), \
+                 mock.patch.object(server_mod.sys, "platform", "win32"), \
+                 mock.patch.object(server_mod.os, "startfile", startfile_mock, create=True):
+                ok_win = client.post("/api/jobs/job-of/open-folder", headers=headers)
+                self.assertEqual(ok_win.status_code, 200)
+                self.assertTrue(ok_win.get_json()["opened"])
+                startfile_mock.assert_called_once()
 
             # Missing output_dir -> 404.
             rec["output_dir"] = str(root / "gone-dir")
@@ -1841,6 +1920,450 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             log_dir = client.get("/api/jobs/empty-dir/logs", headers={"Accept-Language": "en"})
             self.assertEqual(log_dir.status_code, 400)
             self.assertEqual(log_dir.get_json()["code"], "job_log_unsafe")
+
+    def test_review_regressions_cleanup_failed_killpg_windows_job_and_paused_orphan(self):
+        from workbench import jobs
+
+        # 1. process_alive fails closed on PermissionError (returns True, not False).
+        if os.name != "nt":
+            with mock.patch.object(jobs.os, "kill", side_effect=PermissionError("EPERM")):
+                self.assertTrue(jobs.process_alive(12345))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "worker.lock").write_bytes(b"")
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            # 2. POSIX cleanup_failed stays locked while process group is alive even if worker.lock is unlocked.
+            if os.name != "nt":
+                rec = {
+                    "id": "pg-alive", "kind": "one", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-11-26T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                    "pid": 54321, "cleanup_failed": True, "lang": "en", "operation": "pipeline",
+                }
+                runner.records["pg-alive"] = rec
+                with mock.patch.object(jobs, "_posix_group_alive", return_value=True):
+                    with self.assertRaises(jobs.InputError):
+                        runner.available()
+                    self.assertTrue(rec["cleanup_failed"])
+                with mock.patch.object(jobs, "_posix_group_alive", return_value=False):
+                    runner.available()
+                    self.assertFalse(rec["cleanup_failed"])
+                    self.assertTrue(rec.get("cleanup_resolved"))
+
+                # 3. Paused job with live worker.lock blocks available().
+                p_rec = {
+                    "id": "p-lock", "kind": "one", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                    "lang": "en", "operation": "pipeline",
+                }
+                runner.records["p-lock"] = p_rec
+                with mock.patch.object(jobs, "worker_locked", return_value=True):
+                    with self.assertRaises(jobs.InputError):
+                        runner.available()
+                runner.records.pop("p-lock")
+
+            # 4. Windows cleanup_failed keeps WindowsJob handle alive & checks has_active_processes() even after leader exits.
+            w_rec = {
+                "id": "win-desc", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                "pid": 61234, "cleanup_failed": True, "lang": "en", "operation": "pipeline",
+            }
+            fake_wjob = mock.Mock(handle=99)
+            fake_wjob.has_active_processes.return_value = True
+            runner.records["win-desc"] = w_rec
+            runner._uncleaned_children["win-desc"] = mock.Mock(pid=61234, windows_job=fake_wjob)
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
+                with self.assertRaises(jobs.InputError):
+                    runner.available()
+                fake_wjob.close_handle.assert_not_called()
+            fake_wjob.has_active_processes.return_value = False
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
+                runner.available()
+            fake_wjob.close_handle.assert_called_once()
+            self.assertNotIn("win-desc", runner._uncleaned_children)
+            self.assertFalse(w_rec["cleanup_failed"])
+
+    def test_review_regressions_retrieve_only_preflight_and_drain_only_create(self):
+        from workbench import jobs
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                app = create_app(root / ".wb", root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+
+            # 1. Jobs.create strips client-supplied drain_only=True.
+            out_c = root / "create-job"
+            with mock.patch.object(runner, "launch"):
+                snap = runner.create(
+                    {"kind": "one", "demo": True, "prompt": "hi", "seconds": 5, "aspect": "9:16",
+                     "output_dir": str(out_c), "drain_only": True},
+                    {"PATH": os.environ.get("PATH", "")},
+                    "en",
+                )
+            saved_c = json.loads((out_c / "inputs" / "request.json").read_text(encoding="utf-8"))
+            self.assertNotIn("drain_only", saved_c)
+            runner.records[snap["id"]]["status"] = "succeeded"
+
+            # 2. Film frames retrieve_only with s1-1 task_pending & s1-2 unsubmitted does NOT require GEMINI_API_KEY.
+            script = _sample_film(root, shots=2)
+            f_out = root / "film-ret"
+            (f_out / "inputs").mkdir(parents=True)
+            (f_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (f_out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "output_dir": str(f_out), "lang": "en",
+                "frames": "shot", "operation": "frames", "film": script,
+            }), encoding="utf-8")
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"task": "t-apimart-1", "prompt": "p1"}},
+                "segs": {},
+            }), encoding="utf-8")
+            runner.records["ret-frames"] = {
+                "id": "ret-frames", "kind": "film", "demo": False, "output_dir": str(f_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-rf",
+            }
+            runner.save(runner.records["ret-frames"])
+            # Only APIMART_API_KEY is set; GEMINI_API_KEY is absent (would fail if unsubmitted s1-2 wasn't skipped).
+            runner.env_provider = None
+            with mock.patch.object(runner, "launch") as m_launch:
+                res = runner.resume(
+                    "ret-frames",
+                    {"APIMART_API_KEY": "ak-test-1234567890", "VIDEO_PROVIDER": "comfyui", "COMFYUI_URLS": "http://127.0.0.1:8188"},
+                    intent="retrieve_only",
+                    operation_id="op-rf",
+                )
+            self.assertEqual(res["status"], "queued")
+            m_launch.assert_called_once()
+            self.assertTrue(json.loads((f_out / "inputs" / "request.json").read_text(encoding="utf-8")).get("drain_only"))
+            runner.records["ret-frames"]["status"] = "paused"
+
+            # 3. Pipeline retrieve_only with seg 1 RunningHub task_pending & seg 2 submission_unknown
+            #    skips LLM/ComfyUI preflight and skips Colab auto-start!
+            script2 = _sample_film(root, shots=4)
+            for idx, s in enumerate(script2["shots"]):
+                s["start"] = idx * 6.0
+                s["end"] = (idx + 1) * 6.0
+            p_out = root / "pipe-ret"
+            (p_out / "inputs").mkdir(parents=True)
+            (p_out / "frames").mkdir(parents=True)
+            for shot_i in range(1, 5):
+                seg_i = 1 if shot_i <= 2 else 2
+                (p_out / "frames" / f"s{seg_i}-{shot_i}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (p_out / "inputs" / "film.json").write_text(json.dumps(script2), encoding="utf-8")
+            (p_out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "output_dir": str(p_out), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "film": script2,
+            }), encoding="utf-8")
+            (p_out / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8")
+            (p_out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {"task": "rh-task-1", "provider": "runninghub"},
+                    "1": {"submission_unknown": True, "provider": "comfyui"},
+                },
+            }), encoding="utf-8")
+            runner.records["ret-pipe"] = {
+                "id": "ret-pipe", "kind": "film", "demo": False, "output_dir": str(p_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-rp",
+            }
+            runner.save(runner.records["ret-pipe"])
+            auto_start_spy = mock.Mock()
+            runner.before_video_launch = lambda req, env: auto_start_spy(req) if not req.get("drain_only") else None
+            with mock.patch.object(runner, "launch") as m_launch2:
+                res_p = runner.resume(
+                    "ret-pipe",
+                    {"RUNNINGHUB_API_KEY": "rh-key-1234567890", "VIDEO_PROVIDER": "comfyui", "COMFYUI_URLS": "http://127.0.0.1:8188"},
+                    intent="retrieve_only",
+                    operation_id="op-rp",
+                )
+            self.assertEqual(res_p["status"], "queued")
+            m_launch2.assert_called_once()
+            auto_start_spy.assert_not_called()
+
+    def test_review_regressions_logs_corrupt_state_delete_downgrade_and_colab(self):
+        from h3ref import colab_runtime
+        from workbench import jobs
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                app = create_app(root / ".wb", root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            client = app.test_client()
+            headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+
+            # 1. Symlink <id>.log blocked in snapshot(include_logs=True) and ignored in append_job_log().
+            out = root / "log-safe"
+            (out / "inputs").mkdir(parents=True)
+            victim = root / "victim.txt"
+            victim.write_text("SECRET_VICTIM\n", encoding="utf-8")
+            rec = {
+                "id": "sym-log", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-sl",
+            }
+            runner.records["sym-log"] = rec
+            runner.save(rec)
+            (runner.storage / "jobs" / "sym-log.log").symlink_to(victim)
+            with self.assertRaises(jobs.JobLogUnsafeError):
+                runner.snapshot("sym-log", include_logs=True)
+            runner.append_job_log("sym-log", "injected line\n", record=rec)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "SECRET_VICTIM\n")
+
+            # 2. Late append_job_log after delete does not recreate <id>.log or leak _log_trackers.
+            (runner.storage / "jobs" / "sym-log.log").unlink()
+            runner.delete("sym-log")
+            runner.append_job_log("sym-log", "late stdout\n", record=rec)
+            self.assertFalse((runner.storage / "jobs" / "sym-log.log").exists())
+            self.assertNotIn("sym-log", runner._log_trackers)
+
+            # 3. read_log_chunk mid-line realignment preserves following short line intact (no false truncation).
+            rec2 = {
+                "id": "log-align", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-la",
+            }
+            runner.records["log-align"] = rec2
+            runner.save(rec2)
+            # Line 1: 15 bytes, Line 2: 18 bytes (<= limit=20), Line 3: 6 bytes.
+            (runner.storage / "jobs" / "log-align.log").write_bytes(
+                b"0123456789abcd\nSECOND_SHORT_LINE\nthird\n"
+            )
+            c1 = runner.read_log_chunk("log-align", offset=5, limit=20)
+            self.assertEqual(c1["chunk"], "56789abcd\n")
+            self.assertTrue(c1["truncated"])
+            c2 = runner.read_log_chunk("log-align", offset=c1["next_offset"], limit=20, generation=c1["generation"])
+            self.assertEqual(c2["chunk"], "SECOND_SHORT_LINE\n")
+            self.assertNotIn("truncated", c2["chunk"])
+
+            # 4. Corrupt state.json non-dict/NaN does not 500 in snapshot or summaries; sets state_unreadable=True.
+            (out / "state.json").write_text(json.dumps({"cny": "not-a-num", "run_s": float("inf")}), encoding="utf-8")
+            snap_bad = runner.snapshot("log-align")
+            self.assertTrue(snap_bad["state_unreadable"])
+            self.assertEqual(snap_bad["cost"]["video_cny"], 0.0)
+            summary_bad = runner._compute_disk_summary(rec2)
+            self.assertTrue(summary_bad["state_unreadable"])
+
+            # 5. Invalid UTF-8 request.json in /prefill returns 400 job_prefill_corrupt (not 500).
+            (out / "inputs" / "request.json").write_bytes(b"\xff\xfe\xfd")
+            pf_resp = client.get("/api/jobs/log-align/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(pf_resp.status_code, 400)
+            self.assertEqual(pf_resp.get_json()["code"], "job_prefill_corrupt")
+
+            # 6. Downloaded-but-unpublished staged segment blocks delete().
+            seg_out = root / "seg-unpub"
+            (seg_out / "inputs" / "segment-rev1").mkdir(parents=True)
+            (seg_out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (seg_out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev1", "applied": False, "generated": False, "publishing": False,
+            }), encoding="utf-8")
+            (seg_out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"file": str(seg_out / "inputs" / "segment-rev1" / "clips" / "seg1.mp4"), "cny": 1.2}},
+            }), encoding="utf-8")
+            blocking_unpub, _ = jobs.unsettled_tasks(seg_out, "film")
+            self.assertTrue(any(b["kind"] == "segment_edit" and b["state"] == "generated" for b in blocking_unpub))
+
+            # 7. Offline/missing output_dir with persisted has_unsettled_tasks blocks delete() unless forced+ack.
+            offline_rec = {
+                "id": "off-1", "kind": "film", "demo": False, "output_dir": str(root / "unmounted-disk"),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-off",
+                "has_unsettled_tasks": True,
+            }
+            runner.records["off-1"] = offline_rec
+            runner.save(offline_rec)
+            with self.assertRaises(jobs.DeleteBlockedError):
+                runner.delete("off-1")
+            # prepare_downgrade also refuses offline paused film job!
+            dg_proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "prepare_downgrade.py"), "--storage", str(runner.storage)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(dg_proc.returncode, 1)
+            self.assertIn("off-1", dg_proc.stdout + dg_proc.stderr)
+            runner.delete("off-1", force=True, acknowledge_unsettled=True)
+
+            # 8. Colab _BoundedTextCollector pins TUNNEL READY line across mid-stream truncation.
+            col = colab_runtime._BoundedTextCollector(max_bytes=2048)
+            col.append("h" * 1100 + "\n")
+            col.append("[start_colab] TUNNEL READY (AUTH PROTECTED): https://example.trycloudflare.com\n")
+            col.append("t" * 2000 + "\n")
+            self.assertEqual(
+                colab_runtime.parse_tunnel_ready_url(col.text()),
+                "https://example.trycloudflare.com",
+            )
+
+            # 9. stop(A) TOCTOU guard: if snapshot returns op-B, stop(A) falls back to op-A outcome.
+            rec_race = {
+                "id": "race-stop", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-A",
+            }
+            runner.records["race-stop"] = rec_race
+            runner.save(rec_race)
+            rs_a = jobs.RunState("op-A")
+            rs_a.outcome = jobs.RunOutcome("race-stop", "stopped", "op-A")
+            rs_a.event.set()
+            runner._run_states["race-stop"] = rs_a
+            with mock.patch.object(runner, "snapshot", return_value={"id": "race-stop", "status": "running", "operation_id": "op-B"}):
+                st_code, st_body = runner.stop("race-stop", operation_id="op-A", wait_seconds=0.1)
+            self.assertEqual(st_code, 200)
+            self.assertEqual(st_body["operation_id"], "op-A")
+            self.assertEqual(st_body["status"], "stopped")
+
+    def test_cycle2_review_regressions_overflow_unc_pause_log_and_drain_only_edges(self):
+        from h3ref import control
+        from workbench import jobs, server as server_mod
+
+        # 1. 310-digit JSON integer in cny/run_s does not raise OverflowError; sets state_unreadable=True.
+        val_ovf, is_bad = jobs._safe_finite_float(10 ** 310)
+        self.assertEqual(val_ovf, 0.0)
+        self.assertTrue(is_bad)
+        sum_ovf, sum_bad = jobs._finalize_finite_sum(float("inf"), 4)
+        self.assertEqual(sum_ovf, 0.0)
+        self.assertTrue(sum_bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                app = server_mod.create_app(root / ".wb", root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            client = app.test_client()
+            headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+
+            # 2. Windows mixed-slash UNC (\/host\share) rejected before exists().
+            unc_rec = {
+                "id": "unc-mix", "kind": "one", "demo": True, "output_dir": r"\/evil-host\share\dir",
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-unc",
+            }
+            runner.records["unc-mix"] = unc_rec
+            with mock.patch.object(server_mod, "_is_windows", return_value=True), \
+                 mock.patch.object(server_mod.sys, "platform", "win32"), \
+                 mock.patch.object(Path, "exists", side_effect=AssertionError("must reject before exists()")):
+                resp_unc = client.post("/api/jobs/unc-mix/open-folder", headers=headers)
+            self.assertEqual(resp_unc.status_code, 400)
+            self.assertEqual(resp_unc.get_json()["code"], "open_folder_unsafe_target")
+
+            # 3. pause() degrades gracefully (include_logs=False) when <id>.log is unsafe instead of 400 after mutating state.
+            out_p = root / "pause-sym"
+            (out_p / "inputs").mkdir(parents=True)
+            victim = root / "victim2.txt"
+            victim.write_text("nope", encoding="utf-8")
+            p_rec = {
+                "id": "p-sym", "kind": "one", "demo": True, "output_dir": str(out_p),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-ps",
+            }
+            runner.records["p-sym"] = p_rec
+            runner.save(p_rec)
+            (runner.storage / "jobs" / "p-sym.log").symlink_to(victim)
+            paused_snap = runner.pause("p-sym", operation_id="op-ps")
+            self.assertEqual(paused_snap["status"], "pausing")
+            self.assertIsNone(paused_snap["logs"])
+
+            # 4. retrieve_only drains inflight video segment even when an unrelated storyboard frame is missing.
+            script = _sample_film(root, shots=2)
+            out_m = root / "missing-frame-drain"
+            (out_m / "inputs").mkdir(parents=True)
+            (out_m / "frames").mkdir(parents=True)
+            (out_m / "frames" / "s1-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            # Intentionally omit s1-2.png (unrelated missing frame with no error).
+            film_path = out_m / "inputs" / "film.json"
+            film_path.write_text(json.dumps(script), encoding="utf-8")
+            job_obj = film.Job(out_m)
+            job_obj.put("segs", "0", task="rh-paid-seg1", provider="runninghub")
+            drained = []
+
+            def _fake_stage_gen(job, film_d, segs, pics, mode, **kw):
+                drained.append(kw.get("drain_only"))
+                raise control.JobPaused()
+
+            with mock.patch.object(film, "stage_generate", side_effect=_fake_stage_gen):
+                with self.assertRaises(control.JobPaused):
+                    film.run(out_m, film_path, "shot", drain_only=True)
+            self.assertEqual(drained, [True])
+
+            # 5. retrieve_only does NOT promote operation="segment" to pipeline if staged segment already has downloaded file/cny.
+            script2 = _sample_film(root, shots=4)
+            for idx, s in enumerate(script2["shots"]):
+                s["start"] = idx * 6.0
+                s["end"] = (idx + 1) * 6.0
+            out_s = root / "seg-paid-unpub"
+            (out_s / "inputs" / "segment-revpaid").mkdir(parents=True)
+            (out_s / "frames").mkdir(parents=True)
+            for s_obj in film.plan(script2["shots"]):
+                for p_obj in film.refs(script2, s_obj, "shot"):
+                    if p_obj["kind"] == "frame":
+                        (out_s / "frames" / f"s{s_obj['idx'] + 1}-{p_obj['shot'] + 1}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (out_s / "inputs" / "film.json").write_text(json.dumps(script2), encoding="utf-8")
+            (out_s / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "output_dir": str(out_s), "lang": "en",
+                "frames": "shot", "operation": "segment", "segment": 1, "segment_revision": "revpaid", "film": script2,
+            }), encoding="utf-8")
+            (out_s / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "revpaid", "version": None, "prompt": "p", "prompt_format": "source",
+                "source_version": "sv", "reference_version": "rv", "previous": {}, "applied": False, "generated": False,
+                "error": "publish failed",
+            }), encoding="utf-8")
+            (out_s / "inputs" / "segment-revpaid" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"file": str(out_s / "inputs" / "segment-revpaid" / "clips" / "seg1.mp4"), "cny": 1.5}},
+            }), encoding="utf-8")
+            (out_s / "state.json").write_text(json.dumps({
+                "frames": {}, "segs": {"1": {"task": "rh-sib-2", "provider": "runninghub"}},
+            }), encoding="utf-8")
+            runner.records["p-sym"]["status"] = "paused"
+            runner.records["seg-paid"] = {
+                "id": "seg-paid", "kind": "film", "demo": False, "output_dir": str(out_s),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "segment", "operation_id": "op-sp",
+            }
+            runner.save(runner.records["seg-paid"])
+            rev_ver = runner.snapshot("seg-paid")["review"]["version"]
+            (out_s / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": rev_ver, "dirty_segments": []}), encoding="utf-8"
+            )
+            runner.env_provider = None
+            with mock.patch.object(runner, "launch"):
+                runner.resume("seg-paid", {"RUNNINGHUB_API_KEY": "rh-key-12345678", "LLM_API_KEY": "llm-key-12345678"}, intent="retrieve_only", operation_id="op-sp")
+            # Must stay operation="segment" and NOT erase segment-edit.json!
+            self.assertEqual(json.loads((out_s / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "segment")
+            self.assertTrue((out_s / "inputs" / "segment-edit.json").exists())
+
+            # 6. Workbench resume(retrieve_only) keeps operation="pipeline" even if an unrelated frame is missing,
+            #    and ignores broken COMFYUI_PRESET during drain_only preflight/stage_generate.
+            runner.records["seg-paid"]["status"] = "paused"
+            (out_m / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "output_dir": str(out_m), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "film": script,
+            }), encoding="utf-8")
+            runner.records["miss-pipe"] = {
+                "id": "miss-pipe", "kind": "film", "demo": False, "output_dir": str(out_m),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-mp",
+            }
+            runner.save(runner.records["miss-pipe"])
+            with mock.patch.object(runner, "launch"):
+                runner.resume(
+                    "miss-pipe",
+                    {"RUNNINGHUB_API_KEY": "rh-key-12345678", "COMFYUI_PRESET": "broken"},
+                    intent="retrieve_only",
+                    operation_id="op-mp",
+                )
+            self.assertEqual(json.loads((out_m / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
 
 
 if __name__ == "__main__":

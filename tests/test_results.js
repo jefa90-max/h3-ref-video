@@ -492,6 +492,8 @@ test("PR 1 legacy-UI compatibility adapter handles pausing/stopping/paused/stopp
   assert.equal(select("resume-job").hidden, false);
   assert.equal(select("resume-job").disabled, false);
   assert.equal(select("resume-job").textContent, enMessages.resumeRetrieveOnly);
+  assert.equal(select("resume-hint").hidden, false);
+  assert.equal(select("resume-hint").textContent, enMessages.resumeHint);
   await select("resume-job").events.click();
   assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-ret", intent: "retrieve_only" } });
 });
