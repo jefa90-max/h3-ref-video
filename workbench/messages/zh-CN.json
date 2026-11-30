@@ -141,5 +141,16 @@
   "job_control_internal": "任务管理接口遇到本地错误，关联号 {instance}；请查看日志并重试。",
   "resume_retrieve_none": "当前任务没有可直接取回的在途远端任务，无法仅取回。",
   "job_paused_logged": "任务已优雅暂停，未派发新的付费项；可直接续跑继续执行。",
-  "job_stopped_logged": "已停止本地执行并释放工作台锁；已接单远端任务号均已保留在 state.json。"
+  "job_stopped_logged": "已停止本地执行并释放工作台锁；已接单远端任务号均已保留在 state.json。",
+  "job_operation_mismatch_fix": "请先调用 GET /api/jobs/<id> 获取最新 operation_id 与状态后再重试。",
+  "job_delete_unsettled_fix": "请先调用 POST /api/jobs/<id>/resume 取回已接单任务，或向供应商核对状态；若确需放弃，可带 ?force=1 且请求体传 {{\"acknowledge_unsettled\": true}}。",
+  "job_stop_cleanup_failed_fix": "请检查并手工结束残留进程，确认锁文件释放后再启动新任务。",
+  "open_folder_client_path_fix": "移除请求体中的 path 字段，只发送空请求体或空 JSON 对象。",
+  "open_folder_manual_fix": "请直接在系统文件管理器中打开路径：{path}",
+  "invalid_log_offset_fix": "传入 offset=0 及 4096–262144 范围内的 limit。",
+  "job_not_active_fix": "刷新任务状态；只有进行中的任务才能暂停或停止，终态任务请使用续跑或重新创建。",
+  "job_control_retry_fix": "检查磁盘空间或文件权限后重试。",
+  "job_origin_fix": "在同源本地请求中带上请求头 X-Workbench: 1。",
+  "http_method_fix": "请核对 HTTP 方法与接口路径后重试。",
+  "job_prefill_fix": "确认任务输出目录及其 inputs/request.json 未被手工修改或删除。"
 }

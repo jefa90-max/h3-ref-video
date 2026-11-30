@@ -141,5 +141,16 @@
   "job_control_internal": "A local error occurred in job management (correlation {instance}). Check the server or job log and retry.",
   "resume_retrieve_none": "No retrievable in-flight remote tasks exist for this job.",
   "job_paused_logged": "Job paused cleanly before dispatching new paid work; resume to continue.",
-  "job_stopped_logged": "Local worker stopped and workbench lock released; accepted remote task IDs remain preserved in state.json."
+  "job_stopped_logged": "Local worker stopped and workbench lock released; accepted remote task IDs remain preserved in state.json.",
+  "job_operation_mismatch_fix": "Re-read GET /api/jobs/<id> to obtain the latest operation_id and status before acting.",
+  "job_delete_unsettled_fix": "Call POST /api/jobs/<id>/resume to retrieve accepted tasks or verify status with the provider; or pass ?force=1 with {{\"acknowledge_unsettled\": true}} to remove only the history record.",
+  "job_stop_cleanup_failed_fix": "Inspect and terminate the remaining orphan process before launching new work.",
+  "open_folder_client_path_fix": "Remove the path field and send an empty body or an empty JSON object.",
+  "open_folder_manual_fix": "Open the directory manually in your file manager: {path}",
+  "invalid_log_offset_fix": "Pass offset=0 and limit between 4096 and 262144.",
+  "job_not_active_fix": "Refresh the job status; only active jobs can be paused or stopped, and settled jobs should be resumed or recreated.",
+  "job_control_retry_fix": "Check disk space or file permissions and retry.",
+  "job_origin_fix": "Include header X-Workbench: 1 on same-origin localhost requests.",
+  "http_method_fix": "Check the HTTP method and route path and retry.",
+  "job_prefill_fix": "Verify that the job output directory and inputs/request.json are intact."
 }

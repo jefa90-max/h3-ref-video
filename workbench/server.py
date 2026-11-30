@@ -1,10 +1,14 @@
 """Loopback-only Flask endpoints with optional private, local .env persistence."""
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import subprocess
+import sys
 import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -16,9 +20,18 @@ from h3ref import colab_runtime, config, film
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import array, invalid, needed_video_providers, resumable_comfyui_state, text, verify_image
-from .jobs import ARTIFACT_TYPES, Jobs
+from .jobs import (
+    ARTIFACT_TYPES,
+    ControlWriteError,
+    DeleteBlockedError,
+    DeleteIOError,
+    JobControlStateError,
+    JobLogUnsafeError,
+    Jobs,
+    OperationMismatchError,
+)
 from .settings import save_env
-from .references import bind_references, describe_references
+from .references import bind_references, describe_references, project_prefill
 from .directories import choose_output_folder, saved_output_root, save_output_root
 
 KEYS = ("RUNNINGHUB_API_KEY", "COMFYUI_API_KEY", "APIMART_API_KEY", "LLM_API_KEY", "GEMINI_API_KEY")
@@ -26,6 +39,24 @@ FIELDS = (*KEYS, "VIDEO_PROVIDER", "COMFYUI_URL", "COMFYUI_CONCURRENCY", "COMFYU
           "COLAB_GPU", "COLAB_AUTO_START",
           "LLM_PROVIDER", "LLM_BASE_URL", "LLM_MODEL", "LLM_COMPOSITION_MODEL", "LLM_REWRITE_MODEL",
           "GEMINI_MODEL", "GEMINI_COMPOSITION_MODEL", "GEMINI_REWRITE_MODEL")
+
+JOB_PROBLEM_ENDPOINTS = frozenset({
+    "pause_job",
+    "stop_job",
+    "delete_job",
+    "open_job_folder",
+    "job_prefill",
+    "job_logs",
+    "resume_job",
+    "configure",
+})
+_JOB_PROBLEM_PATH_RE = re.compile(
+    r"^/api/(?:config|jobs/[^/]+(?:/(?:pause|stop|open-folder|prefill|logs|resume))?)$"
+)
+_LOG_DECIMAL_RE = re.compile(r"^[0-9]{1,18}$")
+_MACOS_BLOCKED_SUFFIXES = frozenset({
+    ".app", ".bundle", ".framework", ".pkg", ".workflow", ".action", ".prefpane", ".command", ".appex",
+})
 
 
 def create_app(storage=None, env_path=None):
@@ -280,10 +311,47 @@ def create_app(storage=None, env_path=None):
         response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'"
         return response
 
+    def _redact_recursive(value):
+        if isinstance(value, str):
+            return jobs.redact(value)
+        if isinstance(value, dict):
+            return {k: _redact_recursive(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_redact_recursive(v) for v in value]
+        if isinstance(value, tuple):
+            return [_redact_recursive(v) for v in value]
+        return value
+
+    def _is_job_problem_request():
+        if request.endpoint in JOB_PROBLEM_ENDPOINTS:
+            return True
+        if request.endpoint is None:
+            return bool(_JOB_PROBLEM_PATH_RE.fullmatch(request.path))
+        return False
+
+    def _write_correlation_trace(instance, endpoint_name, exc, identifier=None, number=None):
+        trace = "; ".join(
+            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+            for frame in traceback.extract_tb(exc.__traceback__)[-5:]
+        ) if getattr(exc, "__traceback__", None) is not None else ""
+        if isinstance(identifier, str) and identifier in jobs.records:
+            extra = f" segment={number}" if number is not None else f" endpoint={endpoint_name}"
+            jobs.append_job_log(
+                identifier,
+                f"correlation={instance}{extra} error={type(exc).__name__} trace={trace}\n",
+            )
+            return
+        try:
+            with (storage / "server.log").open("a", encoding="utf-8") as log:
+                log.write(f"correlation={instance} endpoint={endpoint_name} error={type(exc).__name__} trace={trace}\n")
+        except OSError:
+            app.logger.error("Cannot write trace %s", instance)
+
     def api_problem(code, detail, status, *, title_key, doc_anchor, field=None, instance=None, **extensions):
-        detail = jobs.redact(detail)
+        detail = jobs.redact(str(detail))
+        safe_ext = {k: _redact_recursive(v) for k, v in extensions.items()}
         body = dict(type="urn:workbench:error:" + code, title=message(title_key, language()), status=status,
-                    detail=detail, error=detail, code=code, doc_anchor=doc_anchor, **extensions)
+                    detail=detail, error=detail, code=code, doc_anchor=doc_anchor, **safe_ext)
         if field:
             body['field'] = field
         if instance:
@@ -301,51 +369,218 @@ def create_app(storage=None, env_path=None):
         return api_problem(code, detail, status, title_key="dialogue_problem_title",
                            doc_anchor="docs/workbench.md#dialogue-preflight", fix=jobs.redact(fix or detail), **extensions)
 
+    def job_problem(code, detail, status, *, fix=None, recovery=None, context=None, field=None, instance=None, **extensions):
+        extra = dict(extensions)
+        if fix is not None:
+            extra["fix"] = fix
+        if recovery is not None:
+            extra["recovery"] = recovery
+        if context is not None:
+            extra["context"] = context
+        return api_problem(
+            code,
+            detail,
+            status,
+            title_key="job_control_problem_title",
+            doc_anchor="docs/workbench.md#job-control-errors",
+            field=field,
+            instance=instance,
+            **extra,
+        )
+
+    def _optional_json_object():
+        raw = request.get_data()
+        if not raw:
+            return {}, None
+        if not request.is_json:
+            lang = language()
+            return None, job_problem(
+                "request_content_type_invalid",
+                message("request_content_type_invalid", lang),
+                415,
+                field="request",
+                fix=message("request_content_type_invalid", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            lang = language()
+            return None, job_problem(
+                "request_json_invalid",
+                message("request_json_invalid", lang),
+                400,
+                field="request",
+                fix=message("request_json_invalid", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        if not isinstance(parsed, dict):
+            lang = language()
+            return None, job_problem(
+                "request_json_invalid",
+                message("request_json_invalid", lang),
+                400,
+                field="request",
+                fix=message("request_json_invalid", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        return parsed, None
+
+    @app.errorhandler(OperationMismatchError)
+    def operation_mismatch_error(exc):
+        lang = language()
+        identifier = (request.view_args or {}).get("identifier", "<id>")
+        return job_problem(
+            "job_operation_mismatch",
+            exc.localized(lang),
+            409,
+            fix=message("job_operation_mismatch_fix", lang),
+            recovery={"action": "reconcile", "side_effects": "none", "reconcile": f"GET /api/jobs/{identifier}"},
+            context={
+                "expected_operation_id": exc.expected_operation_id,
+                "current_operation_id": exc.current_operation_id,
+                "current_status": exc.current_status,
+            },
+        )
+
+    @app.errorhandler(DeleteBlockedError)
+    def delete_blocked_error(exc):
+        lang = language()
+        return job_problem(
+            "job_delete_unsettled_tasks",
+            exc.localized(lang),
+            400,
+            fix=message("job_delete_unsettled_fix", lang),
+            recovery={"action": "do_first", "side_effects": "none", "reconcile": f"GET /api/jobs/{exc.job_id}"},
+            context={
+                "job_id": exc.job_id,
+                "status": exc.status,
+                "state_unreadable": exc.state_unreadable,
+                "blocking_items": exc.blocking_items,
+            },
+        )
+
+    @app.errorhandler(DeleteIOError)
+    def delete_io_error(exc):
+        lang = language()
+        instance = uuid.uuid4().hex
+        _write_correlation_trace(instance, request.endpoint or "delete_job", exc)
+        return job_problem(
+            "job_delete_io_error",
+            message("job_delete_io_error", lang, path=exc.path, detail=exc.detail),
+            500,
+            instance=instance,
+            fix=message("job_control_retry_fix", lang),
+            recovery={"action": "retry", "side_effects": exc.side_effects},
+            context={"path": exc.path},
+        )
+
+    @app.errorhandler(ControlWriteError)
+    def control_write_error(exc):
+        lang = language()
+        instance = uuid.uuid4().hex
+        identifier = (request.view_args or {}).get("identifier")
+        _write_correlation_trace(instance, request.endpoint or "control", exc, identifier=identifier)
+        return job_problem(
+            "job_control_write_failed",
+            message("job_control_write_failed", lang, detail=str(exc)),
+            500,
+            instance=instance,
+            fix=message("job_control_retry_fix", lang),
+            recovery={"action": "retry", "side_effects": "none"},
+        )
+
+    @app.errorhandler(JobControlStateError)
+    def job_control_state_error(exc):
+        lang = language()
+        return job_problem(
+            exc.key,
+            exc.localized(lang),
+            400,
+            fix=message("job_not_active_fix", lang),
+            recovery={"action": "reconcile", "side_effects": "none"},
+        )
+
+    @app.errorhandler(JobLogUnsafeError)
+    def job_log_unsafe_error(exc):
+        lang = language()
+        return job_problem(
+            "job_log_unsafe",
+            exc.localized(lang),
+            400,
+            fix=message("job_control_retry_fix", lang),
+            recovery={"action": "ask_human", "side_effects": "none"},
+        )
+
     @app.errorhandler(InputError)
     def input_error(exc):
-        status = 404 if exc.key == 'not_found' else 400
+        lang = language()
+        status = 404 if exc.key in ("not_found", "job_output_dir_missing", "job_prefill_missing") else 400
         if request.endpoint in ('regenerate_segment', 'rewrite_segment', 'rewrite_prompts'):
             field = exc.values.get('field') or {'segment_changed': 'version', 'segment_number': 'number'}.get(exc.key)
-            return segment_problem(exc.key, exc.localized(language()), status, field=field)
+            return segment_problem(exc.key, exc.localized(lang), status, field=field)
         if request.endpoint == "film_references":
-            return film_problem(exc.key, exc.localized(language()), status, field=exc.values.get("field"))
-        return jsonify(error=jobs.redact(exc.localized(language()))), status
+            return film_problem(exc.key, exc.localized(lang), status, field=exc.values.get("field"))
+        if _is_job_problem_request():
+            fix = message("job_origin_fix", lang) if exc.key == "origin" else (
+                message("job_prefill_fix", lang) if exc.key in ("job_prefill_missing", "job_prefill_corrupt") else exc.localized(lang)
+            )
+            return job_problem(
+                exc.key,
+                exc.localized(lang),
+                status,
+                field=exc.values.get("field"),
+                fix=fix,
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        return jsonify(error=jobs.redact(exc.localized(lang))), status
 
     @app.errorhandler(HTTPException)
     def http_error(exc):
+        lang = language()
         if request.endpoint == "film_references" and exc.code in (400, 413, 415):
             code = {400: "dialogue_request_json", 413: "dialogue_request_size", 415: "dialogue_request_type"}[exc.code]
-            return film_problem(code, message(code, language()), exc.code, field="request")
-        return jsonify(error=message("http", language(), code=exc.code, detail=exc.description)), exc.code
+            return film_problem(code, message(code, lang), exc.code, field="request")
+        if _is_job_problem_request():
+            fix = message("http_method_fix", lang) if exc.code == 405 else message("request_json_invalid", lang)
+            return job_problem(
+                f"http_{exc.code}",
+                message("http", lang, code=exc.code, detail=exc.description),
+                exc.code,
+                fix=fix,
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        return jsonify(error=message("http", lang, code=exc.code, detail=exc.description)), exc.code
 
     @app.errorhandler(Exception)
     def unexpected_error(exc):
+        lang = language()
         if request.endpoint == "film_references":
             instance = uuid.uuid4().hex
-            trace = " ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
-                             for frame in traceback.extract_tb(exc.__traceback__)[-5:])
-            try:
-                with (storage / "server.log").open("a", encoding="utf-8") as log:
-                    log.write(f"correlation={instance} endpoint=film_references error={type(exc).__name__} trace={trace}\n")
-            except OSError:
-                app.logger.error("Cannot write preflight trace %s", instance)
+            _write_correlation_trace(instance, "film_references", exc)
             code = "dialogue_internal"
-            return film_problem(code, message(code, language(), instance=instance), 500,
+            return film_problem(code, message(code, lang, instance=instance), 500,
                                 instance=instance, recovery={"side_effects": "none"},
                                 context={"endpoint": "/api/film/references"})
         if request.endpoint in ('regenerate_segment', 'rewrite_segment', 'rewrite_prompts', 'get_job'):
             instance = uuid.uuid4().hex
             number = (request.view_args or {}).get('number', '?')
             identifier = (request.view_args or {}).get('identifier', '?')
-            trace = '; '.join(f'{Path(frame.filename).name}:{frame.lineno}:{frame.name}' for frame in traceback.extract_tb(exc.__traceback__)[-5:])
-            # No exception messages/URLs or user script contents enter this trace.
-            if isinstance(identifier, str) and identifier in jobs.records:
-                storage_path = (storage / 'jobs' / f'{identifier}.log').resolve()
-                if storage_path.parent == (storage / 'jobs').resolve():
-                    with storage_path.open('a', encoding='utf-8') as log:
-                        log.write(f'correlation={instance} segment={number} error={type(exc).__name__} trace={trace}\n')
-            return segment_problem('segment_internal', message('segment_internal', language(), number=number, instance=instance), 500, instance=instance)
-        return jsonify(error=message("internal", language(), detail=jobs.redact(f"{type(exc).__name__}: {exc}"))), 500
+            _write_correlation_trace(instance, request.endpoint, exc, identifier=identifier, number=number)
+            return segment_problem('segment_internal', message('segment_internal', lang, number=number, instance=instance), 500, instance=instance)
+        if _is_job_problem_request():
+            instance = uuid.uuid4().hex
+            identifier = (request.view_args or {}).get("identifier")
+            _write_correlation_trace(instance, request.endpoint or request.path, exc, identifier=identifier)
+            return job_problem(
+                "job_control_internal",
+                message("job_control_internal", lang, instance=instance),
+                500,
+                instance=instance,
+                fix=message("job_control_retry_fix", lang),
+                recovery={"action": "ask_human", "side_effects": "unknown", "max_retries": 0},
+            )
+        return jsonify(error=message("internal", lang, detail=jobs.redact(f"{type(exc).__name__}: {exc}"))), 500
 
     @app.get("/")
     def index():
@@ -761,13 +996,315 @@ def create_app(storage=None, env_path=None):
 
     @app.get("/api/jobs/<identifier>")
     def get_job(identifier):
-        return jsonify(jobs.snapshot(identifier))
+        raw_inc = request.args.get("include_logs", "1").strip().lower()
+        include_logs = raw_inc not in ("0", "false")
+        jobs.invalidate_summary_cache(identifier)
+        return jsonify(jobs.snapshot(identifier, include_logs=include_logs))
+
+    @app.post("/api/jobs/<identifier>/pause")
+    def pause_job(identifier):
+        body, err = _optional_json_object()
+        if err is not None:
+            return err
+        op_id = body.get("operation_id")
+        if op_id is not None:
+            op_id = text(op_id, "operation_id")
+        return jsonify(jobs.pause(identifier, operation_id=op_id))
+
+    @app.post("/api/jobs/<identifier>/stop")
+    def stop_job(identifier):
+        body, err = _optional_json_object()
+        if err is not None:
+            return err
+        op_id = body.get("operation_id")
+        if op_id is not None:
+            op_id = text(op_id, "operation_id")
+        raw_wait = body.get("wait_seconds", 1.5)
+        if raw_wait is None:
+            wait_seconds = 1.5
+        else:
+            if (
+                isinstance(raw_wait, bool)
+                or not isinstance(raw_wait, (int, float))
+                or not math.isfinite(raw_wait)
+                or not (0 <= float(raw_wait) <= 15)
+            ):
+                invalid("wait_seconds", raw_wait, "number", low=0, high=15)
+            wait_seconds = float(raw_wait)
+        status_code, payload = jobs.stop(identifier, operation_id=op_id, wait_seconds=wait_seconds)
+        if status_code == 500:
+            lang = language()
+            instance = uuid.uuid4().hex
+            with jobs.lock:
+                rec = jobs.records.get(identifier) or {}
+                out_dir = rec.get("output_dir") or ""
+                pid = rec.get("pid")
+            jobs.append_job_log(
+                identifier,
+                f"correlation={instance} endpoint=stop_job error=CleanupFailed detail={payload.get('error') or ''}\n",
+            )
+            return job_problem(
+                "job_stop_cleanup_failed",
+                payload.get("error") or message("job_stop_cleanup_failed", lang, pid=pid or identifier, detail="cleanup failed"),
+                500,
+                instance=instance,
+                fix=message("job_stop_cleanup_failed_fix", lang),
+                recovery={"action": "ask_human", "side_effects": "unknown", "remote_cancelled": False, "max_retries": 0},
+                context={
+                    "job_id": identifier,
+                    "operation_id": payload.get("operation_id"),
+                    "pid": pid,
+                    "lock_path": str(Path(out_dir) / "inputs" / "worker.lock") if out_dir else None,
+                },
+                job=payload,
+            )
+        return jsonify(payload), status_code
+
+    @app.delete("/api/jobs/<identifier>")
+    def delete_job(identifier):
+        body, err = _optional_json_object()
+        if err is not None:
+            return err
+        force = request.args.get("force") == "1"
+        ack_raw = body.get("acknowledge_unsettled", False)
+        if "acknowledge_unsettled" in body and not isinstance(ack_raw, bool):
+            invalid("acknowledge_unsettled", ack_raw, "choice")
+        return jsonify(jobs.delete(identifier, force=force, acknowledge_unsettled=(ack_raw is True)))
+
+    @app.post("/api/jobs/<identifier>/open-folder")
+    def open_job_folder(identifier):
+        lang = language()
+        body, err = _optional_json_object()
+        if err is not None:
+            return err
+        if "path" in body:
+            return job_problem(
+                "open_folder_client_path_forbidden",
+                message("open_folder_client_path_forbidden", lang),
+                400,
+                field="path",
+                fix=message("open_folder_client_path_fix", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        with jobs.lock:
+            record = dict(jobs.find(identifier))
+        raw_str = str(record.get("output_dir") or "")
+        raw_out = Path(raw_str)
+        if os.name == "nt" and (raw_str.startswith("\\\\") or raw_str.startswith("//")):
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=raw_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=raw_str),
+                context={"path": raw_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        if not raw_out.exists():
+            return job_problem(
+                "job_output_dir_missing",
+                message("job_output_dir_missing", lang, path=raw_str),
+                404,
+                fix=message("open_folder_manual_fix", lang, path=raw_str),
+                context={"path": raw_str},
+                recovery={"action": "reconcile", "side_effects": "none"},
+            )
+        resolved = raw_out.resolve()
+        if not resolved.is_dir():
+            return job_problem(
+                "job_output_dir_missing",
+                message("job_output_dir_missing", lang, path=str(resolved)),
+                404,
+                fix=message("open_folder_manual_fix", lang, path=str(resolved)),
+                context={"path": str(resolved)},
+                recovery={"action": "reconcile", "side_effects": "none"},
+            )
+        resolved_str = str(resolved)
+        if os.name == "nt" and (resolved_str.startswith("\\\\") or resolved_str.startswith("//")):
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=resolved_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                context={"path": resolved_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        if sys.platform == "darwin":
+            if raw_out.suffix.lower() in _MACOS_BLOCKED_SUFFIXES or resolved.suffix.lower() in _MACOS_BLOCKED_SUFFIXES:
+                return job_problem(
+                    "open_folder_unsafe_target",
+                    message("open_folder_unsafe_target", lang, path=resolved_str),
+                    400,
+                    fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                    context={"path": resolved_str},
+                    recovery={"action": "ask_human", "side_effects": "none"},
+                )
+        try:
+            if sys.platform == "darwin":
+                proc = subprocess.run(
+                    ["open", "-a", "Finder", "--", resolved_str],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    stderr_clip = jobs.redact((proc.stderr or "").strip())[:300]
+                    return job_problem(
+                        "open_folder_failed",
+                        message("open_folder_failed", lang, code=proc.returncode, detail=stderr_clip or "Finder error", path=resolved_str),
+                        500,
+                        fix=f'open -a Finder -- "{resolved_str}"',
+                        context={"path": resolved_str, "returncode": proc.returncode},
+                        recovery={"action": "ask_human", "side_effects": "none"},
+                    )
+                return jsonify(opened=True, dispatched=True, path=resolved_str)
+            if os.name == "nt":
+                os.startfile(resolved_str, "explore")
+                return jsonify(opened=True, dispatched=True, path=resolved_str)
+            xdg_bin = shutil.which("xdg-open")
+            if not xdg_bin:
+                return job_problem(
+                    "open_folder_unavailable",
+                    message("open_folder_unavailable", lang, path=resolved_str),
+                    400,
+                    fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                    context={"path": resolved_str},
+                    recovery={"action": "ask_human", "side_effects": "none"},
+                )
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                return job_problem(
+                    "open_folder_headless",
+                    message("open_folder_headless", lang, path=resolved_str),
+                    400,
+                    fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                    context={"path": resolved_str},
+                    recovery={"action": "ask_human", "side_effects": "none"},
+                )
+            proc = subprocess.Popen(
+                [xdg_bin, resolved_str],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 0.2
+            rc = proc.poll()
+            while rc is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+                rc = proc.poll()
+            if rc is not None:
+                if rc != 0:
+                    return job_problem(
+                        "open_folder_failed",
+                        message("open_folder_failed", lang, code=rc, detail="xdg-open exited non-zero", path=resolved_str),
+                        500,
+                        fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                        context={"path": resolved_str, "returncode": rc},
+                        recovery={"action": "ask_human", "side_effects": "none"},
+                    )
+            else:
+                threading.Thread(target=proc.wait, daemon=True).start()
+            return jsonify(dispatched=True, opened=True, path=resolved_str)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            instance = uuid.uuid4().hex
+            _write_correlation_trace(instance, "open_job_folder", exc, identifier=identifier)
+            return job_problem(
+                "open_folder_failed",
+                message("open_folder_failed", lang, code=-1, detail=f"{type(exc).__name__}: {exc}", path=resolved_str),
+                500,
+                instance=instance,
+                fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                context={"path": resolved_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+
+    @app.get("/api/jobs/<identifier>/prefill")
+    def job_prefill(identifier):
+        lang = language()
+        with jobs.lock:
+            record = dict(jobs.find(identifier))
+        req_path = Path(record["output_dir"]) / "inputs" / "request.json"
+        if not req_path.is_file():
+            return job_problem(
+                "job_prefill_missing",
+                message("job_prefill_missing", lang),
+                404,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json"},
+                recovery={"action": "reconcile", "side_effects": "none"},
+            )
+        try:
+            saved = json.loads(req_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return job_problem(
+                "job_prefill_corrupt",
+                message("job_prefill_corrupt", lang, detail=f"line {exc.lineno}: {exc.msg}"),
+                400,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json", "line": exc.lineno},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        except OSError as exc:
+            return job_problem(
+                "job_prefill_corrupt",
+                message("job_prefill_corrupt", lang, detail=str(exc)),
+                400,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json"},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        return jsonify(project_prefill(saved, lang=lang))
+
+    @app.get("/api/jobs/<identifier>/logs")
+    def job_logs(identifier):
+        lang = language()
+        raw_offset = request.args.get("offset", "0")
+        raw_limit = request.args.get("limit", "100000")
+        if not _LOG_DECIMAL_RE.fullmatch(raw_offset):
+            return job_problem(
+                "invalid_log_offset",
+                message("invalid_log_offset", lang, field="offset", value=raw_offset[:32]),
+                400,
+                field="offset",
+                fix=message("invalid_log_offset_fix", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        if not _LOG_DECIMAL_RE.fullmatch(raw_limit):
+            return job_problem(
+                "invalid_log_offset",
+                message("invalid_log_offset", lang, field="limit", value=raw_limit[:32]),
+                400,
+                field="limit",
+                fix=message("invalid_log_offset_fix", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        offset = int(raw_offset)
+        limit = int(raw_limit)
+        if not (4096 <= limit <= 262144):
+            return job_problem(
+                "invalid_log_offset",
+                message("invalid_log_offset", lang, field="limit", value=raw_limit[:32]),
+                400,
+                field="limit",
+                fix=message("invalid_log_offset_fix", lang),
+                recovery={"action": "fix_input", "side_effects": "none"},
+            )
+        generation = request.args.get("generation") or None
+        return jsonify(jobs.read_log_chunk(identifier, offset=offset, limit=limit, generation=generation))
 
     @app.post("/api/jobs/<identifier>/resume")
     def resume_job(identifier):
+        body, err = _optional_json_object()
+        if err is not None:
+            return err
+        intent = body.get("intent")
+        op_id = body.get("operation_id")
+        if op_id is not None:
+            op_id = text(op_id, "operation_id")
         with jobs.lock:
             env_snapshot = dict(env)
-        return jsonify(jobs.resume(identifier, env_snapshot))
+        return jsonify(jobs.resume(identifier, env_snapshot, intent=intent, operation_id=op_id))
 
     @app.post("/api/jobs/<identifier>/frames/<key>")
     def regenerate_frame(identifier, key):

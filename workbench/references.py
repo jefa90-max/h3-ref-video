@@ -121,4 +121,133 @@ def bind_references(payload, upload_dir: Path, lang="zh-CN"):
         raise InputError("reference_required", names=", ".join(missing))
     result["film"] = script
     result.pop("film_base_dir", None)
+    if placeholders and result.get("demo") is True:
+        result["demo_placeholders"] = True
     return result
+
+
+_PREFILL_FILM_TEXT_FIELDS = ("title", "aspect", "look", "setting", "speech")
+_PREFILL_SHOT_TEXT_FIELDS = ("camera", "action", "line", "burned_text", "text")
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return val
+
+
+def project_prefill(saved, *, lang="zh-CN"):
+    """Recursively project supported clone fields, strip all local paths, and emit valid raw timelines."""
+    if not isinstance(saved, dict):
+        raise InputError("job_prefill_corrupt", detail="request root is not an object")
+    kind = saved.get("kind")
+    if kind not in ("one", "film"):
+        raise InputError("job_prefill_corrupt", detail="invalid kind")
+    demo = bool(saved.get("demo", False))
+    if kind == "one":
+        raw_images = saved.get("images")
+        omitted = len([p for p in raw_images if p]) if isinstance(raw_images, list) else 0
+        seed = saved.get("seed")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            seed = None
+        seconds = saved.get("seconds", 12)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            seconds = 12
+        aspect = saved.get("aspect") if isinstance(saved.get("aspect"), str) else "9:16"
+        return {
+            "kind": "one",
+            "demo": demo,
+            "prompt": str(saved.get("prompt") or ""),
+            "seconds": int(seconds),
+            "aspect": aspect,
+            "seed": seed,
+            "check": bool(saved.get("check", False)),
+            "images": [],
+            "references_omitted": omitted > 0,
+            "omitted_reference_count": omitted,
+        }
+
+    raw_film = saved.get("film")
+    if not isinstance(raw_film, dict):
+        raise InputError("job_prefill_corrupt", detail="film is not an object")
+    raw_cast = raw_film.get("cast")
+    if raw_cast is not None and not isinstance(raw_cast, list):
+        raise InputError("job_prefill_corrupt", detail="film.cast is not a list")
+    raw_shots = raw_film.get("shots")
+    if not isinstance(raw_shots, list):
+        raise InputError("job_prefill_corrupt", detail="film.shots is not a list")
+
+    omitted = 0
+    projected_cast = []
+    for person in (raw_cast or []):
+        if not isinstance(person, dict):
+            raise InputError("job_prefill_corrupt", detail="cast entry is not an object")
+        if person.get("picture"):
+            omitted += 1
+        entry = {}
+        if isinstance(person.get("name"), str):
+            entry["name"] = person["name"]
+        if isinstance(person.get("look"), str):
+            entry["look"] = person["look"]
+        raw_aliases = person.get("aliases")
+        if isinstance(raw_aliases, list):
+            entry["aliases"] = [a for a in raw_aliases if isinstance(a, str)]
+        projected_cast.append(entry)
+
+    has_board = bool(raw_film.get("board"))
+    if has_board:
+        omitted += 1
+
+    # Detect cumulative saved timelines exceeding the raw 3600s validator bound.
+    needs_relative_times = False
+    for shot in raw_shots:
+        if isinstance(shot, dict):
+            end_val = _finite_number(shot.get("end"))
+            if end_val is not None and end_val > 3600:
+                needs_relative_times = True
+                break
+
+    projected_shots = []
+    for shot in raw_shots:
+        if not isinstance(shot, dict):
+            raise InputError("job_prefill_corrupt", detail="shot entry is not an object")
+        item = {}
+        start_val = _finite_number(shot.get("start"))
+        end_val = _finite_number(shot.get("end"))
+        if start_val is not None and end_val is not None:
+            if needs_relative_times:
+                dur = round(max(0.0, end_val - start_val), 2)
+                item["start"] = 0
+                item["end"] = min(3600.0, dur)
+            else:
+                item["start"] = shot["start"]
+                item["end"] = shot["end"]
+        for field in _PREFILL_SHOT_TEXT_FIELDS:
+            if field in shot and isinstance(shot[field], str):
+                item[field] = shot[field]
+        projected_shots.append(item)
+
+    projected_film = {}
+    for field in _PREFILL_FILM_TEXT_FIELDS:
+        if field in raw_film and isinstance(raw_film[field], str):
+            projected_film[field] = raw_film[field]
+    projected_film["board"] = True if has_board else None
+    projected_film["cast"] = projected_cast
+    projected_film["shots"] = projected_shots
+
+    described = describe_references(projected_film, lang=lang)
+    frames_mode = saved.get("frames") if saved.get("frames") in ("shot", "first", "none") else "shot"
+    return {
+        "kind": "film",
+        "demo": demo,
+        "demo_placeholders": bool(saved.get("demo_placeholders", False)),
+        "frames": frames_mode,
+        "optimize_storyboard": bool(saved.get("optimize_storyboard", True)),
+        "film": described["film"],
+        "slots": described["slots"],
+        "references_omitted": omitted > 0,
+        "omitted_reference_count": omitted,
+    }
