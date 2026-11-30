@@ -2053,7 +2053,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                         "task": "comfy-paid-1",
                         "provider": "comfyui",
                         "comfyui_url": saved_url,
-                        "comfyui_key_fp": comfy.key_fingerprint("test-comfy-key-123456"),
+                        "comfyui_key_fp": comfy.key_fingerprint("testkey"),
                     }
                 },
             }), encoding="utf-8")
@@ -2082,7 +2082,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             runner1.env_provider = lambda: {
                 "VIDEO_PROVIDER": "comfyui",
                 "COMFYUI_URL": "not-a-valid-url",
-                "COMFYUI_API_KEY": "test-comfy-key-123456",
+                "COMFYUI_API_KEY": "testkey",
             }
             probed_envs = []
 
@@ -2895,8 +2895,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
         from workbench.server import create_app
 
         saved_url = "https://old-node.trycloudflare.com"
-        old_key = "old-comfy-val-123456"
-        new_key = "new-comfy-val-987654"
+        old_key = "oldkey"
+        new_key = "newkey"
         old_fp = comfy.key_fingerprint(old_key)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2995,7 +2995,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
         from h3ref import control
 
         saved_url = "https://worker-drain.trycloudflare.com"
-        good_key = "good-comfy-val-123456"
+        good_key = "goodkey"
         good_fp = comfy.key_fingerprint(good_key)
         bad_env = {
             "VIDEO_PROVIDER": "comfyui",
@@ -3200,14 +3200,14 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                     runner.delete("winlive1")
                 self.assertEqual(del_err.exception.key, "job_delete_active")
 
-            # POSIX without worker.lock file still retains live process via process_alive / _posix_group_alive.
+            # POSIX without worker.lock file still retains live orphaned process-group leader via _posix_group_alive,
+            # while ignoring recycled os.getpid().
             storage2 = root / "storage-posix"
             (storage2 / "jobs").mkdir(parents=True)
             (storage2 / "jobs" / "poslive1.json").write_text(json.dumps({**rec, "id": "poslive1", "pid": 88888}), encoding="utf-8")
             with mock.patch.object(jobs.os, "name", "posix"), \
                  mock.patch.object(jobs, "worker_locked", return_value=False), \
-                 mock.patch.object(jobs, "_posix_group_alive", return_value=False), \
-                 mock.patch.object(jobs, "process_alive", return_value=True):
+                 mock.patch.object(jobs, "_posix_group_alive", return_value=True):
                 runner2 = jobs.Jobs(root, storage2)
                 self.addCleanup(runner2.close)
                 self.assertEqual(runner2.records["poslive1"]["status"], "interrupted")
