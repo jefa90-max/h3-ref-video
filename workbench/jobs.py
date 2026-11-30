@@ -574,14 +574,9 @@ class Jobs:
                 out_dir = record.get("output_dir")
                 pid = record.get("pid")
                 if os.name == "nt":
-                    locked = bool(pid and process_alive(pid))
+                    locked = bool(pid and pid != os.getpid() and process_alive(pid))
                 else:
-                    has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
-                    locked = (
-                        worker_locked(out_dir)
-                        or _posix_group_alive(pid)
-                        or (not has_lock_file and bool(pid and process_alive(pid)))
-                    )
+                    locked = worker_locked(out_dir) or _posix_group_alive(pid)
                 if not locked:
                     record.pop("pid", None)
                     if record["status"] == "stopping":
