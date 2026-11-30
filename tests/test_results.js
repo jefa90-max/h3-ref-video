@@ -496,4 +496,3 @@ test("PR 1 legacy-UI compatibility adapter handles pausing/stopping/paused/stopp
   assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-ret", intent: "retrieve_only" } });
 });
 
-
