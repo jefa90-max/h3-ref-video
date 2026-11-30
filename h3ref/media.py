@@ -29,15 +29,10 @@ def shrink(src: Path, out: Path, longest: int = 1024) -> Path:
     return out
 
 
-def last_frame(video: Path, out: Path, *, staging_dir: Path | None = None) -> Path:
+def last_frame(video: Path, out: Path) -> Path:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if staging_dir is not None:
-        staging_dir = Path(staging_dir)
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        tmp = staging_dir / f"{out.stem}-{id(out):x}.jpg"
-    else:
-        tmp = out.with_name(f".{out.name}.tmp.jpg")
+    tmp = out.with_name(f".{out.name}.tmp.jpg")
     before_stat = None
     if out.is_file():
         st = out.stat()

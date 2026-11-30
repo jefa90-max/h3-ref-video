@@ -276,7 +276,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
         self.assertEqual(r_regen.status_code, 200, r_regen.json)
         req_seg = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
 
-        def fake_gen(staged_job, f_dict, seg, pics, *, reference_paths=None):
+        def fake_gen(staged_job, f_dict, seg, pics, *, reference_paths=None, **_kw):
             cand = staged_job.dir / "clips" / "seg1.mp4"
             cand.write_bytes(b"NEW_MP4")
             (staged_job.dir / "clips" / "seg1-last.jpg").write_bytes(b"NEW_TAIL")
@@ -356,7 +356,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
         self.assertEqual(r_reg.status_code, 200, r_reg.json)
         req_seg2 = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
 
-        def fake_gen2(staged_job, f_dict, seg, pics, *, reference_paths=None):
+        def fake_gen2(staged_job, f_dict, seg, pics, *, reference_paths=None, **_kw):
             cand = staged_job.dir / "clips" / "seg2.mp4"
             cand.write_bytes(b"NEW_C2")
             (staged_job.dir / "clips" / "seg2-last.jpg").write_bytes(b"NEW_T2")

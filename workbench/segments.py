@@ -1,12 +1,11 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
-import inspect
 import json
 import shutil
 import sys
 import threading
 import uuid
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from h3ref import comfy, config, control, film, media
@@ -960,18 +959,6 @@ def publish_file(source, target):
     config.atomic_replace(temporary, target)
 
 
-def _accepts_kwarg(fn, name: str) -> bool:
-    target = getattr(fn, "side_effect", None)
-    check_fn = target if callable(target) else fn
-    try:
-        sig = inspect.signature(check_fn)
-    except (TypeError, ValueError):
-        return True
-    return name in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-
-
 def _regenerate(request):
     out = Path(request["output_dir"])
     pending_path = out / "inputs" / "segment-edit.json"
@@ -1019,10 +1006,7 @@ def _regenerate(request):
             paths = film.picture_paths(out, segment, pics)
             if not staged.state['segs'][index].get('task'):
                 staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
-            gen_kw = {"reference_paths": paths}
-            if _accepts_kwarg(film.gen_segment, "control_dir"):
-                gen_kw["control_dir"] = out
-            film.gen_segment(staged, request["film"], segment, pics, **gen_kw)
+            film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
             film.stage_check(staged, request["film"], [segment])
         if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
             raise InputError("segment_media", path=str(candidate))

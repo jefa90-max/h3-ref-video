@@ -126,6 +126,8 @@ def bind_references(payload, upload_dir: Path, lang="zh-CN"):
     return result
 
 
+import math
+
 _PREFILL_FILM_TEXT_FIELDS = ("title", "aspect", "look", "setting", "speech")
 _PREFILL_SHOT_TEXT_FIELDS = ("camera", "action", "line", "burned_text", "text")
 
@@ -134,7 +136,7 @@ def _finite_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
-    if val != val or val in (float("inf"), float("-inf")):
+    if not math.isfinite(val):
         return None
     return val
 

@@ -768,7 +768,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             seg1 = {"idx": 1, "shots": [{"action": "b", "start": 5, "end": 10}], "seconds": 5}
             waiting_entered = threading.Event()
 
-            def fake_gen_segment(j, f, seg, p, *, reference_paths=None, node_pool=None, abort=None):
+            def fake_gen_segment(j, f, seg, p, *, reference_paths=None, node_pool=None, abort=None, **_kw):
                 if seg["idx"] == 0:
                     waiting_entered.set()
                     # Block in real acquire() until seg 1 fails and sets abort
@@ -1129,7 +1129,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             pics = {0: [], 1: [], 2: []}
             dispatched_other: list[int] = []
 
-            def fake_gen_seg(j, f_obj, seg, p_list, node_pool=None, abort=None):
+            def fake_gen_seg(j, f_obj, seg, p_list, node_pool=None, abort=None, **_kw):
                 if seg["idx"] == 0:
                     raise RuntimeError("inflight seg1 prompt_lost")
                 dispatched_other.append(seg["idx"])

@@ -60,12 +60,11 @@ def placeholder(path, label, aspect, *, staging_dir: Path | None = None):
     return path
 
 
-def render_clip(output, seconds, aspect, label, *, staging_dir: Path | None = None):
+def render_clip(output, seconds, aspect, label):
     output = Path(output)
-    still_target = (staging_dir / f"{output.stem}-{uuid.uuid4().hex[:8]}.png") if staging_dir is not None else output.with_suffix(".png")
-    still = placeholder(still_target, label, aspect, staging_dir=staging_dir)
+    still = placeholder(output.with_suffix(".png"), label, aspect)
     output.parent.mkdir(parents=True, exist_ok=True)
-    staged = _staged_file(output, staging_dir=staging_dir)
+    staged = _staged_file(output)
     try:
         subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-i", str(still),
@@ -76,8 +75,6 @@ def render_clip(output, seconds, aspect, label, *, staging_dir: Path | None = No
         config.atomic_replace(staged, output)
     finally:
         staged.unlink(missing_ok=True)
-        if staging_dir is not None:
-            still.unlink(missing_ok=True)
 
 
 def run(request):
