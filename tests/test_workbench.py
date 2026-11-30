@@ -299,5 +299,111 @@ class LocalSettings(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
+class DocSmokeTest(unittest.TestCase):
+    """DX-H7: Automated bilingual end-to-end smoke test matching docs/workbench.md offline & job-control contracts."""
+
+    def test_first_offline_job_and_job_control_docs_smoke_bilingual(self):
+        import time
+        from workbench.server import create_app
+
+        doc_text = (Path(__file__).resolve().parents[1] / "docs" / "workbench.md").read_text(encoding="utf-8")
+        self.assertIn('id="first-offline-job"', doc_text)
+        self.assertIn('id="job-control-errors"', doc_text)
+        self.assertIn("scripts/prepare_downgrade.py", doc_text)
+
+        for lang in ("zh-CN", "en"):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                with patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                    app = create_app(root / ".workbench", root / ".env")
+                self.addCleanup(app.extensions["jobs"].close)
+                client = app.test_client()
+                headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": lang}
+
+                # 1. Fetch example script and launch offline demo film (stops at frame review).
+                ex_resp = client.get("/api/film/example", headers={"Accept-Language": lang})
+                self.assertEqual(ex_resp.status_code, 200)
+                example_film = json.loads(ex_resp.get_data(as_text=True))
+                create_resp = client.post(
+                    "/api/jobs",
+                    json={
+                        "kind": "film",
+                        "demo": True,
+                        "demo_placeholders": True,
+                        "frames": "shot",
+                        "film": example_film,
+                        "reference_bindings": {},
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(create_resp.status_code, 201, create_resp.get_json())
+                job_id = create_resp.get_json()["id"]
+
+                # 2. Bounded poll with ?include_logs=0 until review_needed, plus incremental /logs.
+                deadline = time.monotonic() + 20.0
+                snap = None
+                while time.monotonic() < deadline:
+                    snap = client.get(f"/api/jobs/{job_id}?include_logs=0", headers={"Accept-Language": lang}).get_json()
+                    self.assertIsNone(snap["logs"])
+                    if snap["status"] == "succeeded" and snap["review_needed"]:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(snap["status"], "succeeded")
+                self.assertTrue(snap["review_needed"])
+                log_resp = client.get(f"/api/jobs/{job_id}/logs?offset=0&limit=100000", headers={"Accept-Language": lang})
+                self.assertEqual(log_resp.status_code, 200)
+                self.assertGreater(log_resp.get_json()["next_offset"], 0)
+
+                # 3. Review confirmation -> /continue -> poll until final film + report.md complete.
+                cont = client.post(
+                    f"/api/jobs/{job_id}/continue",
+                    json={"review_version": snap["review"]["version"], "approved": True},
+                    headers=headers,
+                )
+                self.assertEqual(cont.status_code, 200, cont.get_json())
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    snap = client.get(f"/api/jobs/{job_id}?include_logs=0", headers={"Accept-Language": lang}).get_json()
+                    if snap["status"] == "succeeded" and not snap["review_needed"]:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(snap["status"], "succeeded")
+                artifact_names = {a["name"] for a in snap["artifacts"]}
+                self.assertIn("report.md", artifact_names)
+
+                # 4. Documented RFC 9457 job-control error contracts in this locale.
+                no_hdr = client.post(f"/api/jobs/{job_id}/pause", headers={"Origin": "http://localhost", "Accept-Language": lang})
+                self.assertEqual(no_hdr.status_code, 400)
+                self.assertEqual(no_hdr.mimetype, "application/problem+json")
+                self.assertEqual(no_hdr.get_json()["code"], "origin")
+
+                not_act = client.post(f"/api/jobs/{job_id}/pause", headers=headers)
+                self.assertEqual(not_act.status_code, 400)
+                self.assertEqual(not_act.mimetype, "application/problem+json")
+                self.assertEqual(not_act.get_json()["code"], "job_not_active")
+
+                mismatch = client.post(f"/api/jobs/{job_id}/stop", json={"operation_id": "stale-op"}, headers=headers)
+                self.assertEqual(mismatch.status_code, 409)
+                self.assertEqual(mismatch.get_json()["code"], "job_operation_mismatch")
+
+                bad_off = client.get(f"/api/jobs/{job_id}/logs?offset=abc", headers={"Accept-Language": lang})
+                self.assertEqual(bad_off.status_code, 400)
+                self.assertEqual(bad_off.get_json()["code"], "invalid_log_offset")
+
+                bad_path = client.post(f"/api/jobs/{job_id}/open-folder", json={"path": "/tmp"}, headers=headers)
+                self.assertEqual(bad_path.status_code, 400)
+                self.assertEqual(bad_path.get_json()["code"], "open_folder_client_path_forbidden")
+
+                pf = client.get(f"/api/jobs/{job_id}/prefill", headers={"Accept-Language": lang})
+                self.assertEqual(pf.status_code, 200)
+                self.assertTrue(pf.get_json()["demo_placeholders"])
+
+                out_dir = Path(snap["output_dir"])
+                deleted = client.delete(f"/api/jobs/{job_id}", headers=headers)
+                self.assertEqual(deleted.status_code, 200)
+                self.assertEqual(deleted.get_json(), {"deleted": True, "id": job_id})
+                self.assertTrue(out_dir.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

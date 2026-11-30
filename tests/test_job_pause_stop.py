@@ -1534,5 +1534,119 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             self.assertTrue(out.is_dir())
 
 
+class DowngradeAndWindowsPackageTest(unittest.TestCase):
+    """ENG-H8 & ENG2-H5: Lock-safe offline downgrade script + prior-reader compatibility + extracted Windows ZIP."""
+
+    def _seed_jobs(self, root: Path, storage: Path):
+        (storage / "jobs").mkdir(parents=True, exist_ok=True)
+        fixtures = [
+            ("stopped-film", "film", "stopped", {"frames": {"s1-1": {"file": "frames/s1-1.png", "cny": 0.1}}, "segs": {"0": {"task": "paid-seg-1", "submitted": 1.0}}}),
+            ("paused-film", "film", "paused", {"frames": {"s1-1": {"file": "frames/s1-1.png", "cny": 0.1}}, "segs": {}}),
+            ("stopped-one", "one", "stopped", {"task": "paid-one-1", "h3": "h3 text"}),
+        ]
+        state_bytes = {}
+        for jid, kind, status, st_data in fixtures:
+            out = root / jid
+            (out / "inputs").mkdir(parents=True, exist_ok=True)
+            st_path = out / "state.json"
+            raw = json.dumps(st_data, ensure_ascii=False, indent=2)
+            st_path.write_text(raw, encoding="utf-8")
+            state_bytes[jid] = st_path.read_bytes()
+            rec = {
+                "id": jid, "kind": kind, "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": status, "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": f"op-{jid}",
+            }
+            (storage / "jobs" / f"{jid}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        return state_bytes
+
+    def test_prepare_downgrade_converts_quiescent_preserves_state_and_refuses_unsafe_states(self):
+        import subprocess
+        from workbench.instance import single_instance
+
+        script = ROOT / "scripts" / "prepare_downgrade.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            state_bytes = self._seed_jobs(root, storage)
+
+            # 1. Refuses while single_instance lock is held by a running workbench server.
+            with single_instance(storage):
+                locked_res = subprocess.run(
+                    [sys.executable, str(script), "--storage", str(storage)],
+                    capture_output=True, text=True, check=False,
+                )
+            self.assertNotEqual(locked_res.returncode, 0)
+
+            # 2. Refuses if any job has an errorless task_pending frame (prior frames.py:77 cannot recover it).
+            errless_out = root / "errless-film"
+            (errless_out / "inputs").mkdir(parents=True)
+            (errless_out / "state.json").write_text(
+                json.dumps({"frames": {"s1-1": {"task": "t-errorless", "error": None, "file": None}}, "segs": {}}),
+                encoding="utf-8",
+            )
+            errless_rec = {
+                "id": "errless-film", "kind": "film", "demo": False, "output_dir": str(errless_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-el",
+            }
+            (storage / "jobs" / "errless-film.json").write_text(json.dumps(errless_rec), encoding="utf-8")
+            refused = subprocess.run(
+                [sys.executable, str(script), "--storage", str(storage)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            # Zero partial mutations on refusal!
+            self.assertEqual(json.loads((storage / "jobs" / "stopped-one.json").read_text())["status"], "stopped")
+            (storage / "jobs" / "errless-film.json").unlink()
+
+            # 3. Clean conversion: converts all 3 quiescent jobs to interrupted, leaves state.json untouched, idempotent on re-run.
+            ok1 = subprocess.run(
+                [sys.executable, str(script), "--storage", str(storage)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok1.returncode, 0, ok1.stdout + ok1.stderr)
+            for jid, expected_bytes in state_bytes.items():
+                converted = json.loads((storage / "jobs" / f"{jid}.json").read_text(encoding="utf-8"))
+                # Prior release resume gate accepts ("failed", "interrupted").
+                self.assertIn(converted["status"], ("failed", "interrupted"))
+                self.assertEqual((root / jid / "state.json").read_bytes(), expected_bytes)
+
+            ok2 = subprocess.run(
+                [sys.executable, str(script), "--storage", str(storage)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ok2.returncode, 0, ok2.stdout + ok2.stderr)
+
+    def test_windows_zip_contains_and_executes_prepare_downgrade_standalone(self):
+        import subprocess
+        import zipfile
+        from scripts import package_windows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            zip_path = tmp_path / "bundle.zip"
+            package_windows.build_package(ROOT, zip_path)
+            extract_dir = tmp_path / "extracted"
+            with zipfile.ZipFile(zip_path) as zf:
+                names = set(zf.namelist())
+                self.assertIn("h3-ref-video/scripts/prepare_downgrade.py", names)
+                zf.extractall(extract_dir)
+            bundle_root = extract_dir / "h3-ref-video"
+            storage = tmp_path / "win-storage"
+            self._seed_jobs(tmp_path / "win-jobs", storage)
+            proc = subprocess.run(
+                [sys.executable, str(bundle_root / "scripts" / "prepare_downgrade.py"), "--storage", str(storage)],
+                cwd=str(bundle_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for jid in ("stopped-film", "paused-film", "stopped-one"):
+                rec = json.loads((storage / "jobs" / f"{jid}.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec["status"], "interrupted")
+
+
 if __name__ == "__main__":
     unittest.main()
