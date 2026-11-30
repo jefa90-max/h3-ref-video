@@ -3167,8 +3167,9 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                 self.assertTrue(saved_req["drain_only"])
                 self.assertTrue(saved_req["drain_no_assemble"])
                 if case_op == "frame":
-                    self.assertTrue((out / "inputs" / "frame-edit.json").is_file())
+                    self.assertFalse((out / "inputs" / "frame-edit.json").exists())
                 runner.records[jid]["status"] = "paused"
+                self.assertTrue(runner.snapshot(jid, include_logs=False)["review"]["ready"])
 
     # Value: protects=Jobs.__init__ startup recovery preserves live worker PID on Windows and POSIX without worker.lock; fails_when=Windows startup clears live pid via worker_locked()==False and converts stopping to stopped; why_new=prior startup recovery test only exercised POSIX worker_locked and skipped os.name=='nt' with live process_alive; seam=none; no_claim=actual Win32 OpenProcess API (mocked os.name and process_alive; unit only)
     def test_startup_recovery_preserves_live_pid_on_windows_and_posix_without_lock(self):
@@ -3391,6 +3392,280 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, resp.get_json())
             m_launch.assert_called_once()
             self.assertEqual(json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
+
+    # Value: protects=h3ref/comfy.py assert_resume_endpoint_key_allowed env fallback has os imported and enforces key_fp without NameError; fails_when=os is unimported and raises NameError on invalid video config; why_new=prior tests passed allow_invalid_config=True and never hit the os.environ.get('H3_DRAIN_ONLY') branch; seam=none; no_claim=live ComfyUI HTTP calls (pure unit check)
+    def test_assert_resume_endpoint_key_allowed_env_drain_and_normal_no_name_error(self):
+        from h3ref import comfy
+
+        key = "goodkey"
+        fp = comfy.key_fingerprint(key)
+        with mock.patch.dict(os.environ, {"COMFYUI_PRESET": "broken", "COMFYUI_API_KEY": key, "H3_DRAIN_ONLY": "1"}, clear=False):
+            comfy.assert_resume_endpoint_key_allowed("https://old.example.com", expected_key_fp=fp)
+            with self.assertRaises(RuntimeError):
+                comfy.assert_resume_endpoint_key_allowed("https://old.example.com", expected_key_fp="deadbeef00000000")
+        with mock.patch.dict(os.environ, {"COMFYUI_PRESET": "broken", "COMFYUI_API_KEY": key, "H3_DRAIN_ONLY": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                comfy.assert_resume_endpoint_key_allowed("https://old.example.com", expected_key_fp=fp)
+
+    # Value: protects=film._comfy_endpoint_kwargs passes explicit base_url under drain_only when COMFYUI_URL matches saved URL while COMFYUI_PRESET is invalid so real comfy.poll succeeds; fails_when=_comfy_endpoint_kwargs returns {} and comfy.poll crashes via config.video_settings(); why_new=prior drain test broke COMFYUI_URL instead of COMFYUI_PRESET and mocked comfy.poll; seam=none; no_claim=live ComfyUI network (mocked http.request only)
+    def test_drain_only_valid_comfy_url_invalid_preset_passes_base_url_to_real_poll(self):
+        from h3ref import comfy
+
+        env = {
+            "VIDEO_PROVIDER": "comfyui",
+            "COMFYUI_URL": "https://node.trycloudflare.com",
+            "COMFYUI_PRESET": "broken",
+            "COMFYUI_API_KEY": "goodkey",
+        }
+        payload = {"t1": {"status": {"status_str": "success"}, "outputs": {"1": {"videos": [{"filename": "out.mp4", "type": "output"}]}}}}
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(http, "request", return_value=payload) as m_req:
+            ep_kw = film._comfy_endpoint_kwargs("https://node.trycloudflare.com", drain_only=True)
+            self.assertEqual(ep_kw, {"base_url": "https://node.trycloudflare.com"})
+            res = comfy.poll("t1", **ep_kw)
+            self.assertEqual(res["state"], "done")
+            m_req.assert_called()
+
+    # Value: protects=mixed multi-segment ComfyUI preflight and offline ensure_video_runtime under drain_only with invalid video config return HTTP 400 instead of HTTP 500; fails_when=inputs.preflight raises uncaught ValueError or server.py ensure_video_runtime raises KeyError on comfyui_api_key; why_new=prior drain tests used single-segment kind='one' or mocked probe_comfyui online=True; seam=none; no_claim=live Colab tunnel (mocked probe_comfyui only)
+    def test_drain_only_mixed_comfy_preflight_and_offline_server_return_400_not_500(self):
+        from h3ref import colab_runtime, comfy
+        from workbench import inputs
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            out = root / "mixed-comfy"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            old_fp = comfy.key_fingerprint("oldkey")
+            new_fp = comfy.key_fingerprint("newkey")
+            (out / "state.json").write_text(json.dumps({
+                "segs": {
+                    "0": {"task": "c-0", "provider": "comfyui", "comfyui_url": "https://a.trycloudflare.com", "comfyui_key_fp": new_fp},
+                    "1": {"task": "c-1", "provider": "comfyui", "comfyui_url": "https://b.trycloudflare.com", "comfyui_key_fp": old_fp},
+                }
+            }), encoding="utf-8")
+            film_req = {
+                "kind": "film", "demo": False, "operation": "pipeline", "frames": "none",
+                "output_dir": str(out), "film": script, "drain_only": True, "lang": "en",
+            }
+            with self.assertRaises(inputs.InputError):
+                inputs.preflight(film_req, {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": "newkey"})
+
+            # Offline ComfyUI drain_only with invalid COMFYUI_PRESET + valid trycloudflare relocation URL returns HTTP 400 comfy_offline (not 500 KeyError).
+            out2 = root / "offline-comfy"
+            (out2 / "inputs").mkdir(parents=True)
+            (out2 / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "operation": "pipeline", "prompt": "walk",
+                "output_dir": str(out2), "seconds": 5, "aspect": "9:16",
+            }), encoding="utf-8")
+            (out2 / "state.json").write_text(json.dumps({
+                "task": "c-one", "provider": "comfyui",
+                "comfyui_url": "https://saved.trycloudflare.com", "comfyui_key_fp": new_fp,
+            }), encoding="utf-8")
+            env_file = root / ".env"
+            env_file.write_text(
+                "VIDEO_PROVIDER=comfyui\nCOMFYUI_URL=https://reloc.trycloudflare.com\nCOMFYUI_PRESET=broken\nCOMFYUI_API_KEY=newkey\n",
+                encoding="utf-8",
+            )
+            app = create_app(root / ".workbench", env_file)
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            runner = app.extensions["jobs"]
+            rec = {
+                "id": "offc1", "kind": "one", "demo": False, "output_dir": str(out2),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-offc-1",
+            }
+            runner.records["offc1"] = rec
+            runner.save(rec)
+            seen_probe_envs = []
+
+            def fake_probe(probe_env):
+                seen_probe_envs.append(dict(probe_env))
+                return {"online": False, "configured": True, "devices": [], "nodes": [], "online_count": 0, "total_count": 2}
+
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe):
+                resp = client.post(
+                    "/api/jobs/offc1/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-offc-1"},
+                    headers={"X-Workbench": "1", "Accept-Language": "en"},
+                )
+            self.assertEqual(resp.status_code, 400, resp.get_json())
+            self.assertEqual(resp.get_json()["code"], "comfy_offline")
+            self.assertEqual(len(seen_probe_envs), 1)
+            self.assertIn("https://saved.trycloudflare.com", seen_probe_envs[0]["COMFYUI_URL"])
+            self.assertIn("https://reloc.trycloudflare.com", seen_probe_envs[0]["COMFYUI_URL"])
+
+    # Value: protects=POSIX startup-recovered group leader blocks available()/delete()/has_active_work() and all Windows/POSIX PID probes ignore recycled os.getpid(); fails_when=_record_owns_live_process drops POSIX interrupted pid or recycled self-PID deadlocks server; why_new=prior startup test skipped POSIX available()/delete() and never passed pid=os.getpid() to Windows or cleanup_failed paths; seam=none; no_claim=OS process signaling (mocked os.name, worker_locked, _posix_group_alive, process_alive)
+    def test_posix_interrupted_group_alive_blocks_and_recycled_self_pid_never_deadlocks(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "pid-case"
+            (out / "inputs").mkdir(parents=True)
+            base_rec = {
+                "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-pid-1",
+            }
+
+            # 1. POSIX startup-recovered interrupted group leader blocks available(), delete(), has_active_work(), then clears once group exits.
+            st1 = root / "st-posix-live"
+            (st1 / "jobs").mkdir(parents=True)
+            (st1 / "jobs" / "poslive1.json").write_text(json.dumps({**base_rec, "id": "poslive1", "status": "stopping", "pid": 88888}), encoding="utf-8")
+            group_alive = {"v": True}
+            with mock.patch.object(jobs.os, "name", "posix"), \
+                 mock.patch.object(jobs, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs, "_posix_group_alive", side_effect=lambda p: group_alive["v"]):
+                r1 = jobs.Jobs(root, st1)
+                self.addCleanup(r1.close)
+                self.assertEqual(r1.records["poslive1"]["status"], "interrupted")
+                self.assertTrue(r1.has_active_work())
+                with self.assertRaises(jobs.InputError) as e_avail:
+                    r1.available()
+                self.assertEqual(e_avail.exception.key, "alive")
+                with self.assertRaises(jobs.JobControlStateError) as e_del:
+                    r1.delete("poslive1")
+                self.assertEqual(e_del.exception.key, "job_delete_active")
+                self.assertEqual(r1.records["poslive1"].get("pid"), 88888)
+                group_alive["v"] = False
+                self.assertFalse(r1.has_active_work())
+                r1.available()
+                self.assertNotIn("pid", r1.records["poslive1"])
+
+            # 2. Windows: stopping, interrupted (2nd restart), and cleanup_failed records with pid=os.getpid() never deadlock.
+            st2 = root / "st-win-self"
+            (st2 / "jobs").mkdir(parents=True)
+            (st2 / "jobs" / "winself1.json").write_text(json.dumps({**base_rec, "id": "winself1", "status": "stopping", "pid": os.getpid()}), encoding="utf-8")
+            (st2 / "jobs" / "winself2.json").write_text(json.dumps({**base_rec, "id": "winself2", "status": "interrupted", "pid": os.getpid()}), encoding="utf-8")
+            (st2 / "jobs" / "winself3.json").write_text(json.dumps({**base_rec, "id": "winself3", "status": "stopped", "cleanup_failed": True, "pid": os.getpid()}), encoding="utf-8")
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=True):
+                r2 = jobs.Jobs(root, st2)
+                self.addCleanup(r2.close)
+                self.assertEqual(r2.records["winself1"]["status"], "stopped")
+                self.assertNotIn("pid", r2.records["winself1"])
+                self.assertFalse(r2.records["winself3"]["cleanup_failed"])
+                self.assertTrue(r2.records["winself3"]["cleanup_resolved"])
+                self.assertNotIn("pid", r2.records["winself3"])
+                self.assertFalse(r2.has_active_work())
+                r2.available()
+                self.assertNotIn("pid", r2.records["winself2"])
+
+            # 3. POSIX lockless stopping and cleanup_failed records with pid=os.getpid() settle and never deadlock.
+            st3 = root / "st-posix-self"
+            (st3 / "jobs").mkdir(parents=True)
+            (st3 / "jobs" / "posself1.json").write_text(json.dumps({**base_rec, "id": "posself1", "status": "stopping", "pid": os.getpid()}), encoding="utf-8")
+            (st3 / "jobs" / "posself2.json").write_text(json.dumps({**base_rec, "id": "posself2", "status": "stopped", "cleanup_failed": True, "pid": os.getpid()}), encoding="utf-8")
+            with mock.patch.object(jobs.os, "name", "posix"), \
+                 mock.patch.object(jobs, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs, "process_alive", return_value=True):
+                r3 = jobs.Jobs(root, st3)
+                self.addCleanup(r3.close)
+                self.assertEqual(r3.records["posself1"]["status"], "stopped")
+                self.assertNotIn("pid", r3.records["posself1"])
+                self.assertFalse(r3.records["posself2"]["cleanup_failed"])
+                self.assertTrue(r3.records["posself2"]["cleanup_resolved"])
+                self.assertNotIn("pid", r3.records["posself2"])
+                self.assertFalse(r3.has_active_work())
+                r3.available()
+
+    # Value: protects=retrieve_only routing from operation='frame' handles failed/unsubmitted frame-edit.json, simultaneous pending frame+video tasks, frame-edit.json cleanup, and storyboard drain_only resume_frame_tasks=True; fails_when=failed frame edit traps video drain, concurrent frame+video leaves operation='frame' without frame-edit.json, or orphaned frame-edit.json wedges review_status; why_new=prior retrieve_only frame routing test only tested task=None with no pending frames and never checked unlinking or storyboard resume_frame_tasks; seam=none; no_claim=live APIMart/RunningHub calls (mocked launch and film.run; unit only)
+    def test_retrieve_only_frame_routing_failed_unsubmitted_and_concurrent_frame_video(self):
+        from workbench import jobs, storyboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+
+            def _setup_case(name, frame_edit_doc, frames_state):
+                runner = jobs.Jobs(root, root / f"st-{name}")
+                self.addCleanup(runner.close)
+                out = root / name
+                (out / "inputs").mkdir(parents=True)
+                (out / "frames").mkdir(parents=True)
+                for fkey in ("s1-1", "s1-2", "s2-1", "s2-2"):
+                    (out / "frames" / f"{fkey}.png").write_bytes(b"PNG")
+                (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+                (out / "inputs" / "request.json").write_text(json.dumps({
+                    "kind": "film", "demo": False, "operation": "frame", "frames": "shot",
+                    "output_dir": str(out), "film": script, "lang": "en",
+                }), encoding="utf-8")
+                (out / "inputs" / "frame-edit.json").write_text(json.dumps(frame_edit_doc), encoding="utf-8")
+                (out / "state.json").write_text(json.dumps({
+                    "frames": frames_state,
+                    "segs": {"1": {"task": "rh-live-2", "provider": "runninghub", "h3": "prompt-2"}},
+                }), encoding="utf-8")
+                rec = {
+                    "id": f"j{name}", "kind": "film", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-11-29T00:00:00+0000", "status": "paused", "error": None,
+                    "lang": "en", "operation": "frame", "operation_id": f"op-{name}",
+                }
+                runner.records[rec["id"]] = rec
+                runner.save(rec)
+                return runner, out, rec["id"]
+
+            # Case A: Terminally failed frame-edit.json routes to pipeline without requiring APIMART_API_KEY and unlinks frame-edit.json.
+            r_a, out_a, jid_a = _setup_case(
+                "failfe",
+                {"key": "s1-1", "prompt": "p", "task": "ap-dead", "task_failed": True, "applied": False, "downloaded": False},
+                {"s1-1": {"prompt": "p"}},
+            )
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(r_a, "launch") as m_la:
+                r_a.resume(jid_a, {"RUNNINGHUB_API_KEY": "rhkey"}, intent="retrieve_only", operation_id="op-failfe")
+            m_la.assert_called_once()
+            saved_a = json.loads((out_a / "inputs" / "request.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_a["operation"], "pipeline")
+            self.assertTrue(saved_a["drain_only"])
+            self.assertFalse((out_a / "inputs" / "frame-edit.json").exists())
+            st_a = json.loads((out_a / "state.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_a["frames"]["s1-1"]["task_failed"])
+
+            # Case B: Applied frame-edit.json + pending frame s1-2 (with transient error) + pending seg 2 -> pipeline drain + resume_frame_tasks=True.
+            r_b, out_b, jid_b = _setup_case(
+                "bothfv",
+                {"key": "s1-1", "prompt": "p", "task": "ap-done", "applied": True},
+                {"s1-2": {"prompt": "p2", "task": "ap-live-2", "error": "transient"}},
+            )
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(r_b, "launch") as m_lb:
+                r_b.resume(jid_b, {"RUNNINGHUB_API_KEY": "rhkey", "APIMART_API_KEY": "apkey"}, intent="retrieve_only", operation_id="op-bothfv")
+            m_lb.assert_called_once()
+            saved_b = json.loads((out_b / "inputs" / "request.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_b["operation"], "pipeline")
+            self.assertTrue(saved_b["drain_only"])
+            self.assertFalse((out_b / "inputs" / "frame-edit.json").exists())
+            with mock.patch.object(film, "run") as m_film_run:
+                storyboard.run(saved_b)
+            m_film_run.assert_called_once()
+            self.assertTrue(m_film_run.call_args.kwargs.get("drain_only"))
+            self.assertTrue(m_film_run.call_args.kwargs.get("resume_frame_tasks"))
+
+            # Case C: Unsubmitted frame-edit.json routed to pipeline is unlinked so review_status stays ready.
+            r_c, out_c, jid_c = _setup_case(
+                "unsubfe",
+                {"key": "s1-1", "prompt": "p", "revision": "rev1", "previous": {}, "task": None, "applied": False},
+                {"s1-1": {"prompt": "p"}},
+            )
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(r_c, "launch") as m_lc:
+                r_c.resume(jid_c, {"RUNNINGHUB_API_KEY": "rhkey"}, intent="retrieve_only", operation_id="op-unsubfe")
+            m_lc.assert_called_once()
+            self.assertFalse((out_c / "inputs" / "frame-edit.json").exists())
+            r_c.records[jid_c]["status"] = "paused"
+            self.assertTrue(r_c.snapshot(jid_c, include_logs=False)["review"]["ready"])
 
 
 if __name__ == "__main__":
