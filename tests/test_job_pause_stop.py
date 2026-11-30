@@ -1648,5 +1648,200 @@ class DowngradeAndWindowsPackageTest(unittest.TestCase):
                 self.assertEqual(rec["status"], "interrupted")
 
 
+class ReviewFixesRegressionTest(unittest.TestCase):
+    """Regressions for whole-branch review Critical #1, Important #1-#3, and Minor #1-#5."""
+
+    def test_one_retrieve_only_routes_to_cli_and_enforces_drain_only(self):
+        import importlib.util
+        from h3ref import control
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "one-drain"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "prompt.txt").write_text("draw something", encoding="utf-8")
+            req = {
+                "kind": "one", "demo": False, "output_dir": str(out), "lang": "en",
+                "prompt": "draw something", "seconds": 5, "aspect": "9:16",
+                "images": [], "operation": "pipeline", "drain_only": True,
+            }
+            cmd = jobs.command(req, ROOT)
+            self.assertIn("h3ref.py", cmd[2])
+            self.assertNotIn("workbench.storyboard", cmd)
+
+            spec = importlib.util.spec_from_file_location("h3ref_cli_drain", ROOT / "h3ref.py")
+            cli = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli)
+
+            # 1. H3_DRAIN_ONLY=1 with NO task raises JobPaused before rewrite/upload/submit.
+            (out / "state.json").write_text(json.dumps({}), encoding="utf-8")
+            args = mock.MagicMock(out=str(out), prompt=str(out / "inputs" / "prompt.txt"), image=[], seconds=5, aspect="9:16", seed=None, check=False)
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(cli.rewrite, "rewrite", side_effect=AssertionError("must not rewrite")), \
+                 mock.patch.object(cli.rh, "submit_with_retry", side_effect=AssertionError("must not submit")):
+                with self.assertRaises(control.JobPaused):
+                    cli.cmd_one(args)
+
+            # 2. H3_DRAIN_ONLY=1 WITH accepted task retrieves clip with zero rewrite/submit.
+            (out / "state.json").write_text(json.dumps({"task": "rh-paid-1", "provider": "runninghub"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(cli.rewrite, "rewrite", side_effect=AssertionError("must not rewrite")), \
+                 mock.patch.object(cli.rh, "submit_with_retry", side_effect=AssertionError("must not submit")), \
+                 mock.patch.object(cli.rh, "poll", return_value={"state": "done", "url": "offline://c", "cny": 0.13, "run_seconds": 5.0}), \
+                 mock.patch.object(cli.http, "download", side_effect=lambda u, p: p.write_bytes(b"mp4")), \
+                 mock.patch.object(cli.media, "duration", return_value=5.0), \
+                 mock.patch.object(cli.config, "SUBTITLE_CHECKS_ENABLED", False):
+                cli.cmd_one(args)
+            self.assertTrue((out / "clip.mp4").is_file())
+            self.assertEqual(json.loads((out / "state.json").read_text())["cny"], 0.13)
+
+    def test_crash_recovery_refreshes_settled_summary_fields_instead_of_stale_zeros(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            out = root / "crashed-film"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "frames" / "s1-1.png").write_bytes(b"png")
+            (out / "state.json").write_text(
+                json.dumps({"frames": {"s1-1": {"file": str(out / "frames" / "s1-1.png"), "cny": 0.25}}, "segs": {"0": {"task": "paid-live", "submitted": 1.0}}}),
+                encoding="utf-8",
+            )
+            (storage / "jobs").mkdir(parents=True)
+            # Simulate a job created by Jobs.create() that crashed while running.
+            rec = {
+                "id": "crash-1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-c1",
+                "title": "Crash Test", "frames_total": 2, "clips_total": 1,
+                "progress_summary": {"frames": 0, "frames_total": 2, "clips": 0, "clips_total": 1},
+                "cost_cny": 0.0, "has_unsettled_tasks": False, "state_unreadable": False,
+            }
+            (storage / "jobs" / "crash-1.json").write_text(json.dumps(rec), encoding="utf-8")
+            runner = jobs.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            rows = runner.summaries()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["has_unsettled_tasks"])
+            self.assertEqual(rows[0]["cost_cny"], 0.25)
+            self.assertEqual(rows[0]["progress"]["frames"], 1)
+
+    @unittest.skipIf(os.name == "nt", "POSIX recycled-PID non-lockout test")
+    def test_posix_unlocked_worker_lock_never_false_locks_on_recycled_pid(self):
+        import subprocess
+        from workbench import jobs
+
+        # Invalid PIDs never call os.kill.
+        with mock.patch.object(jobs.os, "kill", side_effect=AssertionError("must not kill")):
+            for bad_pid in (None, False, True, 0, -1, "123"):
+                self.assertFalse(jobs.process_alive(bad_pid))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            out = root / "recycled-out"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "worker.lock").write_bytes(b"")  # Unlocked worker.lock proves worker exited!
+            (storage / "jobs").mkdir(parents=True)
+            rec = {
+                "id": "recycled-1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                "lang": "en", "operation": "pipeline", "operation_id": "op-rc",
+                "pid": 42424, "cleanup_failed": True,
+            }
+            (storage / "jobs" / "recycled-1.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            with mock.patch.object(jobs, "process_alive", return_value=True):
+                runner = jobs.Jobs(root, storage)
+                self.addCleanup(runner.close)
+                self.assertFalse(runner.records["recycled-1"].get("cleanup_failed"))
+                self.assertNotIn("pid", runner.records["recycled-1"])
+                runner.available()
+
+            # prepare_downgrade.py also respects unlocked worker.lock on POSIX even if pid was recycled to os.getpid()!
+            rec2 = {
+                "id": "recycled-2", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-rc2",
+                "pid": os.getpid(),
+            }
+            (storage / "jobs" / "recycled-2.json").write_text(json.dumps(rec2), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "prepare_downgrade.py"), "--storage", str(storage)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads((storage / "jobs" / "recycled-2.json").read_text())["status"], "interrupted")
+
+    def test_drain_only_enforced_in_segment_and_frame_regenerate_and_minor_defenses(self):
+        from h3ref import control
+        from workbench import jobs, references, segments, storyboard
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. storyboard.regenerate refuses fresh submit when drain_only=True and no accepted task.
+            f_out = root / "f-drain"
+            (f_out / "inputs").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (f_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            f_req = {
+                "kind": "film", "demo": False, "output_dir": str(f_out), "lang": "en",
+                "frames": "shot", "operation": "frame", "film": script, "drain_only": True,
+            }
+            (f_out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "prompt": "p", "revision": "r1", "task": None, "applied": False,
+                "character_reference_paths": [], "reference_paths": [],
+            }), encoding="utf-8")
+            with mock.patch.object(frames, "draw", side_effect=AssertionError("must not draw")):
+                with self.assertRaises(control.JobPaused):
+                    storyboard.regenerate(f_req)
+
+            # 2. segments.regenerate refuses fresh submit when drain_only=True and no accepted staged task.
+            s_out = root / "s-drain"
+            (s_out / "inputs").mkdir(parents=True)
+            (s_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            s_req = {
+                "kind": "film", "demo": False, "output_dir": str(s_out), "lang": "en",
+                "frames": "shot", "operation": "segment", "segment": 1, "segment_revision": "rev-d",
+                "film": script, "drain_only": True,
+            }
+            (s_out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev-d", "version": None, "prompt": "new zh",
+                "prompt_format": "source", "source_version": "sv1", "reference_version": "rv1",
+                "previous": {}, "applied": False, "generated": False,
+            }), encoding="utf-8")
+            with mock.patch.object(rewrite, "rewrite", side_effect=AssertionError("must not rewrite")), \
+                 mock.patch.object(film, "gen_segment", side_effect=AssertionError("must not generate")):
+                with self.assertRaises(control.JobPaused):
+                    segments.regenerate(s_req)
+
+            # 3. Minor defenses: empty output_dir in open-folder -> 404; dir at <id>.log -> 400; NaN seconds in prefill.
+            pf = references.project_prefill({"kind": "one", "demo": True, "prompt": "hi", "seconds": float("nan"), "aspect": "9:16"})
+            self.assertEqual(pf["seconds"], 12)
+
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                app = create_app(root / ".wb", root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            runner.records["empty-dir"] = {
+                "id": "empty-dir", "kind": "one", "demo": True, "output_dir": "",
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline",
+            }
+            (runner.storage / "jobs" / "empty-dir.log").mkdir(parents=True)
+            client = app.test_client()
+            headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+            of_empty = client.post("/api/jobs/empty-dir/open-folder", headers=headers)
+            self.assertEqual(of_empty.status_code, 404)
+            self.assertEqual(of_empty.get_json()["code"], "job_output_dir_missing")
+            log_dir = client.get("/api/jobs/empty-dir/logs", headers={"Accept-Language": "en"})
+            self.assertEqual(log_dir.status_code, 400)
+            self.assertEqual(log_dir.get_json()["code"], "job_log_unsafe")
+
+
 if __name__ == "__main__":
     unittest.main()
