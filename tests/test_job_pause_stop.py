@@ -623,6 +623,238 @@ class WorkerAdmissionPauseTest(unittest.TestCase):
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    # Value: protects=comfy.upload_many thread-pool admission_scope propagation and http.upload pause/5xx-backoff interruption; fails_when=ContextVar pause checker is dropped across ThreadPoolExecutor workers or http.upload swallows JobPaused / sleeps uninterruptibly on 5xx retry; why_new=existing pause tests mock comfy.upload_many and never execute http.upload under admission_scope; seam=none; no_claim=live ComfyUI multipart upload over network (mocked http._open_fn; unit only)
+    def test_comfy_upload_many_and_http_upload_honor_admission_scope_pause(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            img_a = base / "a.png"
+            img_b = base / "b.png"
+            img_a.write_bytes(b"\x89PNG-A-CONTENT")
+            img_b.write_bytes(b"\x89PNG-B-DIFFERENT")
+
+            # 1. Multi-file upload_many uses ThreadPoolExecutor and must copy admission_scope into worker threads.
+            with mock.patch.dict(comfy._UPLOADED_CACHE, {}, clear=True), \
+                 mock.patch.object(http, "_open_fn", side_effect=AssertionError("must not open HTTP upload while paused")):
+                with control.admission_scope(lambda: True):
+                    with self.assertRaises(control.JobPaused):
+                        comfy.upload_many([img_a, img_b], max_workers=2, base_url="http://127.0.0.1:8188")
+
+            # 2. http.upload interrupts 503 retry backoff via sleep_interruptible and never swallows JobPaused.
+            attempts = {"n": 0}
+            sleeps = []
+            paused = {"flag": False}
+
+            def fake_open(req, timeout=None):
+                attempts["n"] += 1
+                raise http.urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(b"busy")
+                )
+
+            def fake_sleep(sec):
+                sleeps.append(sec)
+                if len(sleeps) >= 2:
+                    paused["flag"] = True
+
+            with mock.patch.object(http, "_open_fn", return_value=fake_open), \
+                 mock.patch.object(http.time, "sleep", side_effect=fake_sleep):
+                with control.admission_scope(lambda: paused["flag"]):
+                    with self.assertRaises(control.JobPaused):
+                        http.upload("http://127.0.0.1:8188/upload/image", "", img_a)
+            self.assertEqual(attempts["n"], 1)
+            self.assertLessEqual(len(sleeps), 2)
+            self.assertTrue(all(s <= 1.0 for s in sleeps))
+
+    # Value: protects=film.stage_generate blocker/chained drain_only & pause paths and film.run redo preservation under drain_only; fails_when=drain_only fails on sibling submission_unknown blocker, submits chained seg 2 while paused/draining, or invalidates paid clips via redo during drain_only; why_new=all existing stage_generate pause tests use unchained mode=shot with no blocker and no redo; seam=none; no_claim=live RunningHub video polling/download (mocked rh.poll and http.download; unit only)
+    def test_stage_generate_blocker_chained_drain_only_and_film_run_redo_preservation(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = _sample_film(base, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            segs = film.plan(script["shots"])
+            self.assertGreaterEqual(len(segs), 2)
+            h3_valid = (
+                "subject_definitions:\nA\n\nsummary:\nS\n\nretention_analysis:\nR\n\n"
+                "detailed_description:\n[Shot 1] X\n\noverall_soundscape:\nO\n\nnon_diegetic_music:\nN/A"
+            )
+
+            # 1. Preexisting blocker branch (seg 0 in-flight, seg 1 submission_unknown) with drain_only=True
+            #    must drain seg 0 and raise JobPaused instead of raising RuntimeError on seg 1 blocker.
+            blk_dir = base / "blocker-job"
+            blk_job = film.Job(blk_dir)
+            blk_pics = {s["idx"]: film.refs(script, s, "shot") for s in segs}
+            (blk_dir / "frames").mkdir(parents=True, exist_ok=True)
+            for s in segs:
+                blk_job.put("segs", str(s["idx"]), h3=h3_valid)
+                for p in blk_pics[s["idx"]]:
+                    if p["kind"] == "frame":
+                        (blk_dir / "frames" / f"s{s['idx'] + 1}-{p['shot'] + 1}.png").write_bytes(b"png")
+            blk_job.put("segs", "0", task="inflight-blk-0", provider="runninghub", submitted=time.time())
+            blk_job.put("segs", "1", submission_unknown=True, provider="runninghub")
+
+            with mock.patch.object(rh, "poll", return_value={"state": "done", "url": "offline://c", "cny": 0.12, "run_seconds": 4.0}), \
+                 mock.patch.object(rh, "submit_with_retry", side_effect=AssertionError("must not submit blocker")), \
+                 mock.patch.object(film.http, "download", side_effect=lambda u, p: p.write_bytes(b"mp4-0")), \
+                 mock.patch.object(media, "last_frame", side_effect=lambda v, o: o.write_bytes(b"jpg-0")), \
+                 mock.patch.object(config, "video_settings", return_value={"provider": "runninghub", "concurrency": 2, "comfyui_urls": []}):
+                with self.assertRaises(control.JobPaused):
+                    film.stage_generate(blk_job, script, segs, blk_pics, "shot", drain_only=True)
+            self.assertTrue((blk_dir / "clips" / "seg1.mp4").is_file())
+            self.assertEqual(blk_job.state["segs"]["0"]["cny"], 0.12)
+            self.assertTrue(blk_job.state["segs"]["1"].get("submission_unknown"))
+
+            # 2. Chained mode ("first", prev frame dependency) drains in-flight seg 0 and stops before seg 1
+            #    under both drain_only=True and should_pause=lambda: True.
+            for case_name, kwargs in (("drain_only", {"drain_only": True}), ("paused", {"should_pause": lambda: True})):
+                with self.subTest(chained_case=case_name):
+                    ch_dir = base / f"chained-{case_name}"
+                    ch_job = film.Job(ch_dir)
+                    ch_pics = {s["idx"]: film.refs(script, s, "first") for s in segs}
+                    self.assertTrue(any(p["kind"] == "prev" for ps in ch_pics.values() for p in ps))
+                    (ch_dir / "frames").mkdir(parents=True, exist_ok=True)
+                    for s in segs:
+                        ch_job.put("segs", str(s["idx"]), h3=h3_valid)
+                        for p in ch_pics[s["idx"]]:
+                            if p["kind"] == "frame":
+                                (ch_dir / "frames" / f"s{s['idx'] + 1}-{p['shot'] + 1}.png").write_bytes(b"png")
+                    ch_job.put("segs", "0", task=f"chain-{case_name}", provider="runninghub", submitted=time.time())
+                    with mock.patch.object(rh, "poll", return_value={"state": "done", "url": "offline://c", "cny": 0.14, "run_seconds": 5.0}), \
+                         mock.patch.object(rh, "submit_with_retry", side_effect=AssertionError("must not submit chained seg 2")), \
+                         mock.patch.object(film.http, "download", side_effect=lambda u, p: p.write_bytes(b"mp4-ch")), \
+                         mock.patch.object(media, "last_frame", side_effect=lambda v, o: o.write_bytes(b"jpg-ch")), \
+                         mock.patch.object(config, "video_settings", return_value={"provider": "runninghub", "concurrency": 2, "comfyui_urls": []}):
+                        with self.assertRaises(control.JobPaused):
+                            film.stage_generate(ch_job, script, segs, ch_pics, "first", **kwargs)
+                    self.assertTrue((ch_dir / "clips" / "seg1.mp4").is_file())
+                    self.assertFalse((ch_dir / "clips" / "seg2.mp4").exists())
+
+            # 3. film.run(..., redo=[1], drain_only=True) must NOT run invalidate_segments or wipe paid seg 1.
+            redo_dir = base / "redo-drain"
+            (redo_dir / "inputs").mkdir(parents=True)
+            (redo_dir / "frames").mkdir(parents=True)
+            (redo_dir / "clips").mkdir(parents=True)
+            film_path = redo_dir / "inputs" / "film.json"
+            film_path.write_text(json.dumps(script), encoding="utf-8")
+            redo_job = film.Job(redo_dir)
+            redo_pics = {s["idx"]: film.refs(script, s, "shot") for s in segs}
+            for s in segs:
+                for p in redo_pics[s["idx"]]:
+                    if p["kind"] == "frame":
+                        key = f"s{s['idx'] + 1}-{p['shot'] + 1}"
+                        fp = redo_dir / "frames" / f"{key}.png"
+                        fp.write_bytes(b"png")
+                        redo_job.put("frames", key, file=str(fp), cny=0.1)
+            seg1_clip = redo_dir / "clips" / "seg1.mp4"
+            seg1_clip.write_bytes(b"paid-clip-1")
+            redo_job.put("segs", "0", file=str(seg1_clip), cny=0.25, h3=h3_valid)
+
+            with mock.patch.object(film, "invalidate_segments", side_effect=AssertionError("must not invalidate on drain_only")):
+                with self.assertRaises(control.JobPaused):
+                    film.run(redo_dir, film_path, "shot", redo=[1], drain_only=True)
+            self.assertTrue(seg1_clip.is_file())
+            self.assertEqual(film.Job(redo_dir).state["segs"]["0"]["cny"], 0.25)
+
+    # Value: protects=workbench/segments.py assemble and _execute_rewrite_targets pause/drain_only guards and concurrent error precedence; fails_when=drain_only invokes media.join or paid rewrite.rewrite, pause writes bogus errors into prompt-rewrite.json or marks applied=True, or JobPaused hides RewriteFatalError; why_new=no existing test calls segments.assemble or segments.rewrite_prompts under pause or drain_only; seam=none; no_claim=live LLM prompt rewriting or real ffmpeg assembly (mocked rewrite.rewrite and media.join; unit only)
+    def test_segments_assemble_and_rewrite_prompts_honor_pause_and_drain_only(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = _sample_film(base, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            out = base / "seg-ops"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            segs = film.plan(script["shots"])
+            self.assertGreaterEqual(len(segs), 2)
+            for s in segs:
+                for p in film.refs(script, s, "shot"):
+                    if p["kind"] == "frame":
+                        (out / "frames" / f"s{s['idx'] + 1}-{p['shot'] + 1}.png").write_bytes(b"png")
+                (out / "clips" / f"seg{s['idx'] + 1}.mp4").write_bytes(b"mp4-data")
+
+            base_req = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "assemble", "film": script,
+            }
+            asm_status = segments.assembly_status(base_req)
+            self.assertTrue(asm_status["ready"])
+            asm_edit = {"version": asm_status["version"], "revision": "asm-rev1", "applied": False, "generated": False}
+            (out / "inputs" / "assembly-edit.json").write_text(json.dumps(asm_edit), encoding="utf-8")
+
+            # 1. segments.assemble refuses media.join on drain_only=True and on active control.json pause.
+            with mock.patch.object(media, "join", side_effect=AssertionError("must not join on drain_only")):
+                with self.assertRaises(control.JobPaused):
+                    segments.assemble({**base_req, "drain_only": True})
+            self.assertFalse(json.loads((out / "inputs" / "assembly-edit.json").read_text(encoding="utf-8"))["applied"])
+
+            _write_control(out, "pause", "op-asm")
+            with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-asm"}), \
+                 mock.patch.object(media, "join", side_effect=AssertionError("must not join while paused")):
+                with self.assertRaises(control.JobPaused):
+                    segments.assemble(base_req)
+            self.assertFalse(json.loads((out / "inputs" / "assembly-edit.json").read_text(encoding="utf-8"))["applied"])
+            (out / "inputs" / "control.json").unlink()
+
+            # 2. segments.rewrite_prompts refuses LLM rewrite on drain_only=True and on control.json pause
+            #    without polluting prompt-rewrite.json errors or marking applied=True.
+            rw_plan = {
+                "mode": "batch",
+                "revision": "rw-rev1",
+                "applied": False,
+                "completed": [],
+                "errors": {},
+                "targets": [
+                    {"number": 1, "prompt": "第1段中文提示词", "base_revision": None, "base_source_version": ""},
+                    {"number": 2, "prompt": "第2段中文提示词", "base_revision": None, "base_source_version": ""},
+                ],
+            }
+            (out / "inputs" / "prompt-rewrite.json").write_text(json.dumps(rw_plan, ensure_ascii=False), encoding="utf-8")
+            rw_req = {**base_req, "operation": "rewrite_prompts", "segment_revision": "rw-rev1"}
+
+            with mock.patch.object(rewrite, "rewrite", side_effect=AssertionError("must not rewrite on drain_only")):
+                with self.assertRaises(control.JobPaused):
+                    segments.rewrite_prompts({**rw_req, "drain_only": True})
+            saved_plan = json.loads((out / "inputs" / "prompt-rewrite.json").read_text(encoding="utf-8"))
+            self.assertFalse(saved_plan["applied"])
+            self.assertEqual(saved_plan["errors"], {})
+
+            _write_control(out, "pause", "op-rw")
+            with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-rw"}), \
+                 mock.patch.object(rewrite, "rewrite", side_effect=AssertionError("must not rewrite while paused")):
+                with self.assertRaises(control.JobPaused):
+                    segments.rewrite_prompts(rw_req)
+            saved_plan2 = json.loads((out / "inputs" / "prompt-rewrite.json").read_text(encoding="utf-8"))
+            self.assertFalse(saved_plan2["applied"])
+            self.assertEqual(saved_plan2["errors"], {})
+            (out / "inputs" / "control.json").unlink()
+
+            # 3. Multi-target rewrite_prompts concurrent error precedence: RewriteFatalError beats JobPaused.
+            barrier = threading.Barrier(2)
+
+            def fake_rewrite(zh_text, n_images, seconds, aspect, **kw):
+                barrier.wait(timeout=5)
+                if "第1段" in zh_text:
+                    raise control.JobPaused()
+                raise rewrite.RewriteFatalError("auth 401")
+
+            with mock.patch.object(rewrite, "rewrite", side_effect=fake_rewrite):
+                with self.assertRaises(rewrite.RewriteFatalError):
+                    segments.rewrite_prompts(rw_req)
+            saved_plan3 = json.loads((out / "inputs" / "prompt-rewrite.json").read_text(encoding="utf-8"))
+            self.assertFalse(saved_plan3["applied"])
+            self.assertNotIn("1", saved_plan3["errors"])
+            self.assertIn("2", saved_plan3["errors"])
+
 
 class LogAlertGoldenTest(unittest.TestCase):
     """ENG-H5 / DES-H3: Python alert classifier matches shared golden fixture."""
@@ -1257,6 +1489,191 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             with self.assertRaises(jobs.JobLogUnsafeError):
                 runner.read_log_chunk("log-1", offset=0, limit=100000)
 
+    # Value: protects=workbench/jobs.py _build_active_tasks live progress extraction and _compute_recovery_action film routing & blocking_target; fails_when=active one/film snapshots drop live_progress/frames/rewrite/segment tasks or film recovery_action misroutes retrieve_only, resume_frames, resume_pipeline, or jump_blocker; why_new=existing snapshot test only asserts active_tasks==[] on settled jobs and tests recovery_action on one kind=one case; seam=none; no_claim=frontend rendering of active_tasks (backend snapshot contract only)
+    def test_snapshot_active_tasks_and_film_recovery_action_routing(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            # 1. Active kind="one" builds active_tasks from live_progress and from saved comfyui task fallback.
+            one_out = root / "one-active"
+            (one_out / "inputs").mkdir(parents=True)
+            (one_out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": False, "output_dir": str(one_out), "lang": "en",
+                            "prompt": "demo", "seconds": 5, "aspect": "9:16", "images": [], "operation": "pipeline"}),
+                encoding="utf-8",
+            )
+            (one_out / "state.json").write_text(json.dumps({
+                "task": "comfy-one-1", "provider": "comfyui", "comfyui_url": "https://node-one.trycloudflare.com",
+                "live_progress": {"stage": "sampling", "step": 4, "max_steps": 20, "node_label": "node-one", "vram_used_gb": 12.5, "vram_total_gb": 40.0, "elapsed_s": 18, "queued": False},
+            }), encoding="utf-8")
+            runner.records["one-act"] = {
+                "id": "one-act", "kind": "one", "demo": False, "output_dir": str(one_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-oa",
+            }
+            snap_one_lp = runner.snapshot("one-act", include_logs=False)
+            self.assertEqual(len(snap_one_lp["active_tasks"]), 1)
+            self.assertEqual(snap_one_lp["active_tasks"][0]["kind"], "segment")
+            self.assertEqual(snap_one_lp["active_tasks"][0]["step"], 4)
+            self.assertEqual(snap_one_lp["active_tasks"][0]["node_label"], "node-one")
+            self.assertIsNone(snap_one_lp["recovery_action"])
+
+            (one_out / "state.json").write_text(json.dumps({
+                "task": "comfy-one-1", "provider": "comfyui", "comfyui_url": "https://node-one.trycloudflare.com",
+            }), encoding="utf-8")
+            snap_one_fb = runner.snapshot("one-act", include_logs=False)
+            self.assertEqual(snap_one_fb["active_tasks"][0]["stage"], "comfyui")
+            self.assertEqual(snap_one_fb["active_tasks"][0]["node_label"], "node-one.trycloudflare.com")
+
+            # 2. Active kind="film" builds active_tasks across frames, rewrite_prompts, and video segment phases.
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            f_out = root / "film-active"
+            (f_out / "inputs").mkdir(parents=True)
+            (f_out / "frames").mkdir(parents=True)
+            (f_out / "clips").mkdir(parents=True)
+            (f_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req_film = {
+                "kind": "film", "demo": False, "output_dir": str(f_out), "lang": "en",
+                "frames": "shot", "operation": "frames", "film": script,
+            }
+            (f_out / "inputs" / "request.json").write_text(json.dumps(req_film), encoding="utf-8")
+            (f_out / "frames" / "s1-1.png").write_bytes(b"png")
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {
+                    "s1-1": {"file": str(f_out / "frames" / "s1-1.png"), "cny": 0.1},
+                    "s1-2": {"error": "apimart 500", "task_failed": True},
+                },
+                "segs": {},
+            }), encoding="utf-8")
+            f_rec = {
+                "id": "film-act", "kind": "film", "demo": False, "output_dir": str(f_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-fa",
+            }
+            runner.records["film-act"] = f_rec
+            snap_fr = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_fr["active_tasks"], [{"kind": "frames", "done": 1, "failed": 1, "total": 4, "stage": "frames"}])
+
+            # All 4 frames ready + review confirmed -> rewrite_prompts active_tasks.
+            for seg_obj in film.plan(script["shots"]):
+                for pic_obj in film.refs(script, seg_obj, "shot"):
+                    if pic_obj["kind"] == "frame":
+                        (f_out / "frames" / f"s{seg_obj['idx'] + 1}-{pic_obj['shot'] + 1}.png").write_bytes(b"png")
+            (f_out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rev_ver = runner.snapshot("film-act", include_logs=False)["review"]["version"]
+            (f_out / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": rev_ver, "dirty_segments": []}), encoding="utf-8")
+            (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "rewrite_prompts"}), encoding="utf-8")
+            f_rec["operation"] = "rewrite_prompts"
+            (f_out / "inputs" / "prompt-rewrite.json").write_text(json.dumps({
+                "mode": "batch", "revision": "rw1", "applied": False,
+                "targets": [{"number": 1}, {"number": 2}], "completed": [1],
+            }), encoding="utf-8")
+            snap_rw = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_rw["active_tasks"], [{"kind": "rewrite", "done": 1, "total": 2}])
+            (f_out / "inputs" / "prompt-rewrite.json").unlink()
+
+            # Pipeline video phase with seg 1 ComfyUI live_progress and seg 2 RunningHub task_pending.
+            (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "pipeline"}), encoding="utf-8")
+            f_rec["operation"] = "pipeline"
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {
+                        "task": "comfy-s1", "provider": "comfyui", "comfyui_url": "https://gpu-a.trycloudflare.com",
+                        "live_progress": {"stage": "sampling", "step": 7, "max_steps": 20, "queued": False},
+                    },
+                    "1": {"task": "rh-s2", "provider": "runninghub"},
+                },
+            }), encoding="utf-8")
+            snap_seg = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(len(snap_seg["active_tasks"]), 2)
+            self.assertEqual(snap_seg["active_tasks"][0]["number"], 1)
+            self.assertEqual(snap_seg["active_tasks"][0]["step"], 7)
+            self.assertEqual(snap_seg["active_tasks"][0]["node_label"], "gpu-a.trycloudflare.com")
+            self.assertEqual(snap_seg["active_tasks"][1]["number"], 2)
+            self.assertEqual(snap_seg["active_tasks"][1]["stage"], "runninghub")
+
+            # 3. Settled kind="film" _compute_recovery_action & blocking_target routing matrix.
+            f_rec["status"] = "paused"
+            # (a) Pipeline paused: seg 1 task_pending + seg 2 terminal_failed -> retrieve_only + blocking_target seg 2.
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {"task": "rh-s1", "provider": "runninghub"},
+                    "1": {"task": "rh-s2", "provider": "runninghub", "terminal_failed": True, "error": "OOM"},
+                },
+            }), encoding="utf-8")
+            snap_ret_seg = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_ret_seg["recovery_action"], "retrieve_only")
+            self.assertEqual(snap_ret_seg["blocking_target"], {"kind": "segment", "key_or_number": 2})
+
+            # (b) Pipeline paused: seg 1 done, seg 2 unsubmitted -> resume_pipeline, no blocker.
+            (f_out / "clips" / "seg1.mp4").write_bytes(b"mp4")
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {"0": {"file": str(f_out / "clips" / "seg1.mp4"), "cny": 0.1}},
+            }), encoding="utf-8")
+            snap_res_pipe = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_res_pipe["recovery_action"], "resume_pipeline")
+            self.assertIsNone(snap_res_pipe["blocking_target"])
+
+            # (c) Pipeline failed: seg 1 done, seg 2 terminal_failed -> jump_blocker to segment 2.
+            f_rec["status"] = "failed"
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {"file": str(f_out / "clips" / "seg1.mp4"), "cny": 0.1},
+                    "1": {"task": "rh-s2", "provider": "runninghub", "terminal_failed": True, "error": "OOM"},
+                },
+            }), encoding="utf-8")
+            snap_jb_seg = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_jb_seg["recovery_action"], "jump_blocker")
+            self.assertEqual(snap_jb_seg["blocking_target"], {"kind": "segment", "key_or_number": 2})
+
+            # (d) Frames paused: 3 done + s2-2 task_pending (zero unsubmitted) -> retrieve_only;
+            #     remove s2-1 -> unsubmitted frame present -> resume_frames.
+            (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "frames"}), encoding="utf-8")
+            f_rec.update(status="paused", operation="frames")
+            (f_out / "frames" / "s2-2.png").unlink()
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {"s2-2": {"task": "api-f4"}},
+                "segs": {},
+            }), encoding="utf-8")
+            snap_ret_fr = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_ret_fr["recovery_action"], "retrieve_only")
+
+            (f_out / "frames" / "s2-1.png").unlink()
+            snap_res_fr = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_res_fr["recovery_action"], "resume_frames")
+
+            # (e) Single-frame edit paused with pending task_id -> retrieve_only; submission_unknown -> jump_blocker.
+            (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "frame"}), encoding="utf-8")
+            f_rec.update(status="paused", operation="frame")
+            (f_out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "task": "fe-paid-1", "applied": False,
+            }), encoding="utf-8")
+            snap_fe_ret = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_fe_ret["recovery_action"], "retrieve_only")
+            (f_out / "inputs" / "frame-edit.json").unlink()
+
+            (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "frames"}), encoding="utf-8")
+            f_rec.update(status="failed", operation="frames")
+            (f_out / "frames" / "s1-1.png").unlink()
+            (f_out / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"submission_unknown": True}},
+                "segs": {},
+            }), encoding="utf-8")
+            snap_jb_fr = runner.snapshot("film-act", include_logs=False)
+            self.assertEqual(snap_jb_fr["recovery_action"], "jump_blocker")
+            self.assertEqual(snap_jb_fr["blocking_target"], {"kind": "frame", "key_or_number": "s1-1"})
+
 
 class ManagementRoutesAndContractsTest(unittest.TestCase):
     """DX-H2/H3/H5 & ENG-H4/H5 & ENG2-H3/H4/H5: 6 management APIs, RFC 9457, prefill round-trip, open-folder OS guards."""
@@ -1512,12 +1929,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             # 3. GET /api/jobs/<id>?include_logs=0 does ZERO .log reads & invalidates summary cache.
             log_file = runner.storage / "jobs" / "job-of.log"
             log_file.write_text("hello log\n", encoding="utf-8")
-            orig_open = Path.open
-            def forbid_log_open(p, *a, **kw):
-                if p.name == "job-of.log":
-                    raise AssertionError("include_logs=0 must not open .log")
-                return orig_open(p, *a, **kw)
-            with mock.patch.object(Path, "open", forbid_log_open):
+            with mock.patch.object(runner, "_open_safe_log_fd", side_effect=AssertionError("include_logs=0 must not open .log")):
                 g0 = client.get("/api/jobs/job-of?include_logs=0", headers={"Accept-Language": "en"})
             self.assertEqual(g0.status_code, 200)
             self.assertIsNone(g0.get_json()["logs"])
@@ -1611,6 +2023,113 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             self.assertEqual(d_ok.status_code, 200)
             self.assertEqual(d_ok.get_json(), {"deleted": True, "id": "job-of"})
             self.assertTrue(out.is_dir())
+
+    # Value: protects=workbench/server.py ensure_video_runtime drain_only handling of invalid COMFYUI_URL fallback to saved URL and suppression of COLAB_AUTO_START; fails_when=retrieve_only crashes on broken COMFYUI_URL instead of probing saved ComfyUI URL or triggers Colab start_async when saved node is offline; why_new=existing retrieve_only test replaced runner.before_video_launch with a lambda and never invoked server.py ensure_video_runtime; seam=none; no_claim=live ComfyUI or Colab process startup (mocked probe_comfyui and start_async; unit only)
+    def test_ensure_video_runtime_drain_only_invalid_url_fallback_and_no_colab_auto_start(self):
+        from h3ref import colab_runtime
+        from workbench.server import create_app
+
+        def _seed_comfy_job(root_dir: Path, runner_obj, job_id: str, op_id: str, saved_url: str):
+            script = _sample_film(root_dir, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            out_dir = root_dir / job_id
+            (out_dir / "inputs").mkdir(parents=True)
+            (out_dir / "frames").mkdir(parents=True)
+            for seg_obj in film.plan(script["shots"]):
+                for pic_obj in film.refs(script, seg_obj, "shot"):
+                    if pic_obj["kind"] == "frame":
+                        (out_dir / "frames" / f"s{seg_obj['idx'] + 1}-{pic_obj['shot'] + 1}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (out_dir / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_dir / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "output_dir": str(out_dir), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "film": script,
+            }), encoding="utf-8")
+            (out_dir / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {
+                        "task": "comfy-paid-1",
+                        "provider": "comfyui",
+                        "comfyui_url": saved_url,
+                        "comfyui_key_fp": comfy.key_fingerprint("test-comfy-key-123456"),
+                    }
+                },
+            }), encoding="utf-8")
+            rec = {
+                "id": job_id, "kind": "film", "demo": False, "output_dir": str(out_dir),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": op_id,
+            }
+            runner_obj.records[job_id] = rec
+            runner_obj.save(rec)
+            rev_ver = runner_obj.snapshot(job_id, include_logs=False)["review"]["version"]
+            (out_dir / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": rev_ver, "dirty_segments": []}), encoding="utf-8"
+            )
+            return out_dir
+
+        saved_url = "https://saved-drain.trycloudflare.com"
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+
+        # 1. Invalid global COMFYUI_URL during drain_only falls back to saved URL probe and launches retrieve_only.
+        with tempfile.TemporaryDirectory() as tmp1:
+            root1 = Path(tmp1)
+            app1, client1, _ = self._make_app(root1)
+            runner1 = app1.extensions["jobs"]
+            _seed_comfy_job(root1, runner1, "drain-bad-url", "op-dp1", saved_url)
+            runner1.env_provider = lambda: {
+                "VIDEO_PROVIDER": "comfyui",
+                "COMFYUI_URL": "not-a-valid-url",
+                "COMFYUI_API_KEY": "test-comfy-key-123456",
+            }
+            probed_envs = []
+
+            def fake_probe_online(p_env):
+                probed_envs.append(dict(p_env))
+                return {"online": True, "configured": True, "nodes": [{"url": saved_url, "online": True}]}
+
+            with mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe_online), \
+                 mock.patch.object(runner1, "launch") as m_launch:
+                resp1 = client1.post(
+                    "/api/jobs/drain-bad-url/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-dp1"},
+                    headers=headers,
+                )
+            self.assertEqual(resp1.status_code, 200, resp1.get_json())
+            m_launch.assert_called_once()
+            self.assertEqual(len(probed_envs), 1)
+            self.assertEqual(probed_envs[0]["COMFYUI_URL"], saved_url)
+            self.assertEqual(probed_envs[0]["COMFYUI_PRESET"], "")
+
+        # 2. Offline saved ComfyUI endpoint with COLAB_AUTO_START=1 must NOT trigger Colab start_async in retrieve_only.
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            env_file = root2 / ".env"
+            env_file.write_text(
+                f"VIDEO_PROVIDER=comfyui\nCOMFYUI_URL={saved_url}\nCOMFYUI_API_KEY=test-comfy-key-123456\nCOLAB_AUTO_START=1\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                app2 = create_app(root2 / ".workbench", env_file)
+            self.addCleanup(app2.extensions["jobs"].close)
+            runner2 = app2.extensions["jobs"]
+            runtime2 = app2.extensions["colab_runtime"]
+            _seed_comfy_job(root2, runner2, "drain-no-autostart", "op-dp2", saved_url)
+            client2 = app2.test_client()
+
+            with mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+                 mock.patch.object(colab_runtime, "find_colab_bin", return_value="/usr/local/bin/colab"), \
+                 mock.patch.object(runtime2, "start_async", side_effect=AssertionError("must not auto-start Colab on retrieve_only")):
+                resp2 = client2.post(
+                    "/api/jobs/drain-no-autostart/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-dp2"},
+                    headers=headers,
+                )
+            self.assertEqual(resp2.status_code, 400)
+            self.assertEqual(resp2.mimetype, "application/problem+json")
+            self.assertEqual(resp2.get_json()["code"], "comfy_offline")
 
 
 class DowngradeAndWindowsPackageTest(unittest.TestCase):
@@ -2364,6 +2883,514 @@ class ReviewFixesRegressionTest(unittest.TestCase):
                     operation_id="op-mp",
                 )
             self.assertEqual(json.loads((out_m / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
+
+
+class ShipPass1ReviewRegressionsTest(unittest.TestCase):
+    """Regressions for Step 9 Pass 1 specialist, red-team, and exploratory QA findings."""
+
+    # Value: protects=drain_only invalid video_settings key_fp enforcement and non-500 preflight/probe handling across inputs.py, segments.py, and server.py; fails_when=invalid COMFYUI_URL bypasses expected_key_fp to leak rotated COMFYUI_API_KEY or invalid COMFYUI_PRESET/COMFYUI_RESOLUTION causes 400/500 on retrieve_only; why_new=existing tests injected no comfyui_key_fp and never tested mismatched key rejection or broken COMFYUI_PRESET under drain_only; seam=none; no_claim=live ComfyUI HTTPS handshake (mocked probe_comfyui; unit only)
+    def test_drain_only_invalid_config_enforces_key_fp_and_never_500s(self):
+        from h3ref import colab_runtime
+        from workbench import inputs, segments
+        from workbench.server import create_app
+
+        saved_url = "https://old-node.trycloudflare.com"
+        old_key = "old-comfy-val-123456"
+        new_key = "new-comfy-val-987654"
+        old_fp = comfy.key_fingerprint(old_key)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text("", encoding="utf-8")
+            app = create_app(root / ".workbench", env_file)
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            runner = app.extensions["jobs"]
+
+            out = root / "one-comfy"
+            (out / "inputs").mkdir(parents=True)
+            req = {
+                "kind": "one", "demo": False, "prompt": "walk", "output_dir": str(out),
+                "seconds": 5, "aspect": "9:16", "operation": "pipeline",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({
+                "task": "comfy-task-1", "provider": "comfyui",
+                "comfyui_url": saved_url, "comfyui_key_fp": old_fp,
+            }), encoding="utf-8")
+            rec = {
+                "id": "kfp-1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-kfp-1",
+            }
+            runner.records["kfp-1"] = rec
+            runner.save(rec)
+
+            # 1. Rotated key + invalid global COMFYUI_URL must reject removed endpoint (no key leak).
+            rotated_env = {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": new_key}
+            urls_bad, needs_pool_bad = inputs.resumable_comfyui_state({**req, "drain_only": True}, rotated_env)
+            self.assertEqual(urls_bad, [])
+            self.assertTrue(needs_pool_bad)
+
+            # HTTP /resume with rotated key + invalid COMFYUI_URL returns 400 (never 500 and never probes saved_url).
+            runner.env_provider = lambda: dict(rotated_env)
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", side_effect=AssertionError("must not probe leaked endpoint")):
+                r_rot = client.post(
+                    "/api/jobs/kfp-1/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-kfp-1"},
+                    headers={"X-Workbench": "1", "Accept-Language": "en"},
+                )
+            self.assertEqual(r_rot.status_code, 400, r_rot.get_json())
+
+            # 2. Matching key_fp + broken COMFYUI_PRESET / COMFYUI_RESOLUTION succeeds in preflight & HTTP /resume.
+            broken_preset_env = {
+                "VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url",
+                "COMFYUI_PRESET": "broken", "COMFYUI_RESOLUTION": "bogus",
+                "COMFYUI_API_KEY": old_key,
+            }
+            urls_ok, needs_pool_ok = inputs.resumable_comfyui_state({**req, "drain_only": True}, broken_preset_env)
+            self.assertEqual(urls_ok, [saved_url])
+            self.assertFalse(needs_pool_ok)
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"):
+                inputs.preflight({**req, "drain_only": True}, broken_preset_env)
+
+            runner.env_provider = lambda: dict(broken_preset_env)
+            probed = []
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", side_effect=lambda e: (probed.append(dict(e)), {"online": True})[1]), \
+                 mock.patch.object(runner, "launch") as m_launch:
+                r_ok = client.post(
+                    "/api/jobs/kfp-1/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-kfp-1"},
+                    headers={"X-Workbench": "1", "Accept-Language": "en"},
+                )
+            self.assertEqual(r_ok.status_code, 200, r_ok.get_json())
+            m_launch.assert_called_once()
+            self.assertEqual(probed[0]["COMFYUI_URL"], saved_url)
+            self.assertEqual(probed[0]["COMFYUI_PRESET"], "")
+            self.assertEqual(probed[0]["COMFYUI_RESOLUTION"], "")
+
+            # 3. segments.preflight under drain_only tolerates invalid COMFYUI_PRESET for staged ComfyUI task.
+            seg_out = root / "seg-comfy"
+            (seg_out / "inputs" / "segment-rev1").mkdir(parents=True)
+            script = _sample_film(root, shots=2)
+            seg_req = {
+                "kind": "film", "demo": False, "output_dir": str(seg_out), "lang": "en",
+                "frames": "none", "operation": "segment", "segment": 1, "drain_only": True, "film": script,
+            }
+            (seg_out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev1", "applied": False, "generated": False,
+                "prompt": "p", "prompt_format": "source", "source_version": "sv", "reference_version": "rv", "previous": {},
+            }), encoding="utf-8")
+            (seg_out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"task": "comfy-s1", "provider": "comfyui", "comfyui_url": saved_url, "comfyui_key_fp": old_fp}}
+            }), encoding="utf-8")
+            segments.preflight(seg_req, broken_preset_env)
+
+    # Value: protects=end-to-end ComfyUI drain_only execution in film.stage_generate and h3ref.cmd_one when global video_settings are invalid; fails_when=worker crashes with ValueError on invalid COMFYUI_URL/COMFYUI_PRESET or skips key_fp verification during drain; why_new=prior tests mocked runner.launch and never executed real stage_generate or cmd_one drain under broken global video_settings; seam=none; no_claim=live ComfyUI HTTP calls (mocked comfy.poll/download and media.duration/last_frame; unit only)
+    def test_drain_only_comfy_worker_survives_invalid_global_config_film_and_one(self):
+        import importlib.util
+        from h3ref import control
+
+        saved_url = "https://worker-drain.trycloudflare.com"
+        good_key = "good-comfy-val-123456"
+        good_fp = comfy.key_fingerprint(good_key)
+        bad_env = {
+            "VIDEO_PROVIDER": "comfyui",
+            "COMFYUI_URL": "not-a-valid-url",
+            "COMFYUI_PRESET": "broken",
+            "COMFYUI_API_KEY": good_key,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            segs = film.plan(script["shots"])
+            pics = {s["idx"]: film.refs(script, s, "none") for s in segs}
+            out_film = root / "film-drain"
+            job = film.Job(out_film)
+            job.put("segs", "0", task="comfy-t1", provider="comfyui", comfyui_url=saved_url, comfyui_key_fp=good_fp, h3="h3")
+
+            def fake_download(url, dest, **kw):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"MP4DATA")
+
+            with mock.patch.dict(os.environ, bad_env, clear=False), \
+                 mock.patch.object(comfy, "poll", return_value={"state": "done", "url": "https://example.invalid/s1.mp4", "cny": 0.0, "run_seconds": 9}), \
+                 mock.patch.object(comfy, "download", side_effect=fake_download), \
+                 mock.patch.object(media, "duration", return_value=6.0), \
+                 mock.patch.object(media, "last_frame"):
+                with self.assertRaises(control.JobPaused):
+                    film.stage_generate(job, script, segs, pics, "none", drain_only=True)
+            self.assertTrue((out_film / "clips" / "seg1.mp4").is_file())
+            self.assertEqual(job.state["segs"]["0"]["cny"], 0.0)
+
+            # Mismatched key_fp must still fail in worker drain.
+            out_mismatch = root / "film-mismatch"
+            job_bad = film.Job(out_mismatch)
+            job_bad.put("segs", "0", task="comfy-t2", provider="comfyui", comfyui_url=saved_url, comfyui_key_fp="wrong-fp", h3="h3")
+            with mock.patch.dict(os.environ, bad_env, clear=False):
+                with self.assertRaises(RuntimeError):
+                    film.stage_generate(job_bad, script, segs, pics, "none", drain_only=True)
+
+            # h3ref.cmd_one with H3_DRAIN_ONLY=1 survives invalid global video_settings.
+            spec = importlib.util.spec_from_file_location("h3ref_cli_drain_mod", ROOT / "h3ref.py")
+            cli_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli_mod)
+            out_one = root / "one-drain"
+            out_one.mkdir(parents=True)
+            (out_one / "state.json").write_text(json.dumps({
+                "task": "comfy-one-1", "provider": "comfyui",
+                "comfyui_url": saved_url, "comfyui_key_fp": good_fp, "h3": "h3",
+            }), encoding="utf-8")
+            prompt_p = root / "p.txt"
+            prompt_p.write_text("walk", encoding="utf-8")
+            img_p = root / "hero.png"
+            args = mock.Mock(out=str(out_one), prompt=str(prompt_p), image=[str(img_p)], seconds=5, aspect="9:16", seed=1, check=False)
+            with mock.patch.dict(os.environ, {**bad_env, "H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(cli_mod.comfy, "poll", return_value={"state": "done", "url": "https://example.invalid/one.mp4", "cny": 0.0, "run_seconds": 7}), \
+                 mock.patch.object(cli_mod.comfy, "download", side_effect=fake_download), \
+                 mock.patch.object(cli_mod.media, "duration", return_value=5.0):
+                cli_mod.cmd_one(args)
+            self.assertTrue((out_one / "clip.mp4").is_file())
+
+    # Value: protects=retrieve_only with unapplied redo never assembles stale film.mp4 or wipes review dirty_segments; fails_when=storyboard.run omits redo or film.run assembles stale seg1 and exits 0; why_new=no existing test ran storyboard.run with drain_only=True and unapplied redo while seg2 drained to completion; seam=none; no_claim=real ffmpeg join (media.join asserted uncalled; unit only)
+    def test_retrieve_only_with_unapplied_redo_preserves_dirty_segments_and_skips_assembly(self):
+        from h3ref import control
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            out = root / "redo-drain"
+            (out / "inputs").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            for seg_obj in film.plan(script["shots"]):
+                for pic_obj in film.refs(script, seg_obj, "shot"):
+                    if pic_obj["kind"] == "frame":
+                        (out / "frames" / f"s{seg_obj['idx'] + 1}-{pic_obj['shot'] + 1}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (out / "clips" / "seg1.mp4").write_bytes(b"STALE_SEG1")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": "v1", "dirty_segments": [1]}), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "redo": [1], "reset_applied": False,
+                "drain_only": True, "film": script,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            fjob = film.Job(out)
+            fjob.put("segs", "0", file=str(out / "clips" / "seg1.mp4"), cny=0.2, h3="h3")
+            fjob.put("segs", "1", task="rh-seg2", provider="runninghub", h3="h3")
+
+            def fake_dl(url, dest, **kw):
+                Path(dest).write_bytes(b"FRESH_SEG2")
+
+            with mock.patch.object(rh, "poll", return_value={"state": "done", "url": "https://example.invalid/s2.mp4", "cny": 0.12, "run_seconds": 10}), \
+                 mock.patch.object(http, "download", side_effect=fake_dl), \
+                 mock.patch.object(media, "duration", return_value=6.0), \
+                 mock.patch.object(media, "last_frame"), \
+                 mock.patch.object(media, "join", side_effect=AssertionError("must not assemble stale film")):
+                with self.assertRaises(control.JobPaused):
+                    storyboard.run(req)
+
+            self.assertTrue((out / "clips" / "seg2.mp4").is_file())
+            self.assertFalse((out / "film.mp4").exists())
+            self.assertEqual(json.loads((out / "inputs" / "review.json").read_text(encoding="utf-8"))["dirty_segments"], [1])
+
+    # Value: protects=resume(intent=retrieve_only) routes unsubmitted operation=frame or frames to pipeline drain when only video segments are in-flight; fails_when=resume stays on operation=frame/frames causing infinite exit-75 loop or requires APIMART_API_KEY; why_new=existing retrieve_only tests only covered segment/rewrite/assemble and frame-with-inflight-frame; seam=none; no_claim=live worker process spawn (mocked runner.launch; unit only)
+    def test_retrieve_only_from_unsubmitted_frame_edit_and_frames_routes_to_pipeline_drain(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+
+            for case_op in ("frame", "frames"):
+                out = root / f"case-{case_op}"
+                (out / "inputs").mkdir(parents=True)
+                (out / "frames").mkdir(parents=True)
+                (out / "clips").mkdir(parents=True)
+                seg1_clip = out / "clips" / "seg1.mp4"
+                seg1_clip.write_bytes(b"SEG1_DONE")
+                frame_entries = {}
+                for seg_obj in film.plan(script["shots"]):
+                    for pic_obj in film.refs(script, seg_obj, "shot"):
+                        if pic_obj["kind"] == "frame":
+                            fkey = f"s{seg_obj['idx'] + 1}-{pic_obj['shot'] + 1}"
+                            fpath = out / "frames" / f"{fkey}.png"
+                            fpath.write_bytes(b"\x89PNG\r\n\x1a\n")
+                            frame_entries[fkey] = {"file": str(fpath), "prompt": "ok"}
+                (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+                (out / "inputs" / "request.json").write_text(json.dumps({
+                    "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                    "frames": "shot", "operation": case_op, "film": script,
+                }), encoding="utf-8")
+                if case_op == "frame":
+                    (out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                        "key": "s1-1", "prompt": "edited", "task": None, "applied": False, "downloaded": False,
+                    }), encoding="utf-8")
+                (out / "state.json").write_text(json.dumps({
+                    "frames": frame_entries,
+                    "segs": {
+                        "0": {"file": str(seg1_clip), "cny": 0.2},
+                        "1": {"task": "rh-seg2-inflight", "provider": "runninghub"},
+                    },
+                }), encoding="utf-8")
+                jid = f"rt-{case_op}"
+                runner.records[jid] = {
+                    "id": jid, "kind": "film", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-11-29T00:00:00+0000", "status": "paused", "error": None,
+                    "lang": "en", "operation": case_op, "operation_id": f"op-{case_op}",
+                }
+                runner.save(runner.records[jid])
+                snap = runner.snapshot(jid, include_logs=False)
+                self.assertEqual(snap["recovery_action"], "retrieve_only")
+                # Notice: NO APIMART_API_KEY in env, and review is NOT confirmed!
+                with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                     mock.patch.object(runner, "launch") as m_launch:
+                    runner.resume(jid, {"RUNNINGHUB_API_KEY": "rh-val-123456"}, intent="retrieve_only", operation_id=f"op-{case_op}")
+                m_launch.assert_called_once()
+                saved_req = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_req["operation"], "pipeline")
+                self.assertTrue(saved_req["drain_only"])
+                self.assertTrue(saved_req["drain_no_assemble"])
+                if case_op == "frame":
+                    self.assertTrue((out / "inputs" / "frame-edit.json").is_file())
+                runner.records[jid]["status"] = "paused"
+
+    # Value: protects=Jobs.__init__ startup recovery preserves live worker PID on Windows and POSIX without worker.lock; fails_when=Windows startup clears live pid via worker_locked()==False and converts stopping to stopped; why_new=prior startup recovery test only exercised POSIX worker_locked and skipped os.name=='nt' with live process_alive; seam=none; no_claim=actual Win32 OpenProcess API (mocked os.name and process_alive; unit only)
+    def test_startup_recovery_preserves_live_pid_on_windows_and_posix_without_lock(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "win-live"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "winlive1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "stopping", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-w1", "pid": 99999,
+            }
+            (storage / "jobs" / "winlive1.json").write_text(json.dumps(rec), encoding="utf-8")
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=True):
+                runner = jobs.Jobs(root, storage)
+                self.addCleanup(runner.close)
+                loaded = runner.records["winlive1"]
+                self.assertEqual(loaded["status"], "interrupted")
+                self.assertEqual(loaded.get("pid"), 99999)
+                with self.assertRaises(jobs.InputError) as avail_err:
+                    runner.available()
+                self.assertEqual(avail_err.exception.key, "alive")
+                with self.assertRaises(jobs.JobControlStateError) as del_err:
+                    runner.delete("winlive1")
+                self.assertEqual(del_err.exception.key, "job_delete_active")
+
+            # POSIX without worker.lock file still retains live process via process_alive / _posix_group_alive.
+            storage2 = root / "storage-posix"
+            (storage2 / "jobs").mkdir(parents=True)
+            (storage2 / "jobs" / "poslive1.json").write_text(json.dumps({**rec, "id": "poslive1", "pid": 88888}), encoding="utf-8")
+            with mock.patch.object(jobs.os, "name", "posix"), \
+                 mock.patch.object(jobs, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs, "process_alive", return_value=True):
+                runner2 = jobs.Jobs(root, storage2)
+                self.addCleanup(runner2.close)
+                self.assertEqual(runner2.records["poslive1"]["status"], "interrupted")
+                self.assertEqual(runner2.records["poslive1"].get("pid"), 88888)
+
+    # Value: protects=Jobs.stop() unsafe-log timeout status fidelity (202 stopping / 500 cleanup_failed), _bg_stop OSError resilience, and runtime cleanup_failed summary refresh; fails_when=stop timeout fabricates 200 stopped on symlinked log, _bg_stop stalls on save OSError, or cleanup_resolved leaves stale summary fields; why_new=prior stop tests used normal log files and never injected save OSError or checked post-resolution summary refresh; seam=none; no_claim=OS process group signaling (mocked stop_child; unit only)
+    def test_stop_timeout_unsafe_log_and_bg_stop_save_error_and_cleanup_summary_refresh(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "stop-unsafe"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "stpun1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-su1",
+            }
+            runner.records["stpun1"] = rec
+            runner.save(rec)
+            # Symlink the log file so snapshot(include_logs=True) raises JobLogUnsafeError.
+            target_outside = root / "outside.txt"
+            target_outside.write_text("nope", encoding="utf-8")
+            os.symlink(target_outside, runner.storage / "jobs" / "stpun1.log")
+
+            release = threading.Event()
+            rs = jobs.RunState("op-su1")
+            runner._run_states["stpun1"] = rs
+            runner.children["stpun1"] = mock.Mock(pid=12345)
+
+            with mock.patch.object(jobs, "stop_child", side_effect=lambda c: release.wait(timeout=2.0)):
+                code, body = runner.stop("stpun1", operation_id="op-su1", wait_seconds=0.05)
+            release.set()
+            self.assertEqual(code, 202)
+            self.assertEqual(body["status"], "stopping")
+            self.assertEqual(body["poll_url"], "/api/jobs/stpun1")
+
+            # Also verify fallback when snapshot raises OSError even with include_logs=False.
+            with mock.patch.object(runner, "snapshot", side_effect=OSError("disk glitch")):
+                code_err, body_err = runner.stop("stpun1", operation_id="op-su1", wait_seconds=0.01)
+            self.assertEqual(code_err, 202)
+            self.assertEqual(body_err["status"], "stopping")
+            self.assertEqual(body_err["poll_url"], "/api/jobs/stpun1")
+
+            # Idempotent stopped replay tolerates symlinked log via include_logs=False.
+            rec["status"] = "stopped"
+            code_idem, body_idem = runner.stop("stpun1", operation_id="op-su1")
+            self.assertEqual(code_idem, 200)
+            self.assertEqual(body_idem["status"], "stopped")
+            self.assertIsNone(body_idem["logs"])
+
+            # _bg_stop signals run_state.event even when self.save raises OSError.
+            rec2 = {
+                "id": "stpun2", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-su2",
+            }
+            runner.records["stpun2"] = rec2
+            rs2 = jobs.RunState("op-su2")
+            runner._run_states["stpun2"] = rs2
+            runner.children["stpun2"] = mock.Mock(pid=23456)
+            save_calls = {"n": 0}
+            orig_save = runner.save
+
+            def flaky_save(r):
+                save_calls["n"] += 1
+                if save_calls["n"] >= 2:
+                    raise OSError("disk full")
+                return orig_save(r)
+
+            with mock.patch.object(runner, "save", side_effect=flaky_save), \
+                 mock.patch.object(jobs, "stop_child", side_effect=TimeoutError("stuck")):
+                code2, body2 = runner.stop("stpun2", operation_id="op-su2", wait_seconds=1.0)
+            self.assertEqual(code2, 500)
+            self.assertTrue(rs2.event.is_set())
+            self.assertTrue(body2["cleanup_failed"])
+
+            # Runtime cleanup_failed resolution refreshes persisted summary fields.
+            runner.children.pop("stpun2", None)
+            (out / "state.json").write_text(json.dumps({"task": "live-task-after", "cny": 0.42}), encoding="utf-8")
+            rec2["progress_summary"] = "stale-summary"
+            rec2["has_unsettled_tasks"] = False
+            rec2["cost_cny"] = 0.0
+            with mock.patch.object(jobs, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
+                alive, _ = runner._record_owns_live_process(rec2, mutate_stale=True)
+            self.assertFalse(alive)
+            self.assertFalse(rec2["cleanup_failed"])
+            self.assertTrue(rec2["cleanup_resolved"])
+            self.assertTrue(rec2["has_unsettled_tasks"])
+            self.assertAlmostEqual(rec2["cost_cny"], 0.42, places=3)
+
+    # Value: protects=film.run drains pre-existing in-flight video segments when graceful pause triggers during stage_prompts or stage_frames; fails_when=stage_prompts or stage_frames JobPaused exits 75 immediately without polling/downloading accepted seg1 task; why_new=prior film.run pause tests paused inside stage_generate or drain_only, not live pause during stage_prompts/stage_frames with a pre-existing in-flight segment; seam=none; no_claim=live LLM or RunningHub network calls (mocked rewrite.rewrite and rh.poll; unit only)
+    def test_pause_during_stage_prompts_and_stage_frames_drains_inflight_video_segments(self):
+        from h3ref import control
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+
+            # Case 1: Live pause during stage_prompts drains pre-existing in-flight seg 1.
+            out1 = root / "pause-prompts"
+            (out1 / "inputs").mkdir(parents=True)
+            film_path1 = out1 / "inputs" / "film.json"
+            film_path1.write_text(json.dumps(script), encoding="utf-8")
+            job1 = film.Job(out1)
+            job1.put("segs", "0", task="rh-inflight-1", provider="runninghub", h3="existing-h3")
+            paused_flag = {"on": False}
+
+            def fake_rewrite(*a, **kw):
+                paused_flag["on"] = True
+                raise control.JobPaused()
+
+            def fake_dl(url, dest, **kw):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"SEG1_DRAINED")
+
+            with mock.patch.object(rewrite, "rewrite", side_effect=fake_rewrite), \
+                 mock.patch.object(rh, "poll", return_value={"state": "done", "url": "https://example.invalid/s1.mp4", "cny": 0.11, "run_seconds": 8}), \
+                 mock.patch.object(http, "download", side_effect=fake_dl), \
+                 mock.patch.object(media, "duration", return_value=6.0), \
+                 mock.patch.object(media, "last_frame"):
+                with self.assertRaises(control.JobPaused):
+                    film.run(out1, film_path1, mode="none", should_pause=lambda: paused_flag["on"])
+            self.assertTrue((out1 / "clips" / "seg1.mp4").is_file())
+
+            # Case 2: Live pause during stage_frames drains pre-existing in-flight seg 1.
+            out2 = root / "pause-frames"
+            (out2 / "inputs").mkdir(parents=True)
+            film_path2 = out2 / "inputs" / "film.json"
+            film_path2.write_text(json.dumps(script), encoding="utf-8")
+            job2 = film.Job(out2)
+            job2.put("segs", "0", task="rh-inflight-2", provider="runninghub", h3="existing-h3")
+            with mock.patch.object(film, "stage_frames", side_effect=control.JobPaused()), \
+                 mock.patch.object(rh, "poll", return_value={"state": "done", "url": "https://example.invalid/s1.mp4", "cny": 0.11, "run_seconds": 8}), \
+                 mock.patch.object(http, "download", side_effect=fake_dl), \
+                 mock.patch.object(media, "duration", return_value=6.0), \
+                 mock.patch.object(media, "last_frame"):
+                with self.assertRaises(control.JobPaused):
+                    film.run(out2, film_path2, mode="shot", should_pause=lambda: True)
+            self.assertTrue((out2 / "clips" / "seg1.mp4").is_file())
+
+    # Value: protects=Jobs.restart() handles legacy inputs/request.json without explicit operation key; fails_when=restart indexes request['operation'] directly causing KeyError HTTP 500 on resume; why_new=all prior tests wrote explicit operation='pipeline' into request.json; seam=none; no_claim=live worker spawn (mocked runner.launch; unit only)
+    def test_restart_defaults_missing_operation_on_legacy_request_json(self):
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text("RUNNINGHUB_API_KEY=rh-val-123456\n", encoding="utf-8")
+            app = create_app(root / ".workbench", env_file)
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            runner = app.extensions["jobs"]
+            out = root / "legacy-one"
+            (out / "inputs").mkdir(parents=True)
+            # Legacy request.json deliberately omits "operation".
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "prompt": "walk", "output_dir": str(out), "seconds": 5, "aspect": "9:16",
+            }), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"task": "rh-leg-1", "provider": "runninghub"}), encoding="utf-8")
+            rec = {
+                "id": "legop1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-29T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-leg-1",
+            }
+            runner.records["legop1"] = rec
+            runner.save(rec)
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(runner, "launch") as m_launch:
+                resp = client.post(
+                    "/api/jobs/legop1/resume",
+                    json={"intent": "retrieve_only", "operation_id": "op-leg-1"},
+                    headers={"X-Workbench": "1", "Accept-Language": "en"},
+                )
+            self.assertEqual(resp.status_code, 200, resp.get_json())
+            m_launch.assert_called_once()
+            self.assertEqual(json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
 
 
 if __name__ == "__main__":
