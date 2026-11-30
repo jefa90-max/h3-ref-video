@@ -475,7 +475,7 @@ class BatchTaskRecovery(unittest.TestCase):
         previous = target.read_bytes()
         for moderation_error in (None, "content_policy_violation"):
             with self.subTest(moderation_error=moderation_error):
-                film.Job(self.out).put("frames", "s1-1", prompt="original", task="original-task",
+                film.Job(self.out).put("frames", "s1-1", prompt="original", file=str(target), task="original-task",
                     error=None, moderation_error=None, failed_prompt=None, task_failed=False)
                 self.jobs.find(self.identifier)["status"] = "succeeded"
                 with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
