@@ -346,6 +346,7 @@ def run(request):
             run_redo = None
             if request.get("drain_only"):
                 opt_kw["drain_only"] = True
+                opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):
                     run_redo = list(request.get("redo") or [])
                 if request.get("drain_no_assemble") or review_state(out).get("dirty_segments"):

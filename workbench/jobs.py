@@ -592,7 +592,11 @@ class Jobs:
                     out_dir = record.get("output_dir")
                     pid = record.get("pid")
                     has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
-                    still_live = worker_locked(out_dir) or _posix_group_alive(pid) or (not has_lock_file and process_alive(pid))
+                    still_live = (
+                        worker_locked(out_dir)
+                        or _posix_group_alive(pid)
+                        or (not has_lock_file and bool(pid and pid != os.getpid() and process_alive(pid)))
+                    )
                     if not still_live:
                         record.pop("pid", None)
                         record["cleanup_failed"] = False
@@ -602,7 +606,8 @@ class Jobs:
                         self._persist_settled_summary_fields(record)
                         dirty = True
                 else:
-                    if not process_alive(record.get("pid")):
+                    pid = record.get("pid")
+                    if not (pid and pid != os.getpid() and process_alive(pid)):
                         record.pop("pid", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
@@ -1572,11 +1577,11 @@ class Jobs:
             out_dir = record.get("output_dir")
             if worker_locked(out_dir):
                 return True, pid or jid
-            if cleanup_failed and _posix_group_alive(pid):
+            if (cleanup_failed or record.get("status") == "interrupted") and _posix_group_alive(pid):
                 return True, pid or jid
             has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
             skip_pid_probe = record.get("status") in ("interrupted", "stopped", "paused") or (cleanup_failed and has_lock_file)
-            if not skip_pid_probe and pid and process_alive(pid):
+            if not skip_pid_probe and pid and pid != os.getpid() and process_alive(pid):
                 return True, pid
         else:
             # Windows: NEVER clear pid via worker_locked() (which returns False on nt).
@@ -1584,7 +1589,7 @@ class Jobs:
             if win_job is not None and callable(getattr(win_job, "has_active_processes", None)):
                 if win_job.has_active_processes():
                     return True, pid or jid
-            if pid and process_alive(pid):
+            if pid and pid != os.getpid() and process_alive(pid):
                 return True, pid
         if mutate_stale:
             if jid and jid in self._uncleaned_children:
@@ -2322,6 +2327,7 @@ class Jobs:
             self.available(_allow_probing=allow_probing)
             out_dir = Path(record["output_dir"])
             request = json.loads((out_dir / "inputs" / "request.json").read_text(encoding="utf-8"))
+            original_operation = request.get("operation", "pipeline")
             frame_edit_retrievable = False
             has_retrievable_seg = False
             if intent == "retrieve_only":
@@ -2342,6 +2348,25 @@ class Jobs:
                     raise InputError("resume_retrieve_none")
                 request["drain_only"] = True
                 drain_routed_to_pipeline = False
+
+                def _frame_edit_safe_to_route_away(fe_cur, fe_bad):
+                    return bool(
+                        not fe_bad
+                        and (
+                            not fe_cur
+                            or fe_cur.get("applied")
+                            or (
+                                not fe_cur.get("downloaded")
+                                and not fe_cur.get("submission_unknown")
+                                and (
+                                    not fe_cur.get("task")
+                                    or fe_cur.get("task_failed")
+                                    or fe_cur.get("moderation_error")
+                                )
+                            )
+                        )
+                    )
+
                 if (
                     request.get("operation") in ("segment", "rewrite_segment", "rewrite_prompts", "assemble")
                     and not remaining_pipeline
@@ -2372,7 +2397,6 @@ class Jobs:
                     request.get("operation") in ("frame", "frames")
                     and not remaining_pipeline
                     and not frame_edit_retrievable
-                    and not has_retrievable_frame
                     and has_retrievable_seg
                 ):
                     if request.get("operation") == "frames":
@@ -2380,28 +2404,12 @@ class Jobs:
                         drain_routed_to_pipeline = True
                     else:
                         fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                        if not fe_bad and (
-                            not fe_cur
-                            or fe_cur.get("applied")
-                            or (
-                                not fe_cur.get("task")
-                                and not fe_cur.get("downloaded")
-                                and not fe_cur.get("submission_unknown")
-                            )
-                        ):
+                        if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                             remaining_pipeline = True
                             drain_routed_to_pipeline = True
                 if request.get("operation") == "frame" and not remaining_frames and not remaining_pipeline and not frame_edit_retrievable and has_retrievable_frame:
                     fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                    if not fe_bad and (
-                        not fe_cur
-                        or fe_cur.get("applied")
-                        or (
-                            not fe_cur.get("task")
-                            and not fe_cur.get("downloaded")
-                            and not fe_cur.get("submission_unknown")
-                        )
-                    ):
+                    if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                         remaining_frames = True
                 drain_no_assemble = bool(
                     has_retrievable_seg
@@ -2424,7 +2432,7 @@ class Jobs:
                 request['operation'] = 'pipeline'
                 for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied'):
                     request.pop(key, None)
-            elif remaining_frames and not (intent == "retrieve_only" and has_retrievable_seg):
+            elif remaining_frames and not (intent == "retrieve_only" and (has_retrievable_seg or frame_edit_retrievable)):
                 request["operation"] = "frames"
             if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline:
                 total_segs = len(snapshot["review"]["plan"]["segments"])
@@ -2512,9 +2520,9 @@ class Jobs:
                 preflight(request, check_env)
             finally:
                 request.pop("_reconciled_segs", None)
-            return record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_req
+            return record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_req
 
-        def _commit_resume(record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, launch_env):
+        def _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, launch_env):
             if remaining_pipeline:
                 from . import segments
                 segments.reconcile_pending_segment(out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments)
@@ -2529,18 +2537,22 @@ class Jobs:
                         cleared_blocker = True
                 if cleared_blocker:
                     job.save()
-            elif remaining_frames and (out_dir / "inputs" / "frame-edit.json").exists():
+            if (
+                request.get("operation") != "frame"
+                and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
+                and (out_dir / "inputs" / "frame-edit.json").exists()
+            ):
                 from h3ref import film, frames
                 from .storyboard import read_json, save_frame_failure
                 pending_frame = read_json(out_dir / "inputs" / "frame-edit.json", {})
-                if pending_frame and not pending_frame.get("applied"):
+                if pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
                     if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
                         mod_err = pending_frame.get("moderation_error")
                         err_text = pending_frame.get("error") or (
                             str(frames.ContentPolicyError(mod_err)) if mod_err
                             else message("frame_task_failed", record.get("lang", "en"), task=pending_frame.get("task"), reason="")
                         )
-                        save_frame_failure(request, dict(pending_frame), err_text, mod_err)
+                        save_frame_failure(request, {**pending_frame, "prompt": pending_frame.get("prompt", "")}, err_text, mod_err)
                     elif pending_frame.get("error") and not pending_frame.get("task"):
                         prev_frame = pending_frame.get("previous") or {}
                         has_valid_png = (
@@ -2560,17 +2572,17 @@ class Jobs:
             with self.lock:
                 if self.env_provider is not None:
                     env = dict(self.env_provider())
-                record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_request = _prepare_resume(env)
+                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_request = _prepare_resume(env)
                 if self.before_video_launch is not None and not request["demo"]:
                     self._probing_launch = True
                     probing = True
                 else:
-                    return _commit_resume(record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
+                    return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
             env = self._probe_before_video_launch(probe_request, env)
             with self.lock:
                 env = self._refresh_env_under_lock(probe_request, env)
-                record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, _ = _prepare_resume(env, allow_probing=True)
-                return _commit_resume(record, out_dir, request, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
+                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, _ = _prepare_resume(env, allow_probing=True)
+                return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
         finally:
             if probing:
                 with self.lock:

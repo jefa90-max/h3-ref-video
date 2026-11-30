@@ -776,7 +776,12 @@ def _comfy_endpoint_kwargs(endpoint_url: str | None, *, drain_only: bool = False
     """Pass base_url explicitly when routing across multiple nodes or to a non-default saved endpoint."""
     if not endpoint_url:
         return {}
-    vcfg = _safe_video_settings(drain_only)
+    try:
+        vcfg = config.video_settings()
+    except ValueError:
+        if _is_drain_only(drain_only):
+            return {"base_url": endpoint_url}
+        raise
     urls = vcfg["comfyui_urls"]
     if len(urls) > 1 or (urls and endpoint_url != urls[0]) or not urls:
         return {"base_url": endpoint_url}

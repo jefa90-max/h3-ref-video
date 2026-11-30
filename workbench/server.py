@@ -183,21 +183,19 @@ def create_app(storage=None, env_path=None):
         env_with_lang = {**job_env, "H3_LANG": lang}
         with use_lang(lang):
             vcfg_invalid = False
+            runtime_env = env_with_lang
             try:
                 vcfg = config.video_settings(env_with_lang)
             except ValueError:
                 if not job_request.get("drain_only"):
                     raise
                 vcfg_invalid = True
-                vcfg = {
-                    "provider": "comfyui",
-                    "comfyui_urls": [],
-                    "colab_auto_start": False,
-                }
+                runtime_env = config.drain_video_env(env_with_lang)
+                vcfg = {**config.video_settings(runtime_env), "colab_auto_start": False}
             saved_resume_urls, needs_pool_url = resumable_comfyui_state(job_request, env_with_lang)
             check_urls = set(vcfg["comfyui_urls"]) | set(saved_resume_urls)
             def _check_not_stopping():
-                stopping = runtime.stopping_urls(env_with_lang)
+                stopping = runtime.stopping_urls(runtime_env)
                 if stopping and (stopping & check_urls):
                     raise InputError("comfy_runtime_action", detail=colab_runtime.message("colab_busy"))
             _check_not_stopping()
@@ -205,7 +203,9 @@ def create_app(storage=None, env_path=None):
             if vcfg_invalid:
                 if not saved_resume_urls:
                     raise InputError("comfy_offline")
-                probe_urls = list(saved_resume_urls)
+                has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
+                reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
+                probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
                 probe_env = config.drain_video_env(env_with_lang, comfyui_urls=probe_urls)
             elif not needs_pool_url and saved_resume_urls:
                 has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
@@ -219,11 +219,11 @@ def create_app(storage=None, env_path=None):
                 _check_not_stopping()
                 runtime.mark_local_activity()
                 ensure_keepalive_monitor()
-                runtime.trigger_keepalive_async(env_with_lang, force_busy=True)
+                runtime.trigger_keepalive_async(runtime_env, force_busy=True)
                 return
             if probe.get("auth_failed"):
                 raise InputError("comfy_auth_failed", code=probe.get("status_code", 401))
-            primary_url = runtime._primary_url(vcfg)
+            primary_url = "" if job_request.get("drain_only") else runtime._primary_url(vcfg)
             can_auto_start_primary = (not job_request.get("drain_only")) and (
                 needs_pool_url or (bool(primary_url) and primary_url in probe_urls)
             )

@@ -513,7 +513,11 @@ def preflight(job, env):
                         else {**env, "COMFYUI_URL": config.format_endpoint_urls(saved_urls)}
                     )
                 elif env.get("COMFYUI_URL", "").strip():
-                    merged_urls = list(dict.fromkeys([*config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL"), *saved_urls]))
+                    try:
+                        parsed_urls = config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL")
+                    except ValueError:
+                        invalid("COMFYUI_URL", "[URL]", "choice")
+                    merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
                     check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
         required.extend(video_provider_missing_keys(provider, check_env))
     if needs_rewrite or needs_composition:
