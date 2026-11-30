@@ -1088,7 +1088,16 @@ def create_app(storage=None, env_path=None):
             )
         with jobs.lock:
             record = dict(jobs.find(identifier))
-        raw_str = str(record.get("output_dir") or "")
+        raw_str = str(record.get("output_dir") or "").strip()
+        if not raw_str:
+            return job_problem(
+                "job_output_dir_missing",
+                message("job_output_dir_missing", lang, path=""),
+                404,
+                fix=message("open_folder_manual_fix", lang, path=""),
+                context={"path": ""},
+                recovery={"action": "reconcile", "side_effects": "none"},
+            )
         raw_out = Path(raw_str)
         if os.name == "nt" and (raw_str.startswith("\\\\") or raw_str.startswith("//")):
             return job_problem(

@@ -235,6 +235,8 @@ def regenerate(request):
     if not pending.get("downloaded"):
         pause_check = control.make_pause_checker(out)
         if not pending.get("task"):
+            if request.get("drain_only"):
+                raise control.JobPaused(control_path=control.control_file(out))
             control.check_pause(out, should_pause=pause_check)
         if request["demo"]:
             from .demo import placeholder

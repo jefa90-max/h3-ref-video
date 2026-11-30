@@ -116,7 +116,9 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if out_dir and os.name != "nt" and worker_locked(str(out_dir)):
                 blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
                 continue
-            if record.get("pid") and process_alive(record.get("pid")):
+            has_posix_lock = bool(os.name != "nt" and out_dir and (out_dir / "inputs" / "worker.lock").exists())
+            skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or has_posix_lock)
+            if not skip_posix_pid and record.get("pid") and process_alive(record.get("pid")):
                 blockers.append(f"job {jid}: worker pid={record['pid']} is still alive")
                 continue
 

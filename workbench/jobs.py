@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -118,9 +119,9 @@ def write_json(path, value):
 
 def command(request, root):
     out = Path(request["output_dir"])
-    if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
+    if request["kind"] == "film" and request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
         return [sys.executable, "-u", "-m", "workbench.segments", str(out / "inputs" / "request.json")]
-    if request.get("operation", "pipeline") != "pipeline" or request.get("redo") or request.get("drain_only"):
+    if request["kind"] == "film" and (request.get("operation", "pipeline") != "pipeline" or request.get("redo") or request.get("drain_only")):
         return [sys.executable, "-u", "-m", "workbench.storyboard", str(out / "inputs" / "request.json")]
     if request["demo"]:
         return [sys.executable, "-u", "-m", "workbench.demo", str(out / "inputs" / "request.json")]
@@ -142,7 +143,7 @@ def command(request, root):
 
 
 def process_alive(pid):
-    if not pid:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if os.name == "nt":
         from .processes import windows_process_alive
@@ -511,6 +512,8 @@ class Jobs:
                 continue
             dirty = False
             if record["status"] in ACTIVE_STATUSES:
+                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                    record.pop(stale_key, None)
                 locked = os.name != "nt" and worker_locked(record.get("output_dir"))
                 if not locked:
                     record.pop("pid", None)
@@ -518,21 +521,31 @@ class Jobs:
                         record.update(status="stopped", error=None)
                     else:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
+                    self._persist_settled_summary_fields(record)
                 else:
                     record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                 dirty = True
             elif record.get("cleanup_failed"):
                 if os.name != "nt":
-                    if not worker_locked(record.get("output_dir")) and not process_alive(record.get("pid")):
+                    out_dir = record.get("output_dir")
+                    has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
+                    still_live = worker_locked(out_dir) or (not has_lock_file and process_alive(record.get("pid")))
+                    if not still_live:
                         record.pop("pid", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
+                        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                            record.pop(stale_key, None)
+                        self._persist_settled_summary_fields(record)
                         dirty = True
                 else:
                     if not process_alive(record.get("pid")):
                         record.pop("pid", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
+                        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                            record.pop(stale_key, None)
+                        self._persist_settled_summary_fields(record)
                         dirty = True
             if dirty:
                 write_json(path, record)
@@ -601,6 +614,8 @@ class Jobs:
                 tracker.feed_text(redacted)
                 rec["log_alert_seq"] = tracker.seq
                 rec["log_alert_counts"] = tracker.counts
+                if rec.get("status") in SETTLED_STATUSES:
+                    self.invalidate_summary_cache(identifier)
 
     def read_log_chunk(self, identifier, *, offset=0, limit=100000, generation=None):
         """Append-stable, symlink-safe, monotonic redacted byte-cursor reader."""
@@ -635,6 +650,8 @@ class Jobs:
 
         try:
             st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise JobLogUnsafeError()
             file_size = st.st_size
             if file_size == 0:
                 return {
@@ -1347,18 +1364,16 @@ class Jobs:
                     continue
                 if persisted is not None:
                     with self.lock:
-                        still_valid = jid in self.records and self._record_generation.get(jid) == gen
-                    if still_valid:
-                        with self._summary_cache_lock:
-                            self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": None, "summary": persisted}
+                        if jid in self.records and self._record_generation.get(jid) == gen:
+                            with self._summary_cache_lock:
+                                self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": None, "summary": persisted}
                     results.append(dict(persisted))
                     continue
                 summary = self._compute_disk_summary(record)
                 with self.lock:
-                    still_valid = jid in self.records and self._record_generation.get(jid) == gen
-                if still_valid:
-                    with self._summary_cache_lock:
-                        self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": None, "summary": summary}
+                    if jid in self.records and self._record_generation.get(jid) == gen:
+                        with self._summary_cache_lock:
+                            self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": None, "summary": summary}
                 results.append(dict(summary))
             else:
                 stamp = self._active_stamp(record)
@@ -1369,10 +1384,9 @@ class Jobs:
                     continue
                 summary = self._compute_disk_summary(record)
                 with self.lock:
-                    still_valid = jid in self.records and self._record_generation.get(jid) == gen
-                if still_valid:
-                    with self._summary_cache_lock:
-                        self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": stamp, "summary": summary}
+                    if jid in self.records and self._record_generation.get(jid) == gen:
+                        with self._summary_cache_lock:
+                            self._summary_cache[jid] = {"gen": gen, "ts": now, "stamp": stamp, "summary": summary}
                 results.append(dict(summary))
         return results
 
@@ -1389,9 +1403,12 @@ class Jobs:
         if not pid and not cleanup_failed and not may_have_orphan_lock:
             return False, None
         if os.name != "nt":
-            if worker_locked(record.get("output_dir")):
+            out_dir = record.get("output_dir")
+            if worker_locked(out_dir):
                 return True, pid or jid
-            if pid and process_alive(pid):
+            has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
+            skip_pid_probe = record.get("status") in ("interrupted", "stopped") or (cleanup_failed and has_lock_file)
+            if not skip_pid_probe and pid and process_alive(pid):
                 return True, pid
             if mutate_stale:
                 changed = False
@@ -1544,8 +1561,6 @@ class Jobs:
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "status": "queued", "error": None, "lang": lang,
                 "operation": request["operation"], "operation_id": uuid.uuid4().hex,
                 "title": title, "frames_total": frames_total, "clips_total": clips_total,
-                "progress_summary": {"frames": 0, "frames_total": frames_total, "clips": 0, "clips_total": clips_total},
-                "cost_cny": 0.0, "has_unsettled_tasks": False, "state_unreadable": False,
                 "log_alert_seq": 0, "log_alert_counts": {"warn": 0, "error": 0},
             }
             self.records[identifier] = record
@@ -1789,6 +1804,8 @@ class Jobs:
         write_json(Path(record["output_dir"]) / "inputs" / "request.json", request)
         record.pop("cleanup_failed", None)
         record.pop("cleanup_resolved", None)
+        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+            record.pop(stale_key, None)
         record.update(status="queued", error=None, operation=request["operation"], operation_id=uuid.uuid4().hex)
         self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
         self.save(record)
@@ -1941,7 +1958,10 @@ class Jobs:
                             )
                             run_state.cleanup_failed = True
                             run_state.cleanup_error = err_text
+                            for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                                cur.pop(stale_key, None)
                             cur.update(status="failed", error=err_text, cleanup_failed=True)
+                            self._persist_settled_summary_fields(cur)
                             self.save(cur)
                             self.invalidate_summary_cache(identifier)
                             run_state.outcome = RunOutcome(
@@ -2284,6 +2304,10 @@ class Jobs:
                         "H3_WORKBENCH_WORKER": "1",
                         "H3_WORKBENCH_OPERATION_ID": run_state.operation_id,
                     }
+                    if request.get("drain_only"):
+                        child_env["H3_DRAIN_ONLY"] = "1"
+                    else:
+                        child_env.pop("H3_DRAIN_ONLY", None)
                     child = start(command(request, self.root), cwd=self.root, env=child_env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                                   start_new_session=(os.name != "nt"), **popen_extra)

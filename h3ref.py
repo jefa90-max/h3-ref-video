@@ -13,6 +13,7 @@ film：一份分镜脚本（格式见 examples/film.example.json）出整条片�
 """
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -52,13 +53,16 @@ def cmd_one(a):
         return
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
+    drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
+    if drain_only and not st.get("task"):
+        raise control.JobPaused(control_path=control.control_file(out))
     images = [Path(p).expanduser().resolve() for p in a.image]
-    if not st.get("task") or not st.get("h3"):
+    if not st.get("task") or (not st.get("h3") and not drain_only):
         for p in images:
             if not p.is_file():
                 raise SystemExit(f"找不到参考图：{p}")
     t0 = time.time()
-    if not st.get("h3"):
+    if not st.get("h3") and not (drain_only and st.get("task")):
         control.check_pause(out, should_pause=pause_check)
         text = Path(a.prompt).read_text(encoding="utf-8")
         if rewrite.is_rewritten(text):
@@ -190,7 +194,7 @@ def cmd_one(a):
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0))
-    if config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in st["h3"]) or a.check):
+    if config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
         st["subtitles"] = check.subtitles(clip)
     save()
     print(f"成片 {clip}，{dur:.1f} 秒，¥{res['cny']:.3f}，GPU {res.get('run_seconds')} 秒")

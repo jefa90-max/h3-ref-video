@@ -153,9 +153,8 @@ def project_prefill(saved, *, lang="zh-CN"):
         seed = saved.get("seed")
         if isinstance(seed, bool) or not isinstance(seed, int):
             seed = None
-        seconds = saved.get("seconds", 12)
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-            seconds = 12
+        seconds_val = _finite_number(saved.get("seconds", 12))
+        seconds = int(seconds_val) if seconds_val is not None else 12
         aspect = saved.get("aspect") if isinstance(saved.get("aspect"), str) else "9:16"
         return {
             "kind": "one",

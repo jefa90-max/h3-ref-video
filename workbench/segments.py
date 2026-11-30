@@ -997,11 +997,15 @@ def _regenerate(request):
         staged_rec = staged.state["segs"].get(index, {})
         has_accepted_task = bool(staged_rec.get("task"))
         if not has_accepted_task:
+            if request.get("drain_only"):
+                raise control.JobPaused(control_path=control.control_file(out))
             control.check_pause(out)
         pending.update(phase="rewrite", error=None)
         write_json(pending_path, pending)
         prepare_prompt(staged, request, pending, segment)
         if not staged.state["segs"].get(index, {}).get("task"):
+            if request.get("drain_only"):
+                raise control.JobPaused(control_path=control.control_file(out))
             control.check_pause(out)
         pending["phase"] = "generation"
         write_json(pending_path, pending)
@@ -1105,6 +1109,8 @@ def assemble(request):
         raise InputError("assembly_changed")
     candidate = out / "inputs" / f"assembled-{pending['revision']}.mp4"
     if not pending.get("generated"):
+        if request.get("drain_only"):
+            raise control.JobPaused(control_path=control.control_file(out))
         control.check_pause(out)
         media.join(clip_paths(request), candidate)
         if media.duration(candidate) <= 0:
@@ -1413,6 +1419,8 @@ def _execute_rewrite_targets(request):
             print(message('segment_rewrite_done', request['lang'], number=number), flush=True)
         return True
 
+    if request.get("drain_only"):
+        raise control.JobPaused(control_path=control.control_file(out))
     if len(pending_items) <= 1 or request['demo']:
         for item in pending_items:
             run_target(item)
