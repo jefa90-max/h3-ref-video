@@ -1,0 +1,189 @@
+"""Safely convert quiescent paused/stopped Workbench job records before downgrading.
+
+Acquires the Workbench single-instance lock throughout conversion, refuses to run if
+any worker is active or if any film job holds an errorless task_pending frame that
+older releases cannot recover, and converts paused/stopped records in
+`.workbench/jobs/*.json` to `interrupted` without touching any `state.json` file.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from h3ref import config  # noqa: E402
+from workbench.instance import single_instance  # noqa: E402
+from workbench.jobs import ACTIVE_STATUSES, process_alive, worker_locked, write_json  # noqa: E402
+
+
+def _read_json_dict(path: Path) -> tuple[dict | None, bool]:
+    if not path.exists():
+        return None, False
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, True
+    if not isinstance(parsed, dict):
+        return None, True
+    return parsed, False
+
+
+def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
+    """Detect frames with accepted task_id + no error + no file (invisible to older frames.py:77)."""
+    blockers: list[str] = []
+    unreadable = False
+
+    state, state_bad = _read_json_dict(out_dir / "state.json")
+    if state_bad:
+        unreadable = True
+    elif state is not None:
+        raw_frames = state.get("frames")
+        if raw_frames is not None and not isinstance(raw_frames, dict):
+            unreadable = True
+        else:
+            for key, rec in (raw_frames or {}).items():
+                if not isinstance(rec, dict):
+                    unreadable = True
+                    continue
+                if (
+                    rec.get("task")
+                    and not rec.get("task_failed")
+                    and not rec.get("moderation_error")
+                    and not rec.get("error")
+                    and not rec.get("file")
+                ):
+                    blockers.append(f"state.json:frames.{key} (task={rec['task']})")
+
+    frame_edit, fe_bad = _read_json_dict(out_dir / "inputs" / "frame-edit.json")
+    if fe_bad:
+        unreadable = True
+    elif frame_edit and not frame_edit.get("applied"):
+        if (
+            frame_edit.get("task")
+            and not frame_edit.get("task_failed")
+            and not frame_edit.get("moderation_error")
+            and not frame_edit.get("error")
+            and not frame_edit.get("downloaded")
+        ):
+            blockers.append(
+                f"inputs/frame-edit.json:{frame_edit.get('key') or '?'} (task={frame_edit['task']})"
+            )
+
+    return blockers, unreadable
+
+
+def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, list[str], list[str]]:
+    """Validate quiescence and convert paused/stopped records to interrupted.
+
+    Returns (converted_count, converted_ids, blocker_messages).
+    When blocker_messages is non-empty, ZERO files are modified.
+    """
+    storage = Path(storage).resolve()
+    jobs_dir = storage / "jobs"
+    with single_instance(storage):
+        if not jobs_dir.is_dir():
+            return 0, [], []
+
+        candidates: list[tuple[Path, dict]] = []
+        blockers: list[str] = []
+
+        for path in sorted(jobs_dir.glob("*.json")):
+            record, bad = _read_json_dict(path)
+            if bad or record is None:
+                blockers.append(f"{path.name}: corrupt or unreadable job metadata")
+                continue
+            jid = str(record.get("id") or path.stem)
+            status = record.get("status")
+            out_raw = record.get("output_dir")
+            out_dir = Path(out_raw) if out_raw else None
+
+            if status in ACTIVE_STATUSES:
+                blockers.append(
+                    f"job {jid}: still active (status={status}); pause/stop and wait for settlement first"
+                )
+                continue
+            if record.get("cleanup_failed"):
+                blockers.append(
+                    f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
+                )
+                continue
+            if out_dir and os.name != "nt" and worker_locked(str(out_dir)):
+                blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                continue
+            if record.get("pid") and process_alive(record.get("pid")):
+                blockers.append(f"job {jid}: worker pid={record['pid']} is still alive")
+                continue
+
+            if record.get("kind") == "film" and out_dir and out_dir.is_dir():
+                frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
+                if unreadable and status in ("paused", "stopped"):
+                    blockers.append(
+                        f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
+                    )
+                    continue
+                if frame_blockers:
+                    blockers.append(
+                        f"job {jid}: has errorless pending frame task(s) [{', '.join(frame_blockers)}] "
+                        "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
+                    )
+                    continue
+
+            if status in ("paused", "stopped"):
+                candidates.append((path, record))
+
+        if blockers:
+            return 0, [], blockers
+
+        converted_ids: list[str] = []
+        for path, record in candidates:
+            updated = dict(record)
+            updated["status"] = "interrupted"
+            updated.pop("pid", None)
+            if not dry_run:
+                write_json(path, updated)
+            converted_ids.append(str(updated.get("id") or path.stem))
+        return len(converted_ids), converted_ids, []
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Convert quiescent paused/stopped Workbench job records to interrupted before downgrading."
+    )
+    parser.add_argument(
+        "--storage",
+        type=Path,
+        default=config.ROOT / ".workbench",
+        help="Path to the Workbench storage directory (default: <repo>/.workbench)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect jobs and report planned conversions without modifying any files.",
+    )
+    args = parser.parse_args(argv)
+    try:
+        count, ids, blockers = prepare_downgrade(args.storage, dry_run=args.dry_run)
+    except SystemExit as exc:
+        print(f"ERROR: Workbench appears to be running ({exc}). Stop Workbench before downgrading.", file=sys.stderr)
+        return 2
+    if blockers:
+        print("Refused downgrade conversion; resolve the following items first:", file=sys.stderr)
+        for item in blockers:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+    action = "Would convert" if args.dry_run else "Converted"
+    if count:
+        print(f"{action} {count} job record(s) to status='interrupted': {', '.join(ids)}")
+    else:
+        print("No paused/stopped job records require conversion; storage is ready for downgrade.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
