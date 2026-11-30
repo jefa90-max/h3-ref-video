@@ -1068,7 +1068,8 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         elif inflight_segs:
             pool = ThreadPoolExecutor(max(1, config.video_settings()["concurrency"]))
             try:
-                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]], should_pause=pause_check) for s in inflight_segs]
+                pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
+                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]], **pause_kw) for s in inflight_segs]
                 for future in futures:
                     try:
                         future.result()
@@ -1084,7 +1085,10 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         if blocker_rec.get("attempt_blocked") and not blocker_rec.get("terminal_failed"):
             raise RuntimeError(blocker_rec.get("error") or message(
                 "segment_generation_failed", number=blocker["idx"] + 1, phase="prepare", error_type="RuntimeError"))
-        gen_segment(job, film, blocker, pics[blocker["idx"]], should_pause=pause_check)
+        if pause_check is not None:
+            gen_segment(job, film, blocker, pics[blocker["idx"]], should_pause=pause_check)
+        else:
+            gen_segment(job, film, blocker, pics[blocker["idx"]])
         return
     if chained:                                         # each segment starts from the one before
         first_error = None
@@ -1100,7 +1104,10 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                     paused = True
                     continue
             try:
-                gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
+                if pause_check is not None:
+                    gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
+                else:
+                    gen_segment(job, film, seg, pics[seg["idx"]])
             except BaseException as exc:
                 if isinstance(exc, control.JobPaused):
                     paused = True
@@ -1134,11 +1141,13 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         configured_concurrency = max(1, vcfg["concurrency"])
         new_seg_sem = threading.Semaphore(configured_concurrency)
 
+        pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
+
         def run_inflight(seg):
             try:
                 if node_pool is not None:
-                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, should_pause=pause_check)
-                return gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
+                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, **pause_kw)
+                return gen_segment(job, film, seg, pics[seg["idx"]], **pause_kw)
             except BaseException:
                 abort.set()
                 if node_pool is not None:
@@ -1163,9 +1172,9 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                     raise control.JobPaused(control_path=control.control_file(job.dir))
                 try:
                     if node_pool is not None:
-                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort, should_pause=pause_check)
+                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort, **pause_kw)
                     else:
-                        gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
+                        gen_segment(job, film, seg, pics[seg["idx"]], **pause_kw)
                 except comfy.DispatchAbortedError:
                     return
                 except BaseException:

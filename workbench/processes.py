@@ -119,11 +119,30 @@ class WindowsJob:
                 time.sleep(0.01)
             self.close_handle()
 
+    def has_active_processes(self):
+        with self.lock:
+            if self.handle is None:
+                return False
+            accounting = JobAccounting()
+            try:
+                if not self.kernel.QueryInformationJobObject(
+                    self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None
+                ):
+                    return True
+                return bool(accounting.ActiveProcesses)
+            except OSError:
+                return True
+
     def wait_for_exit(self, child):
-        child.wait()
-        # A dead worker's descendants may still hold stdout open. Stop the job
-        # independently of the log reader so it can receive EOF and finish.
-        self.stop(child)
+        try:
+            child.wait()
+            # A dead worker's descendants may still hold stdout open. Stop the job
+            # independently of the log reader so it can receive EOF and finish.
+            self.stop(child)
+            child._workbench_cleanup_done = True
+        except Exception as exc:
+            child._workbench_cleanup_error = exc
+            child._workbench_cleanup_done = True
 
 
 def start_windows_child(argv, **options):

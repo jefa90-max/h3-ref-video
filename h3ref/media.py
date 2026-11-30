@@ -38,6 +38,10 @@ def last_frame(video: Path, out: Path, *, staging_dir: Path | None = None) -> Pa
         tmp = staging_dir / f"{out.stem}-{id(out):x}.jpg"
     else:
         tmp = out.with_name(f".{out.name}.tmp.jpg")
+    before_stat = None
+    if out.is_file():
+        st = out.stat()
+        before_stat = (st.st_mtime_ns, st.st_size)
     try:
         for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
             tmp.unlink(missing_ok=True)
@@ -45,6 +49,10 @@ def last_frame(video: Path, out: Path, *, staging_dir: Path | None = None) -> Pa
             if tmp.is_file() and tmp.stat().st_size > 0:
                 config.atomic_replace(tmp, out)
                 return out
+            if out.is_file() and out.stat().st_size > 0:
+                st = out.stat()
+                if before_stat is None or (st.st_mtime_ns, st.st_size) != before_stat:
+                    return out
         raise RuntimeError(f"last_frame failed to extract a frame from {video}")
     finally:
         tmp.unlink(missing_ok=True)

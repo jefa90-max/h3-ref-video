@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import contextvars
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -16,6 +17,73 @@ from typing import Callable
 from .i18n import message, use_lang
 
 EXIT_CODE_PAUSED = 75
+_ERROR_LINE_RE = re.compile(
+    r"(?:^|\s)\[(?:ERROR|ERR|FATAL)\]"
+    r"|(?:^|\s)(?:ERROR|FATAL|CRITICAL):"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):"
+    r"|\bTERMINAL_FAILED\b"
+    r"|\bSTAGING_PLAN_FAILED\b"
+    r"|^\d{2}:\d{2}:\d{2}\s+(?:frame failed|failed)\b",
+    re.I,
+)
+_WARN_LINE_RE = re.compile(
+    r"(?:^|\s)\[(?:WARN|WARNING)\]"
+    r"|(?:^|\s)(?:WARN|WARNING):"
+    r"|\bSUBTITLES\b"
+    r"|\bSTAGING_PLAN_NETWORK_FAILED\b"
+    r"|staging fallback"
+    r"|节点.*(?:不可用|隔离)",
+    re.I,
+)
+
+
+class LogAlertTracker:
+    """Plain-text log classifier with Python traceback continuation inheritance."""
+
+    def __init__(self, *, warn: int = 0, error: int = 0, seq: int | None = None):
+        self._warn = int(warn)
+        self._error = int(error)
+        self._seq = int(warn + error) if seq is None else int(seq)
+        self._in_traceback = False
+
+    @property
+    def seq(self) -> int:
+        return self._seq
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {"warn": self._warn, "error": self._error}
+
+    def feed_line(self, line: str) -> str:
+        raw = line.rstrip("\r\n")
+        stripped = raw.strip()
+        if stripped == "Traceback (most recent call last):":
+            self._in_traceback = True
+            self._error += 1
+            self._seq += 1
+            return "error"
+        if self._in_traceback:
+            if not stripped:
+                self._in_traceback = False
+                return "info"
+            if raw.startswith((" ", "\t")) or stripped.startswith('File "'):
+                return "error"
+            self._in_traceback = False
+            return "error"
+        if not stripped or "JOB_PAUSED" in stripped:
+            return "info"
+        if _ERROR_LINE_RE.search(stripped):
+            self._error += 1
+            self._seq += 1
+            return "error"
+        if _WARN_LINE_RE.search(stripped):
+            self._warn += 1
+            self._seq += 1
+            return "warn"
+        return "info"
+
+    def feed_text(self, text: str) -> list[str]:
+        return [self.feed_line(line) for line in text.splitlines()]
 _ACTIVE_CHECKER: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
     "h3ref_active_pause_checker", default=None
 )
