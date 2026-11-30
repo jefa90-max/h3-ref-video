@@ -391,3 +391,109 @@ test("carousel keyboard guards, frame draft reconciliation, tab auto-switch, and
   assert.notEqual(select("stage-title").textContent, messages.stageAwaitingAssembly, "Partial-clip rewrite must not show ready to reassemble");
 });
 
+test("PR 1 legacy-UI compatibility adapter handles pausing/stopping/paused/stopped, errorless task_pending, retrieve_only, and non-JSON errors", async () => {
+  const enMessages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+      value: "", hidden: false, disabled: false, open: false, scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      append(...children) { for (const c of children) { c.parent = this; this.children.push(c); } },
+      replaceChildren(...children) { for (const c of this.children) c.parent = null; this.children = []; this.append(...children); },
+      replaceChild(nextNode, oldNode) {
+        const idx = this.children.indexOf(oldNode);
+        if (idx >= 0) { nextNode.parent = this; this.children[idx] = nextNode; }
+      },
+      addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      removeAttribute(k) { delete this.attributes[k]; },
+      scrollIntoView() {},
+    };
+    nodes.push(node);
+    return node;
+  }
+  const ids = new Map();
+  const select = (id) => {
+    if (!ids.has(id)) ids.set(id, element("div"));
+    return ids.get(id);
+  };
+  select("results-page").dataset.jobId = "j-compat";
+  let scheduledPolls = 0;
+  const posted = [];
+  const context = vm.createContext({
+    URL,
+    localStorage: { getItem: () => "en", setItem() {} },
+    window: { location: { href: "http://127.0.0.1:7860/jobs/j-compat" } },
+    document: {
+      documentElement: { lang: "en" },
+      title: "",
+      getElementById: select,
+      createElement: element,
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((n) => n.className.split(" ").includes(selector.slice(1))),
+    },
+    setTimeout: () => { scheduledPolls += 1; return scheduledPolls; },
+    clearTimeout: () => {},
+    fetch: async (url) => {
+      if (url.includes("/messages/")) return { ok: true, status: 200, text: async () => JSON.stringify(enMessages), json: async () => enMessages };
+      if (url === "/api/non-json") return { ok: false, status: 502, text: async () => "<html>Bad Gateway</html>" };
+      if (url === "/api/problem") return {
+        ok: false, status: 409,
+        text: async () => JSON.stringify({ error: "Stale op", code: "job_operation_mismatch", fix: "Refresh", field: "operation_id", instance: "corr-1", doc_anchor: "docs/workbench.md#job-control-errors", recovery: { action: "reconcile" } }),
+      };
+      return { ok: true, status: 200, text: async () => "{}", json: async () => ({}) };
+    },
+    initializeVideoSegments() {}, renderVideoSegments() {}, renderResultTabs() {},
+    initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+  });
+  for (const script of ["common.js", "frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  const state = vm.runInContext("state", context);
+  state.messages = enMessages;
+  context.post = async (url, payload) => { posted.push({ url, payload }); return { ...state.selectedJob, status: "queued" }; };
+
+  // 1. running() & busy() recognize pausing and stopping as active.
+  assert.equal(context.running({ status: "pausing" }), true);
+  assert.equal(context.running({ status: "stopping" }), true);
+  assert.equal(context.running({ status: "paused" }), false);
+  assert.equal(context.running({ status: "stopped" }), false);
+  state.jobs = [{ id: "a", status: "stopping" }];
+  assert.equal(context.busy(), true);
+
+  // 2. common.js request() handles non-JSON 502 without SyntaxError and preserves RFC 9457 fields.
+  await assert.rejects(() => context.request("/api/non-json"), (err) => err.status === 502 && err.message.includes("502"));
+  await assert.rejects(
+    () => context.request("/api/problem"),
+    (err) => err.status === 409 && err.code === "job_operation_mismatch" && err.fix === "Refresh" && err.field === "operation_id" && err.instance === "corr-1"
+  );
+
+  // 3. Errorless task_pending frame shows frameWaiting while running(job), and frameTaskPending when paused/stopped!
+  function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+  const pendingFrame = { key: "s1-1", segment: 1, shot: 1, prompt: "p", error: null, task_pending: true, submission_unknown: false, references_editable: false, references: [], url: null };
+  const runningCard = context.createStoryboardCard(pendingFrame, { id: "j-compat", status: "pausing", demo: false }, false);
+  assert.ok(descendants(runningCard).some((n) => n.textContent === enMessages.frameWaiting));
+  assert.equal(descendants(runningCard).some((n) => n.textContent === enMessages.frameTaskPending), false);
+
+  const stoppedCard = context.createStoryboardCard(pendingFrame, { id: "j-compat", status: "stopped", demo: false }, false);
+  assert.ok(descendants(stoppedCard).some((n) => n.textContent === enMessages.frameTaskPending));
+  assert.equal(descendants(stoppedCard).some((n) => n.textContent === enMessages.frameWaiting), false);
+
+  // 4. Paused/stopped kind="one" shows Resume & localized stage title, and recovery_action==="retrieve_only" overrides can_resume_video===false and sends intent.
+  const pausedOne = {
+    id: "j-compat", kind: "one", status: "paused", demo: false, operation: "pipeline", operation_id: "op-ret",
+    created_at: 1, output_dir: "/tmp/o", logs: "", report: "", artifacts: [], progress: { frames: 0, clips: 0 },
+    can_resume_video: false, recovery_action: "retrieve_only",
+  };
+  state.selectedJob = pausedOne;
+  context.renderJob(pausedOne);
+  assert.equal(select("job-status").textContent, enMessages.status_paused);
+  assert.equal(select("stage-title").textContent, enMessages.stagePaused);
+  assert.equal(select("resume-job").hidden, false);
+  assert.equal(select("resume-job").disabled, false);
+  assert.equal(select("resume-job").textContent, enMessages.resumeRetrieveOnly);
+  await select("resume-job").events.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-ret", intent: "retrieve_only" } });
+});
+
+
