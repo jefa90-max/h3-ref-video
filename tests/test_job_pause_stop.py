@@ -621,5 +621,606 @@ class WorkerAdmissionPauseTest(unittest.TestCase):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+class LogAlertGoldenTest(unittest.TestCase):
+    """ENG-H5 / DES-H3: Python alert classifier matches shared golden fixture."""
+
+    def test_golden_log_alert_fixture(self):
+        from h3ref import control
+
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "log_alerts_golden.json").read_text(encoding="utf-8"))
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                tracker = control.LogAlertTracker()
+                levels = [tracker.feed_line(line) for line in case["lines"]]
+                self.assertEqual(levels, case["expected_levels"])
+                self.assertEqual(tracker.counts, case["expected_counts"])
+                self.assertEqual(tracker.seq, case["expected_counts"]["warn"] + case["expected_counts"]["error"])
+
+
+class JobsLifecycleAndGuardsTest(unittest.TestCase):
+    """ENG-H2/H3/H6 & ENG2-H1/H4: RunState settlement, races, Windows mutex, unsettled_tasks, 0-stat summaries."""
+
+    def test_stop_posix_group_pid_guard_and_permission_error(self):
+        from types import SimpleNamespace
+        from workbench import jobs
+
+        # pid=1 or own pgrp must NOT call os.killpg; falls back to child.terminate().
+        child = mock.Mock(pid=1)
+        killpg = mock.Mock()
+        with mock.patch.object(jobs, "os", SimpleNamespace(name="posix", killpg=killpg, getpgrp=lambda: 9999)):
+            jobs.stop_posix_group(child)
+        killpg.assert_not_called()
+        child.terminate.assert_called_once()
+
+        own_child = mock.Mock(pid=9999)
+        with mock.patch.object(jobs, "os", SimpleNamespace(name="posix", killpg=killpg, getpgrp=lambda: 9999)):
+            jobs.stop_posix_group(own_child)
+        killpg.assert_not_called()
+        own_child.terminate.assert_called_once()
+
+        # PermissionError during POSIX group cleanup is treated as unverified failure, not ProcessLookupError.
+        perm_child = mock.Mock(pid=54321)
+        with mock.patch.object(jobs, "os", SimpleNamespace(name="posix", killpg=mock.Mock(side_effect=PermissionError("EPERM")), getpgrp=lambda: 9999)), \
+             mock.patch.object(jobs, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9)):
+            with self.assertRaises(PermissionError):
+                jobs.stop_posix_group(perm_child)
+
+    def test_windows_cleanup_failed_mutex_never_clears_via_worker_locked(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            rec = {
+                "id": "win-stuck", "kind": "one", "demo": False, "output_dir": str(root / "out"),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                "pid": 43210, "cleanup_failed": True, "lang": "en", "operation": "pipeline",
+            }
+            runner.records[rec["id"]] = rec
+            runner.save(rec)
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=True):
+                with self.assertRaises(jobs.InputError):
+                    runner.available()
+                self.assertEqual(rec.get("pid"), 43210)
+            # Once windows_process_alive returns False, stale pid is cleared and cleanup_resolved set.
+            with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
+                runner.available()
+                self.assertNotIn("pid", rec)
+                self.assertTrue(rec.get("cleanup_resolved"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX read-only lock and restart orphan test")
+    def test_readonly_archive_lock_does_not_wedge_and_restart_orphan_protects_runtime(self):
+        import fcntl
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+            # 1. Read-only 0444 unlocked archive lock must NOT wedge available().
+            arch_out = root / "archive-out"
+            (arch_out / "inputs").mkdir(parents=True)
+            ro_lock = arch_out / "inputs" / "worker.lock"
+            ro_lock.write_bytes(b"")
+            ro_lock.chmod(0o444)
+            arch_rec = {
+                "id": "arch1", "kind": "one", "demo": False, "output_dir": str(arch_out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline",
+            }
+            (storage / "jobs" / "arch1.json").write_text(json.dumps(arch_rec), encoding="utf-8")
+
+            # 2. Locked stopping record survives restart as interrupted with pid retained & blocks has_active_video_work().
+            orp_out = root / "orphan-out"
+            (orp_out / "inputs").mkdir(parents=True)
+            orp_lock = orp_out / "inputs" / "worker.lock"
+            with orp_lock.open("a+b") as lh:
+                fcntl.flock(lh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    orp_rec = {
+                        "id": "orp1", "kind": "film", "demo": False, "output_dir": str(orp_out),
+                        "created_at": "2026-11-26T00:01:00+0000", "status": "stopping", "error": None,
+                        "pid": 88888, "lang": "en", "operation": "pipeline",
+                    }
+                    (storage / "jobs" / "orp1.json").write_text(json.dumps(orp_rec), encoding="utf-8")
+                    runner = jobs.Jobs(root, storage)
+                    self.addCleanup(runner.close)
+                    self.assertEqual(runner.records["orp1"]["status"], "interrupted")
+                    self.assertEqual(runner.records["orp1"].get("pid"), 88888)
+                    self.assertTrue(runner.has_active_work())
+                    self.assertTrue(runner.has_active_video_work())
+                    with self.assertRaises(jobs.InputError):
+                        runner.available()
+                finally:
+                    fcntl.flock(lh.fileno(), fcntl.LOCK_UN)
+            # Once lock is released, available() succeeds even with 0444 archive present.
+            runner.available()
+            self.assertFalse(runner.has_active_video_work())
+
+    def test_stop_a_resume_b_race_returns_immutable_a_outcome_and_leaked_stdout_settles(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": True, "output_dir": str(out), "lang": "en", "operation": "pipeline"}),
+                encoding="utf-8",
+            )
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            worker = root / "sleeper.py"
+            worker.write_text("import time, sys\nprint('ready', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
+            rec = {
+                "id": "race-1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-A",
+            }
+            runner.records["race-1"] = rec
+            runner.save(rec)
+            with mock.patch.object(jobs, "command", return_value=[sys.executable, "-u", str(worker)]):
+                runner.launch(rec, {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en"}, dict(os.environ))
+                deadline = time.monotonic() + 5
+                while rec["status"] != "running" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(rec["status"], "running")
+
+                http_status, payload = runner.stop("race-1", operation_id="op-A", wait_seconds=5.0)
+                self.assertEqual(http_status, 200)
+                self.assertEqual(payload["status"], "stopped")
+                self.assertEqual(payload["operation_id"], "op-A")
+                # Idempotent replay on matching operation_id returns 200; mismatch returns 409.
+                replay_status, replay_payload = runner.stop("race-1", operation_id="op-A", wait_seconds=1.5)
+                self.assertEqual(replay_status, 200)
+                self.assertEqual(replay_payload["status"], "stopped")
+                with self.assertRaises(jobs.OperationMismatchError):
+                    runner.stop("race-1", operation_id="op-STALE")
+
+    def test_unsettled_tasks_covers_staged_reroll_one_terminal_and_corrupt_json(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "film-job"
+            (out / "inputs" / "segment-rev1").mkdir(parents=True)
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {"0": {"file": "seg1.mp4", "cny": 0.1}}}), encoding="utf-8")
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev1", "applied": False, "previous": {"file": "seg1.mp4", "cny": 0.1},
+            }), encoding="utf-8")
+            (out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
+                "frames": {}, "segs": {"0": {"task": "staged-live-task", "submitted": 1.0}},
+            }), encoding="utf-8")
+            items, unreadable = jobs.unsettled_tasks(out, "film")
+            self.assertFalse(unreadable)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["kind"], "segment_edit")
+            self.assertEqual(items[0]["task_id"], "staged-live-task")
+
+            # kind == "one" terminal_failed is NOT unsettled; active task without clip IS unsettled.
+            one_out = Path(tmp) / "one-job"
+            one_out.mkdir()
+            (one_out / "state.json").write_text(json.dumps({"task": "t-term", "terminal_failed": True}), encoding="utf-8")
+            one_items, one_unreadable = jobs.unsettled_tasks(one_out, "one")
+            self.assertEqual(one_items, [])
+            self.assertFalse(one_unreadable)
+
+            (one_out / "state.json").write_text(json.dumps({"task": "t-live"}), encoding="utf-8")
+            one_items2, _ = jobs.unsettled_tasks(one_out, "one")
+            self.assertEqual(len(one_items2), 1)
+            self.assertEqual(one_items2[0]["task_id"], "t-live")
+
+            # Corrupt state.json degrades with state_unreadable=True instead of raising.
+            (one_out / "state.json").write_text("{corrupt", encoding="utf-8")
+            corrupt_items, corrupt_unreadable = jobs.unsettled_tasks(one_out, "one")
+            self.assertEqual(corrupt_items, [])
+            self.assertTrue(corrupt_unreadable)
+
+    def test_warm_settled_summaries_do_zero_stat_calls_and_deleted_output_dir_degrades(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            rec = {
+                "id": "settled-1", "kind": "film", "demo": True, "output_dir": str(root / "missing-dir"),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-s1",
+                "title": "已删除目录历史片",
+                "progress_summary": {"frames": 2, "frames_total": 2, "clips": 1, "clips_total": 1},
+                "cost_cny": 0.42, "has_unsettled_tasks": False, "state_unreadable": False,
+                "log_alert_seq": 0, "log_alert_counts": {"warn": 0, "error": 0},
+            }
+            runner.records["settled-1"] = rec
+            runner.save(rec)
+            # Warm call should perform ZERO Path.stat calls for persisted settled record.
+            with mock.patch.object(Path, "stat", side_effect=AssertionError("warm settled summaries must not stat")):
+                rows = runner.summaries()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["title"], "已删除目录历史片")
+            self.assertEqual(rows[0]["progress"]["clips_total"], 1)
+            self.assertEqual(rows[0]["cost_cny"], 0.42)
+
+            # Deleted output_dir on full snapshot degrades cleanly instead of HTTP 500.
+            snap = runner.snapshot("settled-1", include_logs=False)
+            self.assertTrue(snap["output_dir_missing"])
+            self.assertIsNone(snap["logs"])
+            self.assertEqual(snap["storyboard"], [])
+            self.assertEqual(snap["segments"], [])
+            self.assertEqual(snap["active_tasks"], [])
+
+    def test_stop_a_resume_b_interleaving_keeps_immutable_a_outcome_and_b_child(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            child_a = mock.Mock(pid=11111)
+            child_b = mock.Mock(pid=22222)
+            rec = {
+                "id": "job-ab", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-A", "pid": 11111,
+            }
+            runner.records["job-ab"] = rec
+            runner.children["job-ab"] = child_a
+            run_state_a = jobs.RunState("op-A")
+            runner._run_states["job-ab"] = run_state_a
+
+            def fake_stop_child(ch):
+                # A settles, then B resumes on the SAME job_id before stop(A) reads post-wait state!
+                with runner.lock:
+                    if runner.children.get("job-ab") is child_a:
+                        runner.children.pop("job-ab", None)
+                    run_state_a.outcome = jobs.RunOutcome("job-ab", "stopped", "op-A")
+                    # Immediately start op-B on the same record before releasing stop(A).
+                    rec.update(status="running", operation_id="op-B", pid=22222)
+                    runner.children["job-ab"] = child_b
+                    runner._run_states["job-ab"] = jobs.RunState("op-B")
+                    run_state_a.event.set()
+
+            with mock.patch.object(jobs, "stop_child", side_effect=fake_stop_child):
+                status, payload = runner.stop("job-ab", operation_id="op-A", wait_seconds=2.0)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["status"], "stopped")
+            self.assertEqual(payload["operation_id"], "op-A")
+            self.assertIs(runner.children.get("job-ab"), child_b)
+            # Clean mock child so runner.close() doesn't signal fake pid 22222.
+            runner.children.pop("job-ab", None)
+
+    def test_cleanup_failed_with_zero_exit_blocks_post_exit_mutations(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "film-out"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": [1]}), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            rec = {
+                "id": "cf-zero", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cf",
+            }
+            runner.records["cf-zero"] = rec
+            fake_proc = mock.MagicMock(pid=777777, stdout=iter(["done\n"]), wait=lambda *a, **k: 0)
+            req = {"kind": "film", "demo": False, "frames": "shot", "output_dir": str(out), "operation": "pipeline", "lang": "en"}
+            with mock.patch("subprocess.Popen", return_value=fake_proc), \
+                 mock.patch.object(jobs, "stop_posix_descendants_on_exit"), \
+                 mock.patch.object(jobs, "stop_child", side_effect=PermissionError("EPERM")), \
+                 mock.patch("workbench.segments.record_assembly", side_effect=AssertionError("must not assemble")):
+                runner.run(rec, req, {})
+            self.assertEqual(rec["status"], "failed")
+            self.assertTrue(rec.get("cleanup_failed"))
+            self.assertEqual(rec.get("pid"), 777777)
+            self.assertEqual(json.loads((out / "inputs" / "review.json").read_text(encoding="utf-8"))["dirty_segments"], [1])
+
+    def test_pre_spawn_pause_and_stop_and_launch_rollback_and_control_write_rollback(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            # 1. Pre-spawn pausing / stopping settles without Popen.
+            for pre_status, expected in (("pausing", "paused"), ("stopping", "stopped")):
+                jid = f"pre-{pre_status}"
+                rec = {
+                    "id": jid, "kind": "one", "demo": True, "output_dir": str(out),
+                    "created_at": "2026-11-26T00:00:00+0000", "status": pre_status, "error": None,
+                    "lang": "en", "operation": "pipeline", "operation_id": f"op-{pre_status}",
+                }
+                runner.records[jid] = rec
+                rs = jobs.RunState(rec["operation_id"])
+                runner._run_states[jid] = rs
+                with mock.patch("subprocess.Popen", side_effect=AssertionError("must not spawn")):
+                    runner.run(rec, {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en"}, {}, rs)
+                self.assertEqual(rec["status"], expected)
+                self.assertIsNone(rec["error"])
+                self.assertTrue(rs.event.is_set())
+                self.assertEqual(rs.outcome.status, expected)
+
+            # 2. Launch thread.start failure rolls queued back to failed so available() stays unwedged.
+            bad_rec = {
+                "id": "launch-fail", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-lf",
+            }
+            runner.records["launch-fail"] = bad_rec
+            with mock.patch.object(jobs.threading.Thread, "start", side_effect=RuntimeError("thread exhausted")):
+                with self.assertRaisesRegex(RuntimeError, "thread exhausted"):
+                    runner.launch(bad_rec, {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en"}, {})
+            self.assertEqual(bad_rec["status"], "failed")
+            self.assertNotIn("launch-fail", runner._run_states)
+            runner.available()
+
+            # 3. pause() / stop() control.json write failure rolls back status and raises ControlWriteError.
+            live_rec = {
+                "id": "ctrl-fail", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cf2",
+            }
+            runner.records["ctrl-fail"] = live_rec
+            orig_write_json = jobs.write_json
+
+            def fail_control_write(path, value):
+                if Path(path).name == "control.json":
+                    raise OSError("ENOSPC")
+                return orig_write_json(path, value)
+
+            with mock.patch.object(jobs, "write_json", side_effect=fail_control_write):
+                with self.assertRaises(jobs.ControlWriteError):
+                    runner.pause("ctrl-fail", operation_id="op-cf2")
+                self.assertEqual(live_rec["status"], "running")
+                with self.assertRaises(jobs.ControlWriteError):
+                    runner.stop("ctrl-fail", operation_id="op-cf2")
+                self.assertEqual(live_rec["status"], "running")
+
+    @unittest.skipIf(os.name == "nt", "POSIX setsid leaked stdout FD test")
+    def test_jobs_run_settles_with_setsid_leaked_stdout_fd_and_exit_75(self):
+        import signal
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            pid_file = root / "grandchild.pid"
+            worker = root / "leaker.py"
+            worker.write_text(
+                "import os, subprocess, sys, time\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
+                "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True, close_fds=False)\n"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                "print('paused now', flush=True)\n"
+                "sys.exit(75)\n",
+                encoding="utf-8",
+            )
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            def _cleanup_grandchild():
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+
+            self.addCleanup(_cleanup_grandchild)
+            rec = {
+                "id": "leak-75", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-leak",
+            }
+            runner.records["leak-75"] = rec
+            t0 = time.monotonic()
+            with mock.patch.object(jobs, "command", return_value=[sys.executable, "-u", str(worker)]):
+                runner.run(rec, {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en"}, {})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rec["status"], "paused")
+            self.assertLess(elapsed, 6.0)
+
+    def test_delete_guards_force_ack_and_io_side_effects(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "out-del"
+            (out / "inputs").mkdir(parents=True)
+            marker = out / "keep.txt"
+            marker.write_text("user media", encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"task": "live-one-task"}), encoding="utf-8")
+            rec = {
+                "id": "del-1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-d1",
+            }
+            runner.records["del-1"] = rec
+            runner.save(rec)
+            runner.append_job_log("del-1", "line 1\n", record=rec)
+
+            # Active status cannot be deleted even with force=True, acknowledge_unsettled=True.
+            rec["status"] = "pausing"
+            with self.assertRaises(jobs.JobControlStateError):
+                runner.delete("del-1", force=True, acknowledge_unsettled=True)
+            rec["status"] = "paused"
+
+            # Unsettled task blocks plain delete or force without literal True acknowledge_unsettled.
+            with self.assertRaises(jobs.DeleteBlockedError) as ctx:
+                runner.delete("del-1")
+            self.assertEqual(len(ctx.exception.blocking_items), 1)
+            with self.assertRaises(jobs.DeleteBlockedError):
+                runner.delete("del-1", force=True, acknowledge_unsettled="true")
+
+            # DeleteIOError side_effects="none" if log unlink fails; "partial" if json unlink fails after log.
+            with mock.patch.object(jobs, "_unlink_with_retry", side_effect=PermissionError("log locked")):
+                with self.assertRaises(jobs.DeleteIOError) as io_none:
+                    runner.delete("del-1", force=True, acknowledge_unsettled=True)
+                self.assertEqual(io_none.exception.side_effects, "none")
+
+            calls = {"n": 0}
+            real_unlink = jobs._unlink_with_retry
+            def fail_second(p):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise PermissionError("json locked")
+                return real_unlink(p)
+
+            with mock.patch.object(jobs, "_unlink_with_retry", side_effect=fail_second):
+                with self.assertRaises(jobs.DeleteIOError) as io_part:
+                    runner.delete("del-1", force=True, acknowledge_unsettled=True)
+                self.assertEqual(io_part.exception.side_effects, "partial")
+            self.assertIn("del-1", runner.records)
+
+            # Successful forced delete removes metadata & log, preserves output_dir on disk.
+            res = runner.delete("del-1", force=True, acknowledge_unsettled=True)
+            self.assertEqual(res, {"deleted": True, "id": "del-1"})
+            self.assertNotIn("del-1", runner.records)
+            self.assertFalse((runner.storage / "jobs" / "del-1.json").exists())
+            self.assertTrue(marker.is_file())
+
+    def test_resume_retrieve_only_and_snapshot_recovery_cost_active_tasks(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "one-ret"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "prompt.txt").write_text("hello", encoding="utf-8")
+            (out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": True, "output_dir": str(out), "lang": "en",
+                            "prompt": "hello", "seconds": 5, "aspect": "9:16", "images": [], "operation": "pipeline"}),
+                encoding="utf-8",
+            )
+            (out / "state.json").write_text(json.dumps({"task": "rh-task-1", "cny": None, "run_s": 12.5, "h3": "h3 text"}), encoding="utf-8")
+            rec = {
+                "id": "ret-1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-r1",
+            }
+            runner.records["ret-1"] = rec
+            runner.save(rec)
+            snap = runner.snapshot("ret-1", include_logs=False)
+            self.assertEqual(snap["recovery_action"], "retrieve_only")
+            self.assertEqual(snap["cost"]["gpu_seconds"], 12.5)
+            self.assertEqual(snap["active_tasks"], [])  # settled => empty
+
+            # Wrong operation_id rejected with OperationMismatchError.
+            with self.assertRaises(jobs.OperationMismatchError):
+                runner.resume("ret-1", {}, intent="retrieve_only", operation_id="wrong")
+
+            # Valid retrieve_only writes drain_only=True in request.json.
+            with mock.patch.object(runner, "launch"):
+                runner.resume("ret-1", {}, intent="retrieve_only", operation_id="op-r1")
+            saved_req = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved_req.get("drain_only"))
+
+            # No retrievable task raises resume_retrieve_none.
+            rec["status"] = "paused"
+            (out / "state.json").write_text(json.dumps({}), encoding="utf-8")
+            with self.assertRaises(jobs.InputError) as no_ret:
+                runner.resume("ret-1", {}, intent="retrieve_only")
+            self.assertEqual(no_ret.exception.key, "resume_retrieve_none")
+
+    def test_read_log_chunk_growth_rotation_oversized_redaction_utf8_and_symlink(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            secret = "sk-super-secret-token-9876543210"
+            runner.remember_secrets({"LLM_API_KEY": secret})
+            rec = {
+                "id": "log-1", "kind": "one", "demo": True, "output_dir": str(root / "o"),
+                "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline",
+            }
+            runner.records["log-1"] = rec
+            log_path = runner.storage / "jobs" / "log-1.log"
+
+            # 1. Incremental growth 100B -> +100B -> +5000B keeps generation stable, reset=False, zero duplicates.
+            part1 = ("A" * 95 + "\n")
+            part2 = ("B" * 95 + "\n")
+            part3 = ("C" * 99 + "\n") * 50
+            log_path.write_text(part1, encoding="utf-8")
+            c1 = runner.read_log_chunk("log-1", offset=0, limit=100000)
+            self.assertFalse(c1["reset"])
+            self.assertIsNotNone(c1["generation"])
+            self.assertEqual(c1["chunk"], part1)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(part2)
+            c2 = runner.read_log_chunk("log-1", offset=c1["next_offset"], limit=100000, generation=c1["generation"])
+            self.assertFalse(c2["reset"])
+            self.assertEqual(c2["generation"], c1["generation"])
+            self.assertEqual(c2["chunk"], part2)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(part3)
+            c3 = runner.read_log_chunk("log-1", offset=c2["next_offset"], limit=100000, generation=c2["generation"])
+            self.assertFalse(c3["reset"])
+            self.assertEqual(c3["chunk"], part3)
+
+            # 2. Equal-size replacement changing first line forces reset=True.
+            replaced = "Z" * (len(part1) - 1) + "\n" + part2 + part3
+            self.assertEqual(len(replaced), len(part1 + part2 + part3))
+            log_path.write_text(replaced, encoding="utf-8")
+            c_rot = runner.read_log_chunk("log-1", offset=c1["next_offset"], limit=100000, generation=c1["generation"])
+            self.assertTrue(c_rot["reset"])
+            self.assertNotEqual(c_rot["generation"], c1["generation"])
+            self.assertTrue(c_rot["chunk"].startswith("ZZZZ"))
+
+            # 3. Single 150KB line with limit=100000 advances past line with truncation marker (even while running).
+            big_line = ("X" * 150000) + "\nafter\n"
+            log_path.write_text(big_line, encoding="utf-8")
+            c_big = runner.read_log_chunk("log-1", offset=0, limit=100000)
+            self.assertIn("[line truncated:", c_big["chunk"])
+            self.assertEqual(c_big["next_offset"], 150001)
+            self.assertTrue(c_big["truncated"])
+            c_after = runner.read_log_chunk("log-1", offset=c_big["next_offset"], limit=100000, generation=c_big["generation"])
+            self.assertEqual(c_after["chunk"], "after\n")
+            self.assertFalse(c_after["truncated"])
+
+            # 4. Bisected secret and multibyte UTF-8 split at arbitrary offset never leak secret.
+            rec["status"] = "succeeded"
+            mid_text = f"first\nprefix 中文 {secret} tail\n"
+            raw_bytes = mid_text.encode("utf-8")
+            log_path.write_bytes(raw_bytes)
+            # Offset right in the middle of the secret!
+            secret_pos = raw_bytes.index(secret.encode("utf-8")) + 8
+            c_sec = runner.read_log_chunk("log-1", offset=secret_pos, limit=100000)
+            self.assertNotIn("secret", c_sec["chunk"])
+            self.assertNotIn("9876543210", c_sec["chunk"])
+            self.assertIn("[REDACTED]", c_sec["chunk"])
+            self.assertIn("tail\n", c_sec["chunk"])
+            # Offset in the middle of multibyte UTF-8 char '中'.
+            utf8_pos = raw_bytes.index("中".encode("utf-8")) + 1
+            c_utf = runner.read_log_chunk("log-1", offset=utf8_pos, limit=100000)
+            self.assertNotIn(secret, c_utf["chunk"])
+            self.assertIn("tail\n", c_utf["chunk"])
+
+            # 5. Symlinked .log rejected with JobLogUnsafeError.
+            target = root / "outside.txt"
+            target.write_text("secret file\n", encoding="utf-8")
+            log_path.unlink()
+            log_path.symlink_to(target)
+            with self.assertRaises(jobs.JobLogUnsafeError):
+                runner.read_log_chunk("log-1", offset=0, limit=100000)
+
+
 if __name__ == "__main__":
     unittest.main()
