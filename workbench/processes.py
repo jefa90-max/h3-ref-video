@@ -79,7 +79,7 @@ def windows_job_api():
 class WindowsJob:
     def __init__(self):
         self.kernel = windows_job_api()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -91,9 +91,12 @@ class WindowsJob:
             raise error
 
     def close_handle(self):
-        if not self.kernel.CloseHandle(self.handle):
-            raise ctypes.WinError(ctypes.get_last_error())
-        self.handle = None
+        with self.lock:
+            if self.handle is None:
+                return
+            if not self.kernel.CloseHandle(self.handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.handle = None
 
     def stop(self, child):
         # Shutdown and the worker's finally block may both reach this method.
@@ -139,10 +142,8 @@ class WindowsJob:
             # A dead worker's descendants may still hold stdout open. Stop the job
             # independently of the log reader so it can receive EOF and finish.
             self.stop(child)
-            child._workbench_cleanup_done = True
-        except Exception as exc:
-            child._workbench_cleanup_error = exc
-            child._workbench_cleanup_done = True
+        except Exception:
+            pass
 
 
 def start_windows_child(argv, **options):

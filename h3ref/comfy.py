@@ -272,13 +272,17 @@ def upload_many(
         call_kwargs["base_url"] = base_url
     if api_key is not None:
         call_kwargs["api_key"] = api_key
+    checker = control.active_pause_checker()
     if len(unique_paths) == 1:
         only_key, only_path = next(iter(unique_paths.items()))
         uploaded = {only_key: upload(only_path, **call_kwargs)}
     else:
+        def _upload_one(p):
+            with control.admission_scope(checker):
+                return upload(p, **call_kwargs)
         workers = max(1, min(int(max_workers), len(unique_paths)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {k: pool.submit(upload, p, **call_kwargs) for k, p in unique_paths.items()}
+            futures = {k: pool.submit(_upload_one, p) for k, p in unique_paths.items()}
             uploaded = {k: fut.result() for k, fut in futures.items()}
     return [uploaded[k] for k in keys]
 
@@ -454,6 +458,12 @@ def submit_with_retry(
     control.check_pause(should_pause=checker)
     if record_submission:
         record_submission(True)
+    try:
+        control.check_pause(should_pause=checker)
+    except control.JobPaused:
+        if record_submission:
+            record_submission(False)
+        raise
     try:
         if base_url is None and api_key is None:
             return submit(g)

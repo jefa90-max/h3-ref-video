@@ -3,6 +3,7 @@ import atexit
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -151,8 +152,31 @@ def process_alive(pid):
         return windows_process_alive(pid)
     try:
         os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _posix_group_alive(pid):
+    if os.name == "nt":
+        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    getpgrp = getattr(os, "getpgrp", None)
+    own_pgrp = getpgrp() if callable(getpgrp) else None
+    if own_pgrp is not None and pid == own_pgrp:
+        return False
+    killpg = getattr(os, "killpg", None)
+    if not callable(killpg):
+        return process_alive(pid)
+    try:
+        killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     return True
 
 
@@ -167,10 +191,16 @@ def _dirty_affected_segments(saved, out, total_segs):
 
 
 def _video_env_signature(env):
-    vcfg = config.video_settings(env)
+    try:
+        vcfg = config.video_settings(env)
+        provider = vcfg["provider"]
+        urls = tuple(vcfg["comfyui_urls"])
+    except ValueError:
+        provider = (env.get("VIDEO_PROVIDER") or "").strip().lower()
+        urls = ((env.get("COMFYUI_URL") or "").strip(), (env.get("COMFYUI_URLS") or "").strip())
     return (
-        vcfg["provider"],
-        tuple(vcfg["comfyui_urls"]),
+        provider,
+        urls,
         (env.get("COMFYUI_API_KEY") or "").strip(),
         (env.get("RUNNINGHUB_API_KEY") or "").strip(),
     )
@@ -264,10 +294,28 @@ def stop_posix_descendants_on_exit(child):
         child.wait()
         # Descendants can retain stdout after the leader dies; do not wait for EOF.
         stop_child(child)
-        child._workbench_cleanup_done = True
-    except Exception as exc:
-        child._workbench_cleanup_error = exc
-        child._workbench_cleanup_done = True
+    except Exception:
+        pass
+
+
+def _safe_finite_float(value) -> tuple[float, bool]:
+    if value is None:
+        return 0.0, False
+    if isinstance(value, bool):
+        return 0.0, True
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, True
+    if not math.isfinite(num):
+        return 0.0, True
+    return num, False
+
+
+def _finalize_finite_sum(total: float, digits: int) -> tuple[float, bool]:
+    if not math.isfinite(total):
+        return 0.0, True
+    return round(total, digits), False
 
 
 def _safe_read_json_dict(path: Path) -> tuple[dict | None, bool]:
@@ -425,6 +473,14 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
                         "provider": staged_rec.get("provider") or "runninghub",
                         "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
                     })
+                elif staged_rec.get("file") or staged_rec.get("cny") is not None:
+                    blocking.append({
+                        "kind": "segment_edit", "key_or_number": number,
+                        "provider": staged_rec.get("provider") or "runninghub",
+                        "state": "generated",
+                        "task_id": str(staged_rec["task"]) if staged_rec.get("task") else None,
+                        "file": staged_rel,
+                    })
 
     return blocking, unreadable
 
@@ -490,6 +546,7 @@ class Jobs:
         self.lock = threading.RLock()
         self.records = {}
         self.children = {}
+        self._uncleaned_children = {}
         self._run_states = {}
         self._log_trackers = {}
         self._summary_cache = {}
@@ -528,8 +585,9 @@ class Jobs:
             elif record.get("cleanup_failed"):
                 if os.name != "nt":
                     out_dir = record.get("output_dir")
+                    pid = record.get("pid")
                     has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
-                    still_live = worker_locked(out_dir) or (not has_lock_file and process_alive(record.get("pid")))
+                    still_live = worker_locked(out_dir) or _posix_group_alive(pid) or (not has_lock_file and process_alive(pid))
                     if not still_live:
                         record.pop("pid", None)
                         record["cleanup_failed"] = False
@@ -596,37 +654,15 @@ class Jobs:
             self._log_trackers[identifier] = tracker
         return tracker
 
-    def append_job_log(self, identifier, text, *, record=None):
-        """Append redacted text to <id>.log and update alert counters atomically."""
-        redacted = self.redact(str(text))
-        log_path = self.storage / "jobs" / f"{identifier}.log"
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(redacted)
-                handle.flush()
-        except OSError:
-            pass
-        with self.lock:
-            rec = record if record is not None else self.records.get(identifier)
-            if rec is not None:
-                tracker = self._log_tracker_for(identifier, rec)
-                tracker.feed_text(redacted)
-                rec["log_alert_seq"] = tracker.seq
-                rec["log_alert_counts"] = tracker.counts
-                if rec.get("status") in SETTLED_STATUSES:
-                    self.invalidate_summary_cache(identifier)
-
-    def read_log_chunk(self, identifier, *, offset=0, limit=100000, generation=None):
-        """Append-stable, symlink-safe, monotonic redacted byte-cursor reader."""
+    def _open_safe_log_fd(self, identifier: str, *, for_append: bool = False):
         if not isinstance(identifier, str) or not JOB_ID_RE.fullmatch(identifier):
             raise InputError("not_found", value=identifier)
-        with self.lock:
-            record = dict(self.find(identifier))
-        status = record["status"]
-        jobs_dir = (self.storage / "jobs").resolve()
-        raw_path = self.storage / "jobs" / f"{identifier}.log"
-        if raw_path.is_symlink():
+        jobs_base = self.storage / "jobs"
+        if for_append:
+            jobs_base.mkdir(parents=True, exist_ok=True)
+        jobs_dir = jobs_base.resolve()
+        raw_path = jobs_base / f"{identifier}.log"
+        if raw_path.is_symlink() or raw_path.is_dir():
             raise JobLogUnsafeError()
         try:
             resolved = raw_path.resolve()
@@ -635,16 +671,32 @@ class Jobs:
         if resolved.parent != jobs_dir:
             raise JobLogUnsafeError()
 
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if for_append:
+            flags = (
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+        else:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
         try:
-            fd = os.open(str(raw_path), flags)
+            fd = os.open(str(raw_path), flags, 0o666)
         except FileNotFoundError:
-            return {
-                "status": status, "offset": 0, "next_offset": 0,
-                "chunk": "", "truncated": False, "reset": False, "generation": None,
-            }
+            return None
+        except IsADirectoryError as exc:
+            raise JobLogUnsafeError() from exc
+        except PermissionError as exc:
+            if raw_path.is_dir() or raw_path.is_symlink():
+                raise JobLogUnsafeError() from exc
+            raise
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, getattr(errno, "ENXIO", -1)):
                 raise JobLogUnsafeError() from exc
             raise
 
@@ -652,6 +704,54 @@ class Jobs:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise JobLogUnsafeError()
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        return fd
+
+    def append_job_log(self, identifier, text, *, record=None):
+        """Append redacted text to <id>.log and update alert counters atomically."""
+        redacted = self.redact(str(text))
+        with self.lock:
+            live_rec = self.records.get(identifier)
+            if live_rec is None:
+                return
+            rec = record if (record is not None and record is live_rec) else live_rec
+            try:
+                fd = self._open_safe_log_fd(identifier, for_append=True)
+                if fd is not None:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(redacted.encode("utf-8"))
+                        handle.flush()
+            except (OSError, InputError):
+                pass
+            tracker = self._log_tracker_for(identifier, rec)
+            tracker.feed_text(redacted)
+            rec["log_alert_seq"] = tracker.seq
+            rec["log_alert_counts"] = tracker.counts
+            self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+            if rec.get("status") in SETTLED_STATUSES:
+                self.invalidate_summary_cache(identifier)
+
+    def read_log_chunk(self, identifier, *, offset=0, limit=100000, generation=None):
+        """Append-stable, symlink-safe, monotonic redacted byte-cursor reader."""
+        if not isinstance(identifier, str) or not JOB_ID_RE.fullmatch(identifier):
+            raise InputError("not_found", value=identifier)
+        with self.lock:
+            record = dict(self.find(identifier))
+        status = record["status"]
+        fd = self._open_safe_log_fd(identifier, for_append=False)
+        if fd is None:
+            return {
+                "status": status, "offset": 0, "next_offset": 0,
+                "chunk": "", "truncated": False, "reset": False, "generation": None,
+            }
+
+        try:
+            st = os.fstat(fd)
             file_size = st.st_size
             if file_size == 0:
                 return {
@@ -693,7 +793,7 @@ class Jobs:
                     last_nl = prefix_window.rfind(b"\n")
                     line_start = (cursor - lookback + last_nl + 1) if last_nl != -1 else (cursor - lookback)
                     # Scan forward from cursor to find the end of this enclosing line.
-                    line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size, max_keep=limit)
+                    line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size)
                     if not reached_nl and status in ACTIVE_STATUSES and line_end == file_size and line_len <= limit:
                         return {
                             "status": status, "offset": start_offset, "next_offset": start_offset,
@@ -727,10 +827,11 @@ class Jobs:
                     cursor += len(complete_raw)
                 else:
                     if cursor + len(raw) < file_size:
-                        # Single logical line exceeds limit: consume entire line to guarantee forward progress.
-                        line_end, line_len, _ = self._scan_line_end(fd, cursor, file_size, max_keep=0)
-                        chunks.append(f"[line truncated: {line_len} bytes]\n")
-                        cursor = line_end
+                        if cursor == start_offset:
+                            # Single logical line exceeds limit: consume entire line to guarantee forward progress.
+                            line_end, line_len, _ = self._scan_line_end(fd, cursor, file_size)
+                            chunks.append(f"[line truncated: {line_len} bytes]\n")
+                            cursor = line_end
                     else:
                         # At EOF without trailing newline.
                         if status in SETTLED_STATUSES:
@@ -758,7 +859,7 @@ class Jobs:
         return os.read(fd, size)
 
     @classmethod
-    def _scan_line_end(cls, fd: int, line_start: int, file_size: int, *, max_keep: int) -> tuple[int, int, bool]:
+    def _scan_line_end(cls, fd: int, line_start: int, file_size: int) -> tuple[int, int, bool]:
         pos = line_start
         while pos < file_size:
             buf = cls._fd_read_at(fd, pos, min(65536, file_size - pos))
@@ -972,13 +1073,17 @@ class Jobs:
         context = segments.read_context({"output_dir": record["output_dir"]})
         artifacts = self.artifacts(record, context) if out.is_dir() else []
         if include_logs:
-            log = self.storage / "jobs" / f"{identifier}.log"
-            if log.exists():
-                with log.open("rb") as stream:
-                    stream.seek(max(0, log.stat().st_size - 100000))
-                    result["logs"] = self.redact(stream.read().decode("utf-8", errors="replace"))
-            else:
+            fd = self._open_safe_log_fd(identifier, for_append=False)
+            if fd is None:
                 result["logs"] = ""
+            else:
+                try:
+                    file_size = os.fstat(fd).st_size
+                    start_pos = max(0, file_size - 100000)
+                    raw_bytes = self._fd_read_at(fd, start_pos, file_size - start_pos)
+                    result["logs"] = self.redact(raw_bytes.decode("utf-8", errors="replace"))
+                finally:
+                    os.close(fd)
         else:
             result["logs"] = None
         report = next((a for a in artifacts if a["name"] == "report.md"), None)
@@ -1017,15 +1122,19 @@ class Jobs:
         saved = None
         active_frame = {}
         if record["kind"] == "one":
-            one_state = context["state"]
+            one_state = context["state"] if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
                 result["live_progress"] = dict(one_state["live_progress"])
             result["can_resume_video"] = not bool(
                 (one_state.get("submission_unknown") and not one_state.get("task"))
                 or one_state.get("terminal_failed")
             )
-            video_cny = round(float(one_state.get("cny") or 0.0), 4)
-            gpu_s = round(float(one_state.get("run_s") or 0.0), 2)
+            raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
+            raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
+            if bad_cny or bad_run_s:
+                result["state_unreadable"] = True
+            video_cny = round(raw_cny, 4)
+            gpu_s = round(raw_run_s, 2)
             result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
             saved, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
             if saved is not None:
@@ -1043,9 +1152,10 @@ class Jobs:
                 return result
             result["title"] = record.get("title") or _extract_job_title(saved, out)
             result["character_references"] = character_references(saved, identifier)
+            safe_frame_records = context["state"].get("frames") if isinstance(context["state"].get("frames"), dict) else {}
             result["storyboard"] = view(saved, artifacts, can_edit_frames(saved, record["status"]), identifier,
                                         failed_only=record["status"] != "succeeded" and saved.get("operation") in ("frames", "frame"),
-                                        records=None if saved.get("demo") else context["state"].get("frames", {}))
+                                        records=None if saved.get("demo") else safe_frame_records)
             for frame in result["storyboard"]:
                 if frame.get("error"):
                     frame["error"] = self.redact(str(frame["error"]))
@@ -1104,15 +1214,41 @@ class Jobs:
                     card["error"] = self.redact(str(card["error"]))
                 if record["status"] in ACTIVE_STATUSES and result["live_progress"] is None and isinstance(card.get("live_progress"), dict):
                     result["live_progress"] = {"segment": card["number"], **card["live_progress"]}
-            frames_state = context["state"].get("frames", {}) if not saved.get("demo") else {}
-            segs_state = context["state"].get("segs", {}) if not saved.get("demo") else {}
-            frames_cny = round(sum(float(r.get("cny") or 0.0) for r in frames_state.values() if isinstance(r, dict)), 4)
-            video_cny = round(sum(float(r.get("cny") or 0.0) for r in segs_state.values() if isinstance(r, dict)), 4)
-            gpu_seconds = round(sum(float(r.get("run_s") or 0.0) for r in segs_state.values() if isinstance(r, dict)), 2)
+            raw_frames_state = context["state"].get("frames") if not saved.get("demo") else {}
+            raw_segs_state = context["state"].get("segs") if not saved.get("demo") else {}
+            if raw_frames_state is not None and not isinstance(raw_frames_state, dict):
+                result["state_unreadable"] = True
+                raw_frames_state = {}
+            if raw_segs_state is not None and not isinstance(raw_segs_state, dict):
+                result["state_unreadable"] = True
+                raw_segs_state = {}
+            frames_sum = 0.0
+            for r in (raw_frames_state or {}).values():
+                if isinstance(r, dict):
+                    val, bad = _safe_finite_float(r.get("cny"))
+                    if bad:
+                        result["state_unreadable"] = True
+                    frames_sum += val
+            video_sum = 0.0
+            gpu_sum = 0.0
+            for r in (raw_segs_state or {}).values():
+                if isinstance(r, dict):
+                    val_cny, bad_cny = _safe_finite_float(r.get("cny"))
+                    val_gpu, bad_gpu = _safe_finite_float(r.get("run_s"))
+                    if bad_cny or bad_gpu:
+                        result["state_unreadable"] = True
+                    video_sum += val_cny
+                    gpu_sum += val_gpu
+            frames_cny, f_ovf = _finalize_finite_sum(frames_sum, 4)
+            video_cny, v_ovf = _finalize_finite_sum(video_sum, 4)
+            total_cny, t_ovf = _finalize_finite_sum(frames_cny + video_cny, 4)
+            gpu_seconds, g_ovf = _finalize_finite_sum(gpu_sum, 2)
+            if f_ovf or v_ovf or t_ovf or g_ovf:
+                result["state_unreadable"] = True
             result["cost"] = {
                 "frames_cny": frames_cny,
                 "video_cny": video_cny,
-                "total_cny": round(frames_cny + video_cny, 4),
+                "total_cny": total_cny,
                 "gpu_seconds": gpu_seconds,
             }
             result["segment_number"] = saved.get("segment") if saved.get("operation") in ("segment", "rewrite_segment") else None
@@ -1153,6 +1289,7 @@ class Jobs:
                 and not pending_seg.get('publishing') and not pending_seg.get('generated')
                 and not segments.task_unresolved(pending_staged)
                 and not (pending_staged.get('submission_unknown') and not pending_staged.get('task'))
+                and not pending_staged.get('file') and pending_staged.get('cny') is None
                 and (
                     (pending_staged.get('terminal_failed') and (has_inflight_sibling or (pending_has_clip and has_runnable_clipless_sibling)))
                     or (record['status'] in RESUMABLE_STATUSES and not pending_staged.get('task')
@@ -1263,15 +1400,38 @@ class Jobs:
                 clips_done = sum(1 for p in clips_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() == ".mp4")
             if record["kind"] == "one" and (out / "clip.mp4").is_file():
                 clips_done = 1
-            state, _ = _safe_read_json_dict(out / "state.json")
+            state, state_bad = _safe_read_json_dict(out / "state.json")
             state = state or {}
+            cost_bad = bool(state_bad)
             if record["kind"] == "one":
-                cost_cny = round(float(state.get("cny") or 0.0), 4)
+                val, bad = _safe_finite_float(state.get("cny"))
+                cost_bad = cost_bad or bad
+                cost_cny = round(val, 4)
             elif not record.get("demo"):
-                fr = sum(float(r.get("cny") or 0.0) for r in (state.get("frames") or {}).values() if isinstance(r, dict))
-                vid = sum(float(r.get("cny") or 0.0) for r in (state.get("segs") or {}).values() if isinstance(r, dict))
-                cost_cny = round(fr + vid, 4)
+                raw_fr = state.get("frames")
+                raw_sg = state.get("segs")
+                if raw_fr is not None and not isinstance(raw_fr, dict):
+                    cost_bad = True
+                    raw_fr = {}
+                if raw_sg is not None and not isinstance(raw_sg, dict):
+                    cost_bad = True
+                    raw_sg = {}
+                fr = 0.0
+                for r in (raw_fr or {}).values():
+                    if isinstance(r, dict):
+                        val, bad = _safe_finite_float(r.get("cny"))
+                        cost_bad = cost_bad or bad
+                        fr += val
+                vid = 0.0
+                for r in (raw_sg or {}).values():
+                    if isinstance(r, dict):
+                        val, bad = _safe_finite_float(r.get("cny"))
+                        cost_bad = cost_bad or bad
+                        vid += val
+                cost_cny, sum_ovf = _finalize_finite_sum(fr + vid, 4)
+                cost_bad = cost_bad or sum_ovf
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
+            state_unreadable = bool(state_unreadable or cost_bad)
             has_unsettled = bool(blocking_items)
         else:
             persisted = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
@@ -1399,33 +1559,37 @@ class Jobs:
             return True, record.get("pid") or jid
         pid = record.get("pid")
         cleanup_failed = bool(record.get("cleanup_failed"))
-        may_have_orphan_lock = os.name != "nt" and record.get("status") in ("interrupted", "stopped")
-        if not pid and not cleanup_failed and not may_have_orphan_lock:
+        may_have_orphan_lock = os.name != "nt" and record.get("status") in ("interrupted", "stopped", "paused")
+        uncleaned = self._uncleaned_children.get(jid) if jid else None
+        if not pid and not cleanup_failed and not may_have_orphan_lock and uncleaned is None:
             return False, None
         if os.name != "nt":
             out_dir = record.get("output_dir")
             if worker_locked(out_dir):
                 return True, pid or jid
+            if cleanup_failed and _posix_group_alive(pid):
+                return True, pid or jid
             has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
-            skip_pid_probe = record.get("status") in ("interrupted", "stopped") or (cleanup_failed and has_lock_file)
+            skip_pid_probe = record.get("status") in ("interrupted", "stopped", "paused") or (cleanup_failed and has_lock_file)
             if not skip_pid_probe and pid and process_alive(pid):
                 return True, pid
-            if mutate_stale:
-                changed = False
-                if "pid" in record:
-                    record.pop("pid", None)
-                    changed = True
-                if cleanup_failed:
-                    record["cleanup_failed"] = False
-                    record["cleanup_resolved"] = True
-                    changed = True
-                if changed and jid:
-                    self.save(record)
-            return False, None
-        # Windows: NEVER clear pid via worker_locked() (which returns False on nt).
-        if pid and process_alive(pid):
-            return True, pid
+        else:
+            # Windows: NEVER clear pid via worker_locked() (which returns False on nt).
+            win_job = getattr(uncleaned, "windows_job", None) if uncleaned is not None else None
+            if win_job is not None and callable(getattr(win_job, "has_active_processes", None)):
+                if win_job.has_active_processes():
+                    return True, pid or jid
+            if pid and process_alive(pid):
+                return True, pid
         if mutate_stale:
+            if jid and jid in self._uncleaned_children:
+                popped = self._uncleaned_children.pop(jid, None)
+                win_job = getattr(popped, "windows_job", None) if popped is not None else None
+                if win_job is not None and getattr(win_job, "handle", None) is not None:
+                    try:
+                        win_job.close_handle()
+                    except OSError:
+                        pass
             changed = False
             if "pid" in record:
                 record.pop("pid", None)
@@ -1436,6 +1600,8 @@ class Jobs:
                 changed = True
             if changed and jid:
                 self.save(record)
+                self._record_generation[jid] = self._record_generation.get(jid, 0) + 1
+                self.invalidate_summary_cache(jid)
         return False, None
 
     def has_active_work(self):
@@ -1530,6 +1696,7 @@ class Jobs:
         request.pop("redo", None)
         request.pop("reset_applied", None)
         request.pop("resume_frame_tasks", None)
+        request.pop("drain_only", None)
         preflight(request, env)
         probe_request = {**request, "lang": lang}
 
@@ -1802,6 +1969,14 @@ class Jobs:
             out = Path(record["output_dir"])
             write_json(out / "inputs" / "review.json", review_state(out))
         write_json(Path(record["output_dir"]) / "inputs" / "request.json", request)
+        popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
+        if popped_uncleaned is not None:
+            win_job = getattr(popped_uncleaned, "windows_job", None)
+            if win_job is not None and callable(getattr(win_job, "close_handle", None)):
+                try:
+                    win_job.close_handle()
+                except OSError:
+                    pass
         record.pop("cleanup_failed", None)
         record.pop("cleanup_resolved", None)
         for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
@@ -1893,23 +2068,33 @@ class Jobs:
             if operation_id is not None and record.get("operation_id") != operation_id:
                 raise OperationMismatchError(operation_id, record.get("operation_id"), record["status"])
             if record["status"] == "pausing":
-                return self.snapshot(identifier)
+                try:
+                    return self.snapshot(identifier)
+                except JobLogUnsafeError:
+                    return self.snapshot(identifier, include_logs=False)
             if record["status"] not in ("queued", "running"):
                 raise JobControlStateError("job_not_active", status=record["status"])
             prev_status = record["status"]
             op_id = record.get("operation_id") or ""
             record["status"] = "pausing"
-            self.save(record)
             ctrl_path = control.control_file(record["output_dir"])
             try:
+                self.save(record)
                 ctrl_path.parent.mkdir(parents=True, exist_ok=True)
                 write_json(ctrl_path, {"action": "pause", "requested_at": time.time(), "operation_id": op_id})
             except OSError as exc:
                 record["status"] = prev_status
-                self.save(record)
+                try:
+                    self.save(record)
+                except OSError:
+                    pass
                 raise ControlWriteError(str(exc)) from exc
+            self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
             self.invalidate_summary_cache(identifier)
-        return self.snapshot(identifier)
+        try:
+            return self.snapshot(identifier)
+        except JobLogUnsafeError:
+            return self.snapshot(identifier, include_logs=False)
 
     def stop(self, identifier, *, operation_id=None, wait_seconds=1.5):
         with self.lock:
@@ -1925,15 +2110,23 @@ class Jobs:
             prev_status = record["status"]
             if prev_status != "stopping":
                 record["status"] = "stopping"
-                self.save(record)
+                try:
+                    self.save(record)
+                except OSError as exc:
+                    record["status"] = prev_status
+                    raise ControlWriteError(str(exc)) from exc
                 ctrl_path = control.control_file(record["output_dir"])
                 try:
                     ctrl_path.parent.mkdir(parents=True, exist_ok=True)
                     write_json(ctrl_path, {"action": "stop", "requested_at": time.time(), "operation_id": expected_op})
                 except OSError as exc:
-                    record["status"] = prev_status
-                    self.save(record)
-                    raise ControlWriteError(str(exc)) from exc
+                    # Best-effort control.json on /stop: warn and continue terminating local process tree.
+                    self.append_job_log(
+                        identifier,
+                        f"[WARN] Failed to write stop control file ({type(exc).__name__}: {exc}); continuing local termination.\n",
+                        record=record,
+                    )
+                self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                 self.invalidate_summary_cache(identifier)
             child = self.children.get(identifier)
             should_spawn = bool(child is not None and run_state is not None and not run_state.stop_started)
@@ -1963,6 +2156,7 @@ class Jobs:
                             cur.update(status="failed", error=err_text, cleanup_failed=True)
                             self._persist_settled_summary_fields(cur)
                             self.save(cur)
+                            self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                             self.invalidate_summary_cache(identifier)
                             run_state.outcome = RunOutcome(
                                 identifier, "failed", expected_op, error=err_text, cleanup_failed=True
@@ -1982,6 +2176,8 @@ class Jobs:
             if same_op:
                 try:
                     payload = self.snapshot(identifier)
+                    if payload.get("operation_id") != outcome.operation_id:
+                        payload = outcome.to_payload()
                 except (InputError, OSError):
                     payload = outcome.to_payload()
             else:
@@ -1993,7 +2189,12 @@ class Jobs:
             same_op = bool(cur is not None and cur.get("operation_id") == expected_op)
         if not same_op:
             return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
-        payload = self.snapshot(identifier)
+        try:
+            payload = self.snapshot(identifier)
+        except (InputError, OSError):
+            return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
+        if payload.get("operation_id") != expected_op:
+            return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
         if payload.get("status") == "stopping":
             payload["poll_url"] = f"/api/jobs/{identifier}"
             return 202, payload
@@ -2022,7 +2223,21 @@ class Jobs:
                 or self._record_owns_live_process(record, mutate_stale=True)[0]
             ):
                 raise JobControlStateError("job_delete_active")
-            blocking, unreadable = unsettled_tasks(Path(record["output_dir"]), record["kind"])
+            out_dir = Path(record["output_dir"])
+            if out_dir.is_dir():
+                blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
+            else:
+                blocking = []
+                unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                if record.get("has_unsettled_tasks"):
+                    blocking.append({
+                        "kind": record["kind"],
+                        "key_or_number": identifier,
+                        "provider": "unknown",
+                        "state": "output_dir_missing",
+                        "task_id": None,
+                        "file": str(out_dir),
+                    })
             if (blocking or unreadable) and not (force and acknowledge_unsettled is True):
                 raise DeleteBlockedError(
                     job_id=identifier,
@@ -2060,6 +2275,8 @@ class Jobs:
             self.available(_allow_probing=allow_probing)
             out_dir = Path(record["output_dir"])
             request = json.loads((out_dir / "inputs" / "request.json").read_text(encoding="utf-8"))
+            frame_edit_retrievable = False
+            has_retrievable_seg = False
             if intent == "retrieve_only":
                 has_retrievable_frame = any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
                 has_retrievable_seg = any(c.get("task_pending") for c in (snapshot.get("segments") or []))
@@ -2070,7 +2287,6 @@ class Jobs:
                         one_st and one_st.get("task") and not one_st.get("terminal_failed")
                         and not ((out_dir / "clip.mp4").is_file() and one_st.get("cny") is not None)
                     )
-                frame_edit_retrievable = False
                 if request.get("operation") == "frame":
                     from .storyboard import frame_edit_task_pending
                     fe, _ = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
@@ -2078,13 +2294,51 @@ class Jobs:
                 if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable):
                     raise InputError("resume_retrieve_none")
                 request["drain_only"] = True
+                if (
+                    request.get("operation") in ("segment", "rewrite_segment", "rewrite_prompts", "assemble")
+                    and not remaining_pipeline
+                    and has_retrievable_seg
+                    and (snapshot.get("review") or {}).get("complete")
+                    and not snapshot.get("pending_video")
+                ):
+                    from . import segments as seg_mod
+                    seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
+                    raw_pend = seg_ctx.get("pending") or {}
+                    if not raw_pend or raw_pend.get("applied"):
+                        remaining_pipeline = True
+                    else:
+                        pend_seg, pend_staged = seg_mod.attempt_record(request, seg_ctx, raw_pend.get("number", 0))
+                        if (
+                            not pend_seg
+                            or (
+                                not pend_seg.get("publishing")
+                                and not pend_seg.get("generated")
+                                and not seg_mod.task_unresolved(pend_staged)
+                                and not (pend_staged.get("submission_unknown") and not pend_staged.get("task"))
+                                and not pend_staged.get("file")
+                                and pend_staged.get("cny") is None
+                            )
+                        ):
+                            remaining_pipeline = True
+                if request.get("operation") == "frame" and not remaining_frames and not frame_edit_retrievable and has_retrievable_frame:
+                    fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+                    if not fe_bad and (
+                        not fe_cur
+                        or fe_cur.get("applied")
+                        or (
+                            not fe_cur.get("task")
+                            and not fe_cur.get("downloaded")
+                            and not fe_cur.get("submission_unknown")
+                        )
+                    ):
+                        remaining_frames = True
             else:
                 request.pop("drain_only", None)
             if remaining_pipeline:
                 request['operation'] = 'pipeline'
                 for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied'):
                     request.pop(key, None)
-            elif remaining_frames:
+            elif remaining_frames and not (intent == "retrieve_only" and has_retrievable_seg):
                 request["operation"] = "frames"
             if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline:
                 total_segs = len(snapshot["review"]["plan"]["segments"])
@@ -2102,12 +2356,21 @@ class Jobs:
                 if request.get("kind") == "one" and (out_dir / "state.json").is_file():
                     try:
                         saved_one = json.loads((out_dir / "state.json").read_text(encoding="utf-8"))
-                        one_inflight = bool(saved_one.get("task") and saved_one.get("h3"))
+                        one_inflight = bool(saved_one.get("task") and (saved_one.get("h3") or request.get("drain_only")))
                     except (OSError, ValueError):
                         one_inflight = False
                 if not one_inflight:
                     request = validate(request, self.root, normalized_times=True)
-            if request["kind"] == "film" and request["operation"] == "pipeline" and not snapshot["review"]["complete"]:
+            if intent == "retrieve_only":
+                request["drain_only"] = True
+            else:
+                request.pop("drain_only", None)
+            if (
+                request["kind"] == "film"
+                and request["operation"] == "pipeline"
+                and not snapshot["review"]["complete"]
+                and not (intent == "retrieve_only" and has_retrievable_seg)
+            ):
                 # Old/interrupted jobs cannot bypass the newly required review via resume.
                 request["operation"] = "frames"
                 request.pop("redo", None)
@@ -2115,9 +2378,15 @@ class Jobs:
             if request["kind"] == "one" and snapshot.get("can_resume_video") is False:
                 raise InputError("resume")
             can_drain_pipeline = (
-                (remaining_pipeline or intent == "retrieve_only")
-                and not any(c["submission_unknown"] for c in snapshot["segments"])
-                and any(c["task_pending"] for c in snapshot["segments"])
+                (remaining_pipeline and not any(c["submission_unknown"] for c in snapshot["segments"]) and any(c["task_pending"] for c in snapshot["segments"]))
+                or (
+                    intent == "retrieve_only"
+                    and (
+                        any(c["task_pending"] for c in snapshot["segments"])
+                        or any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
+                        or frame_edit_retrievable
+                    )
+                )
             )
             if (
                 request["kind"] == "film"
@@ -2129,7 +2398,7 @@ class Jobs:
             if request["kind"] == "film" and request["operation"] == "frames":
                 request["resume_frame_tasks"] = True
             has_inflight_segments = any(c["task_pending"] for c in snapshot["segments"])
-            unblock_pipeline = request["kind"] == "film" and request.get("operation") == "pipeline" and not has_inflight_segments
+            unblock_pipeline = request["kind"] == "film" and request.get("operation") == "pipeline" and not has_inflight_segments and not request.get("drain_only")
             if remaining_pipeline or unblock_pipeline:
                 from . import segments
                 reconciled_segs, _, _ = segments.preview_reconciled_segments(
@@ -2232,6 +2501,7 @@ class Jobs:
                     self._run_states.pop(record["id"], None)
                 record.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
                 self.save(record)
+                self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
                 self.invalidate_summary_cache(record["id"])
                 raise
 
@@ -2412,7 +2682,10 @@ class Jobs:
 
                 if child is not None and self.children.get(identifier) is child:
                     self.children.pop(identifier, None)
-                if not cleanup_failed:
+                if cleanup_failed and child is not None:
+                    self._uncleaned_children[identifier] = child
+                elif not cleanup_failed:
+                    self._uncleaned_children.pop(identifier, None)
                     record.pop("pid", None)
                 self._persist_settled_summary_fields(record)
                 try:
@@ -2435,7 +2708,7 @@ class Jobs:
     def close(self):
         with self.lock:
             self.closing = True
-            children = list(self.children.values())
+            children = list({id(c): c for c in (*self.children.values(), *self._uncleaned_children.values())}.values())
         for child in children:
             try:
                 stop_child(child)

@@ -19,19 +19,7 @@ if str(ROOT) not in sys.path:
 
 from h3ref import config  # noqa: E402
 from workbench.instance import single_instance  # noqa: E402
-from workbench.jobs import ACTIVE_STATUSES, process_alive, worker_locked, write_json  # noqa: E402
-
-
-def _read_json_dict(path: Path) -> tuple[dict | None, bool]:
-    if not path.exists():
-        return None, False
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, True
-    if not isinstance(parsed, dict):
-        return None, True
-    return parsed, False
+from workbench.jobs import ACTIVE_STATUSES, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -39,7 +27,7 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
     blockers: list[str] = []
     unreadable = False
 
-    state, state_bad = _read_json_dict(out_dir / "state.json")
+    state, state_bad = _safe_read_json_dict(out_dir / "state.json")
     if state_bad:
         unreadable = True
     elif state is not None:
@@ -60,7 +48,7 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
                 ):
                     blockers.append(f"state.json:frames.{key} (task={rec['task']})")
 
-    frame_edit, fe_bad = _read_json_dict(out_dir / "inputs" / "frame-edit.json")
+    frame_edit, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
     if fe_bad:
         unreadable = True
     elif frame_edit and not frame_edit.get("applied"):
@@ -94,7 +82,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
         blockers: list[str] = []
 
         for path in sorted(jobs_dir.glob("*.json")):
-            record, bad = _read_json_dict(path)
+            record, bad = _safe_read_json_dict(path)
             if bad or record is None:
                 blockers.append(f"{path.name}: corrupt or unreadable job metadata")
                 continue
@@ -122,19 +110,25 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 blockers.append(f"job {jid}: worker pid={record['pid']} is still alive")
                 continue
 
-            if record.get("kind") == "film" and out_dir and out_dir.is_dir():
-                frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
-                if unreadable and status in ("paused", "stopped"):
+            if record.get("kind") == "film":
+                if status in ("paused", "stopped") and (out_dir is None or not out_dir.is_dir()):
                     blockers.append(
-                        f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
+                        f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"
                     )
                     continue
-                if frame_blockers:
-                    blockers.append(
-                        f"job {jid}: has errorless pending frame task(s) [{', '.join(frame_blockers)}] "
-                        "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
-                    )
-                    continue
+                if out_dir and out_dir.is_dir():
+                    frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
+                    if unreadable and status in ("paused", "stopped"):
+                        blockers.append(
+                            f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
+                        )
+                        continue
+                    if frame_blockers:
+                        blockers.append(
+                            f"job {jid}: has errorless pending frame task(s) [{', '.join(frame_blockers)}] "
+                            "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
+                        )
+                        continue
 
             if status in ("paused", "stopped"):
                 candidates.append((path, record))

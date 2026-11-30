@@ -4,6 +4,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,10 @@ _LOG_DECIMAL_RE = re.compile(r"^[0-9]{1,18}$")
 _MACOS_BLOCKED_SUFFIXES = frozenset({
     ".app", ".bundle", ".framework", ".pkg", ".workflow", ".action", ".prefpane", ".command", ".appex",
 })
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def create_app(storage=None, env_path=None):
@@ -177,7 +182,18 @@ def create_app(storage=None, env_path=None):
         lang = job_request.get("lang") or language()
         env_with_lang = {**job_env, "H3_LANG": lang}
         with use_lang(lang):
-            vcfg = config.video_settings(env_with_lang)
+            vcfg_invalid = False
+            try:
+                vcfg = config.video_settings(env_with_lang)
+            except ValueError:
+                if not job_request.get("drain_only"):
+                    raise
+                vcfg_invalid = True
+                vcfg = {
+                    "provider": "comfyui",
+                    "comfyui_urls": [],
+                    "colab_auto_start": False,
+                }
             saved_resume_urls, needs_pool_url = resumable_comfyui_state(job_request, env_with_lang)
             check_urls = set(vcfg["comfyui_urls"]) | set(saved_resume_urls)
             def _check_not_stopping():
@@ -185,13 +201,16 @@ def create_app(storage=None, env_path=None):
                 if stopping and (stopping & check_urls):
                     raise InputError("comfy_runtime_action", detail=colab_runtime.message("colab_busy"))
             _check_not_stopping()
-            probe_env = env_with_lang
+            probe_env = (
+                {**env_with_lang, "COMFYUI_URLS": "", "COMFYUI_PRESET": ""}
+                if vcfg_invalid else env_with_lang
+            )
             probe_urls = list(vcfg["comfyui_urls"])
             if not needs_pool_url and saved_resume_urls:
                 has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
                 reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
                 probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
-                probe_env = {**env_with_lang, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
+                probe_env = {**probe_env, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
             probe = colab_runtime.probe_comfyui(probe_env)
             if probe["online"]:
                 _check_not_stopping()
@@ -202,7 +221,9 @@ def create_app(storage=None, env_path=None):
             if probe.get("auth_failed"):
                 raise InputError("comfy_auth_failed", code=probe.get("status_code", 401))
             primary_url = runtime._primary_url(vcfg)
-            can_auto_start_primary = needs_pool_url or (bool(primary_url) and primary_url in probe_urls)
+            can_auto_start_primary = (not job_request.get("drain_only")) and (
+                needs_pool_url or (bool(primary_url) and primary_url in probe_urls)
+            )
             if can_auto_start_primary and vcfg["colab_auto_start"] and colab_runtime.find_colab_bin(env_with_lang):
                 try:
                     start_st = runtime.start_async(env_with_lang)
@@ -1099,7 +1120,17 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "reconcile", "side_effects": "none"},
             )
         raw_out = Path(raw_str)
-        if os.name == "nt" and (raw_str.startswith("\\\\") or raw_str.startswith("//")):
+        is_win = _is_windows()
+        if is_win and raw_str.replace("/", "\\").startswith("\\\\"):
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=raw_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=raw_str),
+                context={"path": raw_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        if raw_out.is_symlink():
             return job_problem(
                 "open_folder_unsafe_target",
                 message("open_folder_unsafe_target", lang, path=raw_str),
@@ -1128,7 +1159,7 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "reconcile", "side_effects": "none"},
             )
         resolved_str = str(resolved)
-        if os.name == "nt" and (resolved_str.startswith("\\\\") or resolved_str.startswith("//")):
+        if is_win and resolved_str.replace("/", "\\").startswith("\\\\"):
             return job_problem(
                 "open_folder_unsafe_target",
                 message("open_folder_unsafe_target", lang, path=resolved_str),
@@ -1138,7 +1169,10 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
         if sys.platform == "darwin":
-            if raw_out.suffix.lower() in _MACOS_BLOCKED_SUFFIXES or resolved.suffix.lower() in _MACOS_BLOCKED_SUFFIXES:
+            if any(
+                part.suffix.lower() in _MACOS_BLOCKED_SUFFIXES
+                for part in (raw_out, *raw_out.parents, resolved, *resolved.parents)
+            ):
                 return job_problem(
                     "open_folder_unsafe_target",
                     message("open_folder_unsafe_target", lang, path=resolved_str),
@@ -1148,6 +1182,9 @@ def create_app(storage=None, env_path=None):
                     recovery={"action": "ask_human", "side_effects": "none"},
                 )
         try:
+            if is_win:
+                os.startfile(resolved_str, "explore")
+                return jsonify(opened=True, dispatched=True, path=resolved_str)
             if sys.platform == "darwin":
                 proc = subprocess.run(
                     ["open", "-a", "Finder", "--", resolved_str],
@@ -1163,13 +1200,10 @@ def create_app(storage=None, env_path=None):
                         "open_folder_failed",
                         message("open_folder_failed", lang, code=proc.returncode, detail=stderr_clip or "Finder error", path=resolved_str),
                         500,
-                        fix=f'open -a Finder -- "{resolved_str}"',
+                        fix=f"open -a Finder -- {shlex.quote(resolved_str)}",
                         context={"path": resolved_str, "returncode": proc.returncode},
                         recovery={"action": "ask_human", "side_effects": "none"},
                     )
-                return jsonify(opened=True, dispatched=True, path=resolved_str)
-            if os.name == "nt":
-                os.startfile(resolved_str, "explore")
                 return jsonify(opened=True, dispatched=True, path=resolved_str)
             xdg_bin = shutil.which("xdg-open")
             if not xdg_bin:
@@ -1254,7 +1288,7 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json", "line": exc.lineno},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             return job_problem(
                 "job_prefill_corrupt",
                 message("job_prefill_corrupt", lang, detail=str(exc)),

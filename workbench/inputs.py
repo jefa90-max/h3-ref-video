@@ -199,17 +199,21 @@ def video_provider_missing_keys(provider, env):
 def needed_video_providers(job, env):
     if job.get("demo"):
         return []
+    drain_only = bool(job.get("drain_only"))
     try:
         default_provider = config.video_settings(env)["provider"]
     except ValueError:
-        invalid("COMFYUI_URL", "[URL]", "choice")
+        if drain_only:
+            default_provider = "runninghub"
+        else:
+            invalid("COMFYUI_URL", "[URL]", "choice")
     operation = job.get("operation", "pipeline")
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     if operation == "segment":
         from .storyboard import read_json
         segment_num = job.get("segment")
         if not isinstance(segment_num, int) or segment_num < 1:
-            return [default_provider]
+            return [] if drain_only else [default_provider]
         pending = job.get("_segment_preparation") if "_segment_preparation" in job else (
             read_json(out / "inputs" / "segment-edit.json", {}) if out else {}
         )
@@ -224,7 +228,7 @@ def needed_video_providers(job, env):
         )
         if staged.get("task") and not staged.get("terminal_failed"):
             return [staged.get("provider") or "runninghub"]
-        return [default_provider]
+        return [] if drain_only else [default_provider]
     if operation != "pipeline":
         return []
     state_file = out / "state.json" if out else None
@@ -232,6 +236,8 @@ def needed_video_providers(job, env):
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed"):
             return [state.get("provider") or "runninghub"]
+        if drain_only:
+            return []
         if state.get("submission_unknown") and not state.get("task"):
             return [state.get("provider") or default_provider]
         return [default_provider]
@@ -243,7 +249,7 @@ def needed_video_providers(job, env):
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
         records = dict(base_records)
         invalidated = set()
-        if not job.get("reset_applied"):
+        if not drain_only and not job.get("reset_applied"):
             invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
@@ -269,11 +275,15 @@ def needed_video_providers(job, env):
                     prov = rec.get("provider") or "runninghub"
                     inflight_providers.append(prov)
                     providers.append(prov)
+                elif drain_only:
+                    continue
                 elif rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")):
                     fallback_prov = rec.get("provider") or ("runninghub" if rec.get("task") else default_provider)
                     providers.append(fallback_prov)
                 elif not has_blocker:
                     providers.append(default_provider)
+    if drain_only:
+        return list(dict.fromkeys(inflight_providers))
     if has_blocker and inflight_providers:
         return list(dict.fromkeys(inflight_providers))
     if job.get("redo") and not job.get("reset_applied") and not has_blocker:
@@ -285,11 +295,17 @@ def resumable_comfyui_state(job, env):
     """Return (saved_urls, needs_pool_url) for ComfyUI tasks already bound to a saved endpoint."""
     if job.get("demo"):
         return [], False
+    drain_only = bool(job.get("drain_only"))
     from h3ref import comfy
+    vcfg_invalid = False
     try:
         vcfg = config.video_settings(env)
     except ValueError:
-        invalid("COMFYUI_URL", "[URL]", "choice")
+        if drain_only:
+            vcfg_invalid = True
+            vcfg = {"provider": "runninghub", "comfyui_api_key": ""}
+        else:
+            invalid("COMFYUI_URL", "[URL]", "choice")
     default_provider = vcfg["provider"]
     shared_key = vcfg["comfyui_api_key"]
     operation = job.get("operation", "pipeline")
@@ -305,13 +321,17 @@ def resumable_comfyui_state(job, env):
             return None
         if not cleaned:
             return None
+        key_env = (
+            {**env, "COMFYUI_URL": cleaned, "COMFYUI_URLS": "", "COMFYUI_PRESET": ""}
+            if vcfg_invalid else env
+        )
         try:
             comfy.assert_resume_endpoint_key_allowed(
                 cleaned,
                 expected_key_fp=(rec or {}).get("comfyui_key_fp"),
-                environ=env,
+                environ=key_env,
             )
-        except RuntimeError:
+        except (RuntimeError, ValueError):
             return None
         return cleaned
 
@@ -319,7 +339,7 @@ def resumable_comfyui_state(job, env):
         from .storyboard import read_json
         segment_num = job.get("segment")
         if not isinstance(segment_num, int) or segment_num < 1:
-            return [], default_provider == "comfyui"
+            return [], (False if drain_only else default_provider == "comfyui")
         pending = job.get("_segment_preparation") if "_segment_preparation" in job else (
             read_json(out / "inputs" / "segment-edit.json", {}) if out else {}
         )
@@ -337,7 +357,7 @@ def resumable_comfyui_state(job, env):
                 return [], False
             url = _valid_saved_url(staged)
             return ([url], False) if url else ([], True)
-        return [], default_provider == "comfyui"
+        return [], (False if drain_only else default_provider == "comfyui")
 
     if operation != "pipeline":
         return [], False
@@ -349,6 +369,8 @@ def resumable_comfyui_state(job, env):
                 return [], False
             url = _valid_saved_url(state)
             return ([url], False) if url else ([], True)
+        if drain_only:
+            return [], False
         if state.get("submission_unknown") and not state.get("task"):
             return [], (state.get("provider") or default_provider) == "comfyui"
         return [], default_provider == "comfyui"
@@ -361,7 +383,7 @@ def resumable_comfyui_state(job, env):
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
         records = dict(base_records)
         invalidated = set()
-        if not job.get("reset_applied"):
+        if not drain_only and not job.get("reset_applied"):
             invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
@@ -394,15 +416,17 @@ def resumable_comfyui_state(job, env):
                         saved_urls.append(url)
                     else:
                         needs_pool = True
+            elif drain_only:
+                continue
             elif rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")):
                 fallback_prov = rec.get("provider") or ("runninghub" if rec.get("task") else default_provider)
                 if fallback_prov == "comfyui":
                     blocked_needs_comfy = True
             elif not has_blocker and default_provider == "comfyui":
                 needs_pool = True
-        if blocked_needs_comfy and not (has_blocker and inflight_any):
+        if not drain_only and blocked_needs_comfy and not (has_blocker and inflight_any):
             needs_pool = True
-    if job.get("redo") and not job.get("reset_applied") and not has_blocker and default_provider == "comfyui":
+    if not drain_only and job.get("redo") and not job.get("reset_applied") and not has_blocker and default_provider == "comfyui":
         needs_pool = True
     return list(dict.fromkeys(saved_urls)), needs_pool
 
@@ -416,6 +440,7 @@ def preflight(job, env):
         return
     import shutil
     from h3ref.rewrite import is_rewritten, strip_h3_wrappers
+    drain_only = bool(job.get("drain_only"))
     required = []
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = out / "state.json" if out else None
@@ -425,7 +450,7 @@ def preflight(job, env):
     video_providers = needed_video_providers(job, env)
     if job["kind"] == "one":
         h3 = state.get("h3") or (strip_h3_wrappers(job["prompt"]) if is_rewritten(job["prompt"]) else "")
-        needs_rewrite = not h3
+        needs_rewrite = (not h3) and not drain_only
         needs_vision = config.SUBTITLE_CHECKS_ENABLED and (job.get("check", False) or any(ord(ch) > 0x2E80 for ch in h3))
     else:
         from h3ref import frames
@@ -435,7 +460,7 @@ def preflight(job, env):
             compositions = film.saved_compositions(state.get("frames", {}), reference_versions=film.frame_reference_versions(job["film"], segments, state.get("frames", {})))
             records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
             invalidated = set()
-            if operation == "pipeline" and not job.get("reset_applied"):
+            if operation == "pipeline" and not drain_only and not job.get("reset_applied"):
                 invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
                 invalidated = {int(idx) for idx in invalidated_map}
                 records = {**records, **invalidated_map}
@@ -455,8 +480,11 @@ def preflight(job, env):
                     if p["kind"] == "frame":
                         fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
                         fcached = state.get("frames", {}).get(fkey) or {}
-                        needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
-                if operation != "frame" and job.get("optimize_storyboard", True):
+                        if drain_only:
+                            needs_frames |= frames.task_pending(fcached)
+                        else:
+                            needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
+                if not drain_only and operation != "frame" and job.get("optimize_storyboard", True):
                     for picture in pics:
                         if picture["kind"] != "frame":
                             continue
@@ -464,7 +492,7 @@ def preflight(job, env):
                         cached = state.get("frames", {}).get(key) or {}
                         needs_composition |= (not out or not (out / "frames" / f"{key}.png").exists()) and not any(
                             cached.get(field) for field in ("prompt", "composition", "task", "error", "moderation_error", "submission_unknown"))
-                if operation == "pipeline":
+                if not drain_only and operation == "pipeline":
                     rec = records.get(str(segment["idx"]), {})
                     if not has_blocker and not film.frozen_segment(rec) and (rec.get("prompt_override") or {}).get("format") != "h3":
                         paths = film.picture_paths(out, segment, pics) if out is not None else []

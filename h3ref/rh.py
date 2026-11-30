@@ -124,6 +124,12 @@ def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None
         if record_submission:
             record_submission(True)
         try:
+            control.check_pause(should_pause=checker)
+        except control.JobPaused:
+            if record_submission:
+                record_submission(False)
+            raise
+        try:
             return submit(g)
         except QueueFull as exc:
             if record_submission:

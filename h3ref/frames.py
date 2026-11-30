@@ -287,6 +287,10 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
     control.check_pause(should_pause=checker)
     before_submit()
     try:
+        control.check_pause(should_pause=checker)
+    except control.JobPaused:
+        raise
+    try:
         # A rejected submission must reach the caller before any HTTP-level retry.
         out = http.request(config.APIMART_BASE + "/images/generations", key, body, tries=1)
     except RuntimeError as exc:
@@ -373,10 +377,21 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
     Returns the cost in CNY."""
     if not task:
         submit_kw = {"should_pause": should_pause} if should_pause is not None else {}
+        marked_unknown = False
+
+        def _mark_unknown():
+            nonlocal marked_unknown
+            marked_unknown = True
+            record(submission_unknown=True)
+
         try:
-            task = submit(text, refs, aspect, before_submit=lambda: record(submission_unknown=True), **submit_kw)
+            task = submit(text, refs, aspect, before_submit=_mark_unknown, **submit_kw)
         except SubmissionRejected:
             record(submission_unknown=False)
+            raise
+        except control.JobPaused:
+            if marked_unknown:
+                record(submission_unknown=False)
             raise
     record(task=task, task_failed=False, submission_unknown=False)
     for _ in range(MAX_POLL_ATTEMPTS):

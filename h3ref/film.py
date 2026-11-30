@@ -1066,7 +1066,13 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 except BaseException as exc:
                     first_error = _prefer_error(first_error, exc)
         elif inflight_segs:
-            pool = ThreadPoolExecutor(max(1, config.video_settings()["concurrency"]))
+            try:
+                max_workers = max(1, config.video_settings()["concurrency"])
+            except ValueError:
+                if not drain_only:
+                    raise
+                max_workers = 2
+            pool = ThreadPoolExecutor(max_workers)
             try:
                 pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
                 futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]], **pause_kw) for s in inflight_segs]
@@ -1121,7 +1127,12 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
     else:
         inflight_segs = [s for s in segs if _has_inflight_task(job, s)]
         other_segs = [] if drain_only else [s for s in segs if not _has_inflight_task(job, s)]
-        vcfg = config.video_settings()
+        try:
+            vcfg = config.video_settings()
+        except ValueError:
+            if not drain_only:
+                raise
+            vcfg = {"provider": "runninghub", "comfyui_urls": [], "comfyui_api_key": "", "concurrency": 2}
         node_pool: comfy.ComfyNodePool | None = None
         if vcfg["provider"] == "comfyui" and len(vcfg["comfyui_urls"]) > 1:
             pending_new = [
@@ -1596,8 +1607,18 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
         frame_kw["should_pause"] = pause_check
     if drain_only:
         frame_kw["drain_only"] = True
-    failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
+    try:
+        failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
+    except control.JobPaused:
+        if drain_only and any(_has_inflight_task(job, s) for s in segs):
+            stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+        raise
     if failures:
+        if drain_only and any(_has_inflight_task(job, s) for s in segs):
+            try:
+                stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+            except control.JobPaused:
+                pass
         job.log("frames", message("frames_partial", count=len(failures)))
         return job.dir
     if drain_only or (pause_check is not None and pause_check()):

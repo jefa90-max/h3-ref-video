@@ -32,7 +32,6 @@ MIN_SLOT_LOGS = 20
 MAX_SLOT_LOGS_CEILING = 2000
 MAX_READER_LINE_BYTES = 64 * 1024
 MAX_COLLECTED_BYTES = 2 * 1024 * 1024
-_READER_CHUNK_SIZE = 4096
 DRIVE_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_START_WAIT_SEC = 45.0
@@ -200,11 +199,14 @@ class _BoundedTextCollector:
         self._head_bytes = 0
         self._tail: deque[tuple[str, int]] = deque()
         self._tail_bytes = 0
+        self._pinned: deque[str] = deque(maxlen=4)
         self._dropped = False
 
     def append(self, text: str) -> None:
         if not text:
             return
+        if _TUNNEL_READY_RE.search(text):
+            self._pinned.append(text if text.endswith("\n") else text + "\n")
         size = len(text.encode("utf-8", errors="replace"))
         if not self._dropped and self._head_bytes + size <= self._head_cap:
             self._head.append(text)
@@ -226,7 +228,8 @@ class _BoundedTextCollector:
         if not self._dropped:
             return "".join(self._head)
         tail_str = "".join(item for item, _ in self._tail)
-        return "".join(self._head) + "\n...[output truncated]...\n" + tail_str
+        pinned_str = "".join(m for m in self._pinned if m not in tail_str)
+        return "".join(self._head) + "\n...[output truncated]...\n" + pinned_str + tail_str
 
 
 def secondary_session_name(primary_session: str) -> str:
@@ -728,7 +731,7 @@ class _SlotState:
         self.auth_url: str | None = None
         self.last_error: str | None = None
         self.auth_required_error = False
-        self.logs: list[str] = []
+        self.logs: deque[str] = deque()
         self.logs_truncated: bool = False
         self.log_tracker = control.LogAlertTracker()
         self.drive_ack_event = threading.Event()
@@ -1065,7 +1068,7 @@ class ColabRuntimeManager:
         st = self._slot(slot)
         cap = _max_slot_logs(environ)
         with self._lock:
-            return list(st.logs[-cap:])
+            return list(st.logs)[-cap:]
 
     def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
         cleaned = line.rstrip("\r\n")
@@ -1078,8 +1081,8 @@ class ColabRuntimeManager:
         with self._lock:
             st.logs.append(cleaned)
             st.log_tracker.feed_line(cleaned)
-            if len(st.logs) > cap:
-                st.logs = st.logs[-cap:]
+            while len(st.logs) > cap:
+                st.logs.popleft()
                 st.logs_truncated = True
 
     def _run_command(self, colab_bin: str, auth_mode: str, sub_args: list[str], *,
@@ -1312,8 +1315,8 @@ class ColabRuntimeManager:
             s_slot = self._slots["secondary"]
             p_active = "stopping" if self._is_stopping(p_slot) else p_slot.active_state
             s_active = "stopping" if self._is_stopping(s_slot) else s_slot.active_state
-            p_auth_url, p_error, p_logs = p_slot.auth_url, p_slot.last_error, list(p_slot.logs[-log_cap:])
-            s_auth_url, s_error, s_logs = s_slot.auth_url, s_slot.last_error, list(s_slot.logs[-log_cap:])
+            p_auth_url, p_error, p_logs = p_slot.auth_url, p_slot.last_error, list(p_slot.logs)[-log_cap:]
+            s_auth_url, s_error, s_logs = s_slot.auth_url, s_slot.last_error, list(s_slot.logs)[-log_cap:]
             p_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap)
             s_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap)
             p_alert_seq, p_alert_counts = p_slot.log_tracker.seq, p_slot.log_tracker.counts
@@ -2075,20 +2078,31 @@ class ColabRuntimeManager:
                             st.active_state = "awaiting_drive_auth"
                     prompted.set()
 
+            _DRIVE_PROMPT = "Press Enter after you have granted access"
+            _DRIVE_PROMPT_LEN = len(_DRIVE_PROMPT)
             try:
+                buf_parts: list[str] = []
+                buf_len = 0
+                tail_win = ""
                 while True:
                     ch = proc.stdout.read(1)
                     if not ch:
-                        if buf:
-                            _emit_drive_line(buf)
+                        if buf_parts:
+                            _emit_drive_line("".join(buf_parts))
                         break
-                    buf += ch
-                    if ch == "\n" or "Press Enter after you have granted access" in buf or len(buf) >= MAX_READER_LINE_BYTES:
-                        if len(buf) >= MAX_READER_LINE_BYTES and ch != "\n" and "Press Enter after you have granted access" not in buf:
-                            _emit_drive_line(buf + " [truncated]\n")
+                    buf_parts.append(ch)
+                    buf_len += len(ch)
+                    tail_win = (tail_win + ch)[-_DRIVE_PROMPT_LEN:]
+                    hit_prompt = tail_win == _DRIVE_PROMPT
+                    if ch == "\n" or hit_prompt or buf_len >= MAX_READER_LINE_BYTES:
+                        line_text = "".join(buf_parts)
+                        if buf_len >= MAX_READER_LINE_BYTES and ch != "\n" and not hit_prompt:
+                            _emit_drive_line(line_text + " [truncated]\n")
                         else:
-                            _emit_drive_line(buf)
-                        buf = ""
+                            _emit_drive_line(line_text)
+                        buf_parts.clear()
+                        buf_len = 0
+                        tail_win = ""
             except Exception:
                 pass
 
