@@ -6483,5 +6483,254 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
             self.assertTrue(any(".control." in p and (fl & 0x8000) for p, fl in seen_flags), seen_flags)
 
 
+class ShipReviewPass2SecurityAndSafetyRegressionsTest(unittest.TestCase):
+    """Regressions for Step 9 Pass 2 specialist + red-team CRITICAL findings."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    # Value: protects=workbench/segments.py artifact_context/visible_file previous/next staged-path validation; fails_when=segment-edit.json maps clips/seg1.mp4 previous/next to inputs/request.json and /files/clips/seg1.mp4 serves unredacted request.json; why_new=Pass 1 only validated pending files dict keys and left previous/next target paths unchecked; seam=none; no_claim=OS ACLs
+    def test_pending_files_previous_and_next_cannot_disclose_internal_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+            out = root / "leak_job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            (out / "clips" / "seg1.mp4").write_bytes(b"real-video")
+            req_path = out / "inputs" / "request.json"
+            req_path.write_text(json.dumps({"kind": "film", "secret_path": "/private/host/path"}), encoding="utf-8")
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev1", "applied": False, "publishing": True,
+                "files": {"clips/seg1.mp4": {"previous": str(req_path), "next": str(req_path)}},
+            }), encoding="utf-8")
+            rec = {
+                "id": "lkj1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-lkj1",
+            }
+            jobs.records["lkj1"] = rec
+            jobs.save(rec)
+            r_clip = client.get("/api/jobs/lkj1/files/clips/seg1.mp4", headers=headers)
+            try:
+                body = r_clip.get_data(as_text=True)
+            finally:
+                r_clip.close()
+            self.assertNotIn("secret_path", body)
+            self.assertEqual(r_clip.status_code, 404)
+
+    # Value: protects=workbench/jobs.py artifacts(), _snapshot report.md read, and workbench/server.py /files/ against symlinked clip/prompt/frame folders and leaf symlinks; fails_when=out/clips->out/inputs or out/clips/seg1.mp4->out/inputs/request.json or out/report.md->out/inputs/request.json leaks internal JSON via artifacts(), /files/, or snapshot.report; why_new=Pass 1 only checked leaf symlinks on pending files dict and left root/globbed artifacts, parent folders, and report.md unchecked; seam=none; no_claim=Windows NTFS kernel symlink resolution (POSIX symlinks)
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_artifact_endpoint_and_snapshot_block_leaf_and_folder_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+
+            # 1. Direct leaf symlinks: clips/seg1.mp4 -> inputs/request.json and report.md -> inputs/request.json
+            out1 = root / "sym_leaf"
+            (out1 / "inputs").mkdir(parents=True)
+            (out1 / "clips").mkdir(parents=True)
+            req1 = out1 / "inputs" / "request.json"
+            req1.write_text(json.dumps({"kind": "film", "secret_leaf": "/abs/secret1"}), encoding="utf-8")
+            os.symlink(req1, out1 / "clips" / "seg1.mp4")
+            os.symlink(req1, out1 / "report.md")
+            rec1 = {
+                "id": "syml1", "kind": "film", "demo": False, "output_dir": str(out1),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-syml1",
+            }
+            jobs.records["syml1"] = rec1
+            jobs.save(rec1)
+            r_snap1 = client.get("/api/jobs/syml1", headers=headers)
+            self.assertEqual(r_snap1.status_code, 200)
+            snap1 = r_snap1.get_json()
+            self.assertNotIn("secret_leaf", snap1.get("report") or "")
+            self.assertFalse(any(a["name"] == "clips/seg1.mp4" for a in snap1.get("artifacts") or []))
+            r_file1 = client.get("/api/jobs/syml1/files/clips/seg1.mp4", headers=headers)
+            try:
+                self.assertEqual(r_file1.status_code, 404)
+            finally:
+                r_file1.close()
+
+            # 2. Parent directory symlink: out/clips -> out/inputs must NOT expose clips/request.json
+            out2 = root / "sym_dir"
+            (out2 / "inputs").mkdir(parents=True)
+            req2 = out2 / "inputs" / "request.json"
+            req2.write_text(json.dumps({"kind": "film", "secret_dir": "/abs/secret2"}), encoding="utf-8")
+            os.symlink(out2 / "inputs", out2 / "clips")
+            rec2 = {
+                "id": "symd1", "kind": "film", "demo": False, "output_dir": str(out2),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-symd1",
+            }
+            jobs.records["symd1"] = rec2
+            jobs.save(rec2)
+            r_snap2 = client.get("/api/jobs/symd1", headers=headers)
+            self.assertEqual(r_snap2.status_code, 200)
+            self.assertFalse(any(a["name"] == "clips/request.json" for a in r_snap2.get_json().get("artifacts") or []))
+            r_file2 = client.get("/api/jobs/symd1/files/clips/request.json", headers=headers)
+            try:
+                self.assertEqual(r_file2.status_code, 404)
+            finally:
+                r_file2.close()
+
+    # Value: protects=workbench/storyboard.py read_json/read_json_safe and h3ref/film.py _workbench_activity_locked against POSIX FIFOs and symlinks; fails_when=FIFO at inputs/segment-edit.json hangs GET /api/jobs/<id>, /files/, or film._workbench_activity_locked(), or symlink is trusted; why_new=Pass 1 only hardened jobs._safe_read_json_dict and left storyboard.read_json_safe and film._workbench_activity_locked using bare read_text(); seam=none; no_claim=Windows named pipes
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_storyboard_read_json_safe_and_film_lock_reject_fifo_and_symlink_nonblocking(self):
+        from h3ref import film
+        from workbench import storyboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+            out = root / "fifo_seg"
+            (out / "inputs").mkdir(parents=True)
+            fifo = out / "inputs" / "segment-edit.json"
+            os.mkfifo(fifo)
+            rec = {
+                "id": "fseg1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-fseg1",
+            }
+            jobs.records["fseg1"] = rec
+            jobs.save(rec)
+
+            done = threading.Event()
+            outcomes = {}
+
+            def _run_checks():
+                data, bad = storyboard.read_json_safe(fifo, {})
+                outcomes["storyboard"] = (data, bad)
+                outcomes["film_locked"] = film._workbench_activity_locked(out, skip_worker_lock=True)
+                r_get = client.get("/api/jobs/fseg1", headers=headers)
+                outcomes["get_status"] = r_get.status_code
+                outcomes["state_unreadable"] = r_get.get_json().get("state_unreadable")
+                done.set()
+
+            th = threading.Thread(target=_run_checks, daemon=True)
+            th.start()
+            finished = done.wait(timeout=2.0)
+            if not finished:
+                try:
+                    wfd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(wfd)
+                except OSError:
+                    pass
+            self.assertTrue(finished, "FIFO at segment-edit.json hung storyboard/film/snapshot reader")
+            self.assertEqual(outcomes["storyboard"], ({}, True))
+            self.assertEqual(outcomes["film_locked"], fifo)
+            self.assertEqual(outcomes["get_status"], 200)
+            self.assertTrue(outcomes["state_unreadable"])
+
+            # Valid symlink at segment-edit.json must also fail closed in storyboard.read_json_safe & film._workbench_activity_locked.
+            outside = root / "outside.json"
+            outside.write_text(json.dumps({"applied": True}), encoding="utf-8")
+            fifo.unlink()
+            os.symlink(outside, fifo)
+            self.assertEqual(storyboard.read_json_safe(fifo, {}), ({}, True))
+            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), fifo)
+
+    # Value: protects=workbench/server.py open_job_folder Windows multi-hop UNC reparse blocking and local verbatim drive junction (\\?\C:\...) allowlist; fails_when=chained hop1->hop2->\\attacker\share reaches exists(), or legitimate local junction returning \\?\C:\... is falsely rejected with 400; why_new=Pass 1 ancestor check only inspected 1 hop and matched \\?\C:\ with startswith('\\'); seam=none; no_claim=real Win32 os.startfile invocation
+    def test_open_folder_windows_multihop_unc_blocked_and_local_verbatim_junction_allowed(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+
+            # 1. Chained multi-hop: hop1 -> hop2 -> \\attacker\share must be blocked BEFORE exists()/resolve().
+            hop1 = root / "hop1"
+            hop2 = root / "hop2"
+            child_chain = hop1 / "job_dir"
+            rec1 = {
+                "id": "wchain1", "kind": "one", "demo": False, "output_dir": str(child_chain),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-wc1",
+            }
+            jobs.records["wchain1"] = rec1
+            jobs.save(rec1)
+
+            links = {hop1: str(hop2), hop2: "\\\\attacker\\share\\dir"}
+            with mock.patch("workbench.server._is_windows", return_value=True), \
+                 mock.patch.object(control, "is_reparse_or_symlink", side_effect=lambda p: p in links), \
+                 mock.patch("workbench.server.os.readlink", side_effect=lambda p: links[Path(p)]), \
+                 mock.patch.object(Path, "exists", side_effect=AssertionError("must not call exists() on UNC chain")):
+                r_chain = client.post("/api/jobs/wchain1/open-folder", headers=headers, json={})
+            self.assertEqual(r_chain.status_code, 400)
+            self.assertEqual(r_chain.get_json()["code"], "open_folder_unsafe_target")
+
+            # 2. Local NTFS junction returning Windows verbatim drive path \\?\C:\Users\alice\work must be ALLOWED.
+            local_parent = root / "local_junc"
+            local_child = local_parent / "job_local"
+            local_child.mkdir(parents=True)
+            rec2 = {
+                "id": "wloc1", "kind": "one", "demo": False, "output_dir": str(local_child),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-wl1",
+            }
+            jobs.records["wloc1"] = rec2
+            jobs.save(rec2)
+            real_readlink = os.readlink
+            with mock.patch("workbench.server._is_windows", return_value=True), \
+                 mock.patch.object(control, "is_reparse_or_symlink", side_effect=lambda p: Path(p) == local_parent), \
+                 mock.patch(
+                     "workbench.server.os.readlink",
+                     side_effect=lambda p: "\\\\?\\C:\\Users\\alice\\real_work" if Path(p) == local_parent else real_readlink(p),
+                 ), \
+                 mock.patch("workbench.server.os.startfile", create=True) as m_start:
+                r_loc = client.post("/api/jobs/wloc1/open-folder", headers=headers, json={})
+            self.assertEqual(r_loc.status_code, 200, r_loc.get_data(as_text=True))
+            m_start.assert_called_once()
+
+    # Value: protects=scripts/prepare_downgrade.py and workbench/jobs.py delete() against stale applied inputs/frame-edit.json masking missing state.json on records with unsettled/unreadable flags; fails_when=stale applied frame-edit.json bypasses missing-state refusal and mutates/deletes unsettled job; why_new=Pass 1 guard required frame-edit.json to also be absent, which is false for any job that ever applied a frame edit; seam=none; no_claim=external disk sync
+    def test_stale_applied_frame_edit_cannot_bypass_missing_state_guard_in_downgrade_or_delete(self):
+        import scripts.prepare_downgrade as dg_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+
+            out = root / "stale_applied_out"
+            (out / "inputs").mkdir(parents=True)
+            # Stale applied frame-edit.json remains permanently on disk after any single-frame edit; state.json is missing.
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({"applied": True, "key": "s1-1"}), encoding="utf-8")
+
+            # 1. prepare_downgrade must refuse conversion.
+            dg_wb = root / "dg_wb"
+            (dg_wb / "jobs").mkdir(parents=True)
+            (dg_wb / "jobs" / "sa1.json").write_text(json.dumps({
+                "id": "sa1", "kind": "film", "demo": False, "status": "paused",
+                "output_dir": str(out), "has_unsettled_tasks": True,
+            }), encoding="utf-8")
+            converted, ids, blockers = dg_mod.prepare_downgrade(dg_wb, dry_run=True)
+            self.assertEqual(converted, 0)
+            self.assertTrue(any("sa1" in b for b in blockers), blockers)
+
+            # 2. DELETE /api/jobs/<id> without force+ack must also refuse.
+            rec = {
+                "id": "sa1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-sa1",
+                "has_unsettled_tasks": True,
+            }
+            jobs.records["sa1"] = rec
+            jobs.save(rec)
+            r_del = client.delete("/api/jobs/sa1", headers=headers)
+            self.assertEqual(r_del.status_code, 400)
+            self.assertEqual(r_del.get_json()["code"], "job_delete_unsettled_tasks")
+
+
 if __name__ == "__main__":
     unittest.main()
