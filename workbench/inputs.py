@@ -557,17 +557,13 @@ def preflight(job, env):
                     try:
                         parsed_urls = config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL")
                     except ValueError:
-                        if drain_only:
-                            check_env = config.drain_video_env(env, comfyui_urls=saved_urls)
-                        else:
-                            invalid("COMFYUI_URL", "[URL]", "choice")
-                    else:
-                        merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
-                        check_env = (
-                            config.drain_video_env(env, comfyui_urls=merged_urls)
-                            if drain_only
-                            else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
-                        )
+                        invalid("COMFYUI_URL", "[URL]", "choice")
+                    merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
+                    check_env = (
+                        config.drain_video_env(env, comfyui_urls=merged_urls)
+                        if drain_only
+                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
+                    )
                 elif drain_only:
                     check_env = config.drain_video_env(env)
             elif drain_only:
