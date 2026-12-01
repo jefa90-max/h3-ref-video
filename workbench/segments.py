@@ -1,7 +1,9 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
 import json
+import os
 import shutil
+import stat
 import sys
 import threading
 import uuid
@@ -66,10 +68,18 @@ def staged_clip_ready(pending, staged):
 
 
 def clip_version(path, out):
-    if not path.is_file() or not path.resolve().is_relative_to(out.resolve()):
+    target = Path(path)
+    if control.is_reparse_or_symlink(target):
         return None
-    stat = path.stat()
-    return f"{stat.st_mtime_ns}:{stat.st_size}" if stat.st_size else None
+    try:
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode) or not st.st_size:
+            return None
+        if not target.resolve().is_relative_to(Path(out).resolve()):
+            return None
+    except OSError:
+        return None
+    return f"{st.st_mtime_ns}:{st.st_size}"
 
 
 def read_context(request):
@@ -120,18 +130,104 @@ def read_context(request):
     return {'pending_stamp': pending_stamp, 'state': state, 'records': records, 'pending': pending, 'prompt_rewrite': prompt_rewrite, 'publication_current': publication_current, 'state_unreadable': unreadable, 'automatic': {}, 'path_versions': {}, 'file_versions': {}}
 
 
-def is_safe_pending_artifact_key(name) -> bool:
-    """Return True only for safe two-part relative artifact keys under clips/ or prompts/."""
+_ROOT_ARTIFACT_NAMES = frozenset(("film.mp4", "clip.mp4", "report.md", "plan.json", "prompt.h3.txt"))
+_FOLDER_ARTIFACT_SUFFIXES = {
+    "frames": frozenset((".png", ".jpg", ".jpeg", ".webp")),
+    "clips": frozenset((".mp4", ".jpg", ".jpeg", ".png", ".webp")),
+    "prompts": frozenset((".txt",)),
+}
+
+
+def is_safe_artifact_name(name) -> bool:
+    """Return True only for whitelisted root artifacts or safe two-part folder artifacts with allowed suffixes."""
     if not isinstance(name, str) or not name or "\\" in name or "\x00" in name or name.startswith("/"):
         return False
+    if name in _ROOT_ARTIFACT_NAMES:
+        return True
     path = Path(name)
     if path.is_absolute():
         return False
     parts = path.parts
-    if len(parts) != 2 or parts[0] not in ("clips", "prompts"):
+    if len(parts) != 2 or parts[0] not in _FOLDER_ARTIFACT_SUFFIXES:
         return False
     leaf = parts[1]
-    return leaf not in ("", ".", "..") and not leaf.startswith(".")
+    if leaf in ("", ".", "..") or leaf.startswith("."):
+        return False
+    return Path(leaf).suffix.lower() in _FOLDER_ARTIFACT_SUFFIXES[parts[0]]
+
+
+def is_safe_pending_artifact_key(name) -> bool:
+    """Return True only for safe two-part relative artifact keys under clips/ or prompts/ with allowed suffixes."""
+    if not is_safe_artifact_name(name):
+        return False
+    parts = Path(name).parts
+    return len(parts) == 2 and parts[0] in ("clips", "prompts")
+
+
+def is_safe_output_artifact_path(out: Path | str, name: str) -> Path | None:
+    """Resolve an output artifact strictly inside its intended subfolder without symlinks or junctions."""
+    if not is_safe_artifact_name(name):
+        return None
+    root = Path(out)
+    if control.is_reparse_or_symlink(root):
+        return None
+    try:
+        root_resolved = root.resolve()
+        if name in _ROOT_ARTIFACT_NAMES:
+            cand = root / name
+            if control.is_reparse_or_symlink(cand):
+                return None
+            resolved = cand.resolve()
+            if resolved != root_resolved / name:
+                return None
+            return resolved
+        folder, leaf = Path(name).parts
+        folder_path = root / folder
+        if control.is_reparse_or_symlink(folder_path):
+            return None
+        folder_resolved = folder_path.resolve()
+        if folder_resolved != root_resolved / folder:
+            return None
+        cand = folder_path / leaf
+        if control.is_reparse_or_symlink(cand):
+            return None
+        resolved = cand.resolve()
+        if resolved != folder_resolved / leaf:
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def is_safe_staged_artifact_path(out: Path | str, revision, candidate_path, expected_key: str) -> Path | None:
+    """Validate that a pending files previous/next path stays inside inputs/segment-<rev>/ without symlinks."""
+    if not is_safe_pending_artifact_key(expected_key):
+        return None
+    if not isinstance(candidate_path, str) or not candidate_path or "\x00" in candidate_path:
+        return None
+    staged_dir = control.safe_staged_dir(out, revision)
+    if staged_dir is None:
+        return None
+    cand = Path(candidate_path)
+    expected_suffix = Path(expected_key).suffix.lower()
+    if cand.suffix.lower() != expected_suffix or cand.name.startswith("."):
+        return None
+    if control.is_reparse_or_symlink(cand) or control.is_reparse_or_symlink(cand.parent):
+        return None
+    try:
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(staged_dir):
+            return None
+        if resolved.parent == staged_dir:
+            return resolved
+        if resolved.parent in (staged_dir / "clips", staged_dir / "prompts"):
+            sub_raw = staged_dir / resolved.parent.name
+            if control.is_reparse_or_symlink(sub_raw):
+                return None
+            return resolved
+    except OSError:
+        return None
+    return None
 
 
 def artifact_context(out):
@@ -139,14 +235,31 @@ def artifact_context(out):
     pending, _ = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
     if isinstance(pending, dict) and 'files' in pending:
         raw_files = pending.get('files')
+        pending = dict(pending)
         if isinstance(raw_files, dict):
-            pending = dict(pending)
-            pending['files'] = {
-                k: v for k, v in raw_files.items()
-                if is_safe_pending_artifact_key(k) and isinstance(v, dict)
-            }
+            revision = pending.get('revision')
+            sanitized = {}
+            for k, v in raw_files.items():
+                if not is_safe_pending_artifact_key(k) or not isinstance(v, dict):
+                    continue
+                entry = {}
+                invalid_target = False
+                for field in ('previous', 'next'):
+                    raw_val = v.get(field)
+                    if raw_val is None:
+                        entry[field] = None
+                    else:
+                        safe_val = is_safe_staged_artifact_path(out, revision, raw_val, k)
+                        if safe_val is None:
+                            entry[field] = None
+                            invalid_target = True
+                        else:
+                            entry[field] = str(safe_val)
+                if invalid_target:
+                    entry['_invalid_target'] = True
+                sanitized[k] = entry
+            pending['files'] = sanitized
         else:
-            pending = dict(pending)
             pending['files'] = {}
     publication_current = True
     if pending.get('publishing'):
@@ -555,7 +668,9 @@ def file_version(path, out, context):
 
 
 def visible_file(out, name, context, version=None):
-    target = out / name
+    safe_target = is_safe_output_artifact_path(out, name)
+    if safe_target is None:
+        return None
     pending = context['pending']
     raw_files = pending.get('files') if isinstance(pending, dict) else None
     if raw_files is not None and not isinstance(raw_files, dict):
@@ -568,13 +683,23 @@ def visible_file(out, name, context, version=None):
             entry = None
         else:
             entry = raw_entry
-    source = target
+    revision = pending.get('revision') if isinstance(pending, dict) else None
+    source = safe_target
     if entry and pending.get('publishing') and context['publication_current']:
-        selected = entry.get('next') if pending.get('applied') else entry.get('previous')
-        if selected is not None and not isinstance(selected, str):
+        if entry.get('_invalid_target'):
             context['state_unreadable'] = True
-            selected = None
-        source = Path(selected) if selected else target
+            return None
+        selected = entry.get('next') if pending.get('applied') else entry.get('previous')
+        if selected is not None:
+            safe_sel = is_safe_staged_artifact_path(out, revision, selected, name)
+            if safe_sel is None:
+                context['state_unreadable'] = True
+                return None
+            source = safe_sel
+        elif not pending.get('applied'):
+            return None
+        else:
+            source = safe_target
     if entry and pending.get('publishing') and not pending.get('applied') and not entry.get('previous'):
         return None
     def matches(path):
@@ -590,8 +715,9 @@ def visible_file(out, name, context, version=None):
     if version is not None and entry:
         for saved in ('previous', 'next'):
             saved_val = entry.get(saved)
-            if isinstance(saved_val, str) and saved_val and matches(Path(saved_val)):
-                return Path(saved_val)
+            safe_saved = is_safe_staged_artifact_path(out, revision, saved_val, name) if saved_val is not None else None
+            if safe_saved is not None and matches(safe_saved):
+                return safe_saved
     return None
 
 

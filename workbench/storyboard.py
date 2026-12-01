@@ -13,12 +13,12 @@ from .jobs import write_json
 
 
 def read_json(path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        if path.is_symlink():
-            raise
+    parsed, bad = control.safe_read_json(path, require_dict=False)
+    if bad:
+        raise OSError(f"Unreadable JSON file: {path}")
+    if parsed is None:
         return default
+    return parsed
 
 
 def read_json_safe(path, default, *, reader=None):

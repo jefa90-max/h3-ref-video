@@ -351,45 +351,7 @@ def _finalize_finite_sum(total: float, digits: int) -> tuple[float, bool]:
 
 def _safe_read_json_dict(path: Path) -> tuple[dict | None, bool]:
     """Return (parsed_dict_or_None_if_missing, unreadable_flag); fail closed on EACCES/ELOOP/FIFO/oversized/bad UTF-8."""
-    import stat as stat_mod
-
-    if control.is_reparse_or_symlink(path):
-        return None, True
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    max_json_bytes = 10 * 1024 * 1024
-    fd = -1
-    try:
-        fd = os.open(str(path), flags)
-    except FileNotFoundError:
-        return None, False
-    except OSError:
-        return None, True
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            st = os.fstat(handle.fileno())
-            if not stat_mod.S_ISREG(st.st_mode) or st.st_size > max_json_bytes:
-                return None, True
-            raw_bytes = handle.read(max_json_bytes + 1)
-            if len(raw_bytes) > max_json_bytes:
-                return None, True
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError):
-        return None, True
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    if not isinstance(parsed, dict):
-        return None, True
-    return parsed, False
+    return control.safe_read_json(path, require_dict=True)
 
 
 def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
@@ -966,30 +928,62 @@ class Jobs:
         result = []
         from . import segments
         context = context or segments.read_context({"output_dir": str(out)})
+        if control.is_reparse_or_symlink(out):
+            context["state_unreadable"] = True
+            return []
+        try:
+            out_resolved = out.resolve()
+        except OSError:
+            context["state_unreadable"] = True
+            return []
         # Deliberately exclude internal state / input copies and arbitrary files in the output folder.
-        files = [out / name for name in ("film.mp4", "clip.mp4", "report.md", "plan.json", "prompt.h3.txt")]
+        files = []
+        for root_name in ("film.mp4", "clip.mp4", "report.md", "plan.json", "prompt.h3.txt"):
+            if segments.is_safe_output_artifact_path(out, root_name) is not None:
+                files.append(out / root_name)
         for folder in ("frames", "clips", "prompts"):
             folder_path = out / folder
-            if folder_path.is_dir():
-                files.extend(sorted(p for p in folder_path.glob("*") if not p.name.startswith(".")))
+            if control.is_reparse_or_symlink(folder_path):
+                context["state_unreadable"] = True
+                continue
+            if not folder_path.is_dir():
+                continue
+            try:
+                if folder_path.resolve() != out_resolved / folder:
+                    context["state_unreadable"] = True
+                    continue
+            except OSError:
+                context["state_unreadable"] = True
+                continue
+            for p in sorted(folder_path.glob("*")):
+                if p.name.startswith("."):
+                    continue
+                if control.is_reparse_or_symlink(p):
+                    context["state_unreadable"] = True
+                    continue
+                rel_name = f"{folder}/{p.name}"
+                if segments.is_safe_output_artifact_path(out, rel_name) is not None:
+                    files.append(p)
         raw_pending_files = context["pending"].get("files") if isinstance(context.get("pending"), dict) else None
+        pending_rev = context["pending"].get("revision") if isinstance(context.get("pending"), dict) else None
         if isinstance(raw_pending_files, dict):
-            out_resolved = out.resolve()
-            for name in raw_pending_files:
+            for name, raw_entry in raw_pending_files.items():
                 if not segments.is_safe_pending_artifact_key(name):
                     context["state_unreadable"] = True
                     continue
-                cand = out / name
-                if control.is_reparse_or_symlink(cand):
+                if segments.is_safe_output_artifact_path(out, name) is None:
                     context["state_unreadable"] = True
                     continue
-                try:
-                    if not cand.resolve().is_relative_to(out_resolved):
+                if isinstance(raw_entry, dict):
+                    bad_ref = False
+                    for field in ("previous", "next"):
+                        val = raw_entry.get(field)
+                        if val is not None and segments.is_safe_staged_artifact_path(out, pending_rev, val, name) is None:
+                            bad_ref = True
+                    if bad_ref:
                         context["state_unreadable"] = True
                         continue
-                except OSError:
-                    context["state_unreadable"] = True
-                    continue
+                cand = out / name
                 if cand not in files:
                     files.append(cand)
         elif raw_pending_files is not None:
@@ -1240,10 +1234,8 @@ class Jobs:
         else:
             result["logs"] = None
         report = next((a for a in artifacts if a["name"] == "report.md"), None)
-        try:
-            result["report"] = self.redact(Path(report["path"]).read_text(encoding="utf-8", errors="replace")) if report else ""
-        except (FileNotFoundError, OSError):
-            result["report"] = ""
+        safe_report = segments.is_safe_output_artifact_path(out, "report.md") if report else None
+        result["report"] = self.redact(control.safe_read_text_bounded(safe_report)) if safe_report else ""
         result["artifacts"] = artifacts
         frames_done = sum(a["name"].startswith("frames/") for a in artifacts)
         clips_done = sum(a["name"].startswith("clips/") and a["kind"] == "video" for a in artifacts)
@@ -2590,8 +2582,6 @@ class Jobs:
                     and not record.get("demo")
                     and record.get("has_unsettled_tasks")
                     and not (out_dir / "state.json").exists()
-                    and not (out_dir / "inputs" / "frame-edit.json").exists()
-                    and not (out_dir / "inputs" / "segment-edit.json").exists()
                 ):
                     unreadable = True
                     blocking.append({

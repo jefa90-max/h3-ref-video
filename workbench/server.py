@@ -61,8 +61,73 @@ _MACOS_BLOCKED_SUFFIXES = frozenset({
 })
 
 
+_WINDOWS_LOCAL_VERBATIM_DRIVE_RE = re.compile(r"^(?:\\\\\?|\\\?\?)\\([A-Za-z]:)(?:\\(.*))?$")
+_WINDOWS_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WINDOWS_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+
 def _is_windows() -> bool:
     return os.name == "nt"
+
+
+def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path | None:
+    """Return local target Path if safe, or None for UNC, device namespaces, or empty targets."""
+    if not isinstance(raw_target, str) or not raw_target:
+        return None
+    norm = raw_target.replace("/", "\\")
+    local_verbatim = _WINDOWS_LOCAL_VERBATIM_DRIVE_RE.match(norm)
+    if local_verbatim:
+        drive, rest = local_verbatim.group(1), local_verbatim.group(2) or ""
+        return Path(f"{drive}\\{rest}")
+    if norm.startswith("\\\\") or norm.upper().startswith("\\??\\"):
+        return None
+    if _WINDOWS_DRIVE_REL_RE.match(raw_target):
+        return None
+    if _WINDOWS_DRIVE_ABS_RE.match(raw_target) or Path(raw_target).is_absolute():
+        candidate = Path(raw_target)
+    else:
+        candidate = Path(os.path.normpath(str(link_path.parent / raw_target)))
+    if str(candidate).replace("/", "\\").startswith("\\\\"):
+        return None
+    return candidate
+
+
+def _has_unsafe_windows_reparse_ancestor(raw_out: Path, max_hops: int = 16) -> bool:
+    """Iteratively check Windows ancestor junctions/symlinks for UNC, device targets, cycles, or depth overflow."""
+    cur = raw_out
+    visited: set[str] = {str(cur).lower()}
+    hops = 0
+    while True:
+        rewritten = False
+        for ancestor in reversed(cur.parents):
+            if not ancestor.name:
+                continue
+            if not control.is_reparse_or_symlink(ancestor):
+                continue
+            hops += 1
+            if hops > max_hops:
+                return True
+            try:
+                raw_target = os.readlink(ancestor)
+            except OSError:
+                return True
+            target_path = _parse_safe_windows_reparse_target(raw_target, ancestor)
+            if target_path is None:
+                return True
+            try:
+                tail = cur.relative_to(ancestor)
+            except ValueError:
+                return True
+            next_cur = target_path / tail if str(tail) not in ("", ".") else target_path
+            key = str(next_cur).lower()
+            if key in visited:
+                return True
+            visited.add(key)
+            cur = next_cur
+            rewritten = True
+            break
+        if not rewritten:
+            return False
 
 
 def create_app(storage=None, env_path=None):
@@ -1137,28 +1202,15 @@ def create_app(storage=None, env_path=None):
                 context={"path": raw_str},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        if is_win:
-            for ancestor in reversed(raw_out.parents):
-                if not ancestor.name:
-                    continue
-                if control.is_reparse_or_symlink(ancestor):
-                    try:
-                        target_str = os.readlink(ancestor).replace("/", "\\")
-                    except OSError:
-                        target_str = "\\\\"
-                    if (
-                        target_str.startswith("\\\\")
-                        or target_str.upper().startswith("\\??\\UNC\\")
-                        or target_str.upper().startswith("\\\\?\\UNC\\")
-                    ):
-                        return job_problem(
-                            "open_folder_unsafe_target",
-                            message("open_folder_unsafe_target", lang, path=raw_str),
-                            400,
-                            fix=message("open_folder_manual_fix", lang, path=raw_str),
-                            context={"path": raw_str},
-                            recovery={"action": "ask_human", "side_effects": "none"},
-                        )
+        if is_win and _has_unsafe_windows_reparse_ancestor(raw_out):
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=raw_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=raw_str),
+                context={"path": raw_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
         if control.is_reparse_or_symlink(raw_out):
             return job_problem(
                 "open_folder_unsafe_target",
@@ -1563,12 +1615,8 @@ def create_app(storage=None, env_path=None):
     @app.get("/api/jobs/<identifier>/files/<path:name>")
     def artifact(identifier, name):
         from . import segments
-        parts = Path(name).parts
         kind = ARTIFACT_TYPES.get(Path(name).suffix.lower())
-        whitelisted = bool(kind and (
-            name in ("film.mp4", "clip.mp4", "report.md", "plan.json", "prompt.h3.txt")
-            or (len(parts) == 2 and parts[0] in ("frames", "clips", "prompts") and parts[1] not in ("", ".", ".."))
-        ))
+        whitelisted = bool(kind and segments.is_safe_artifact_name(name))
         # The worker is a separate process. Pin an opened file, then validate that
         # descriptor; a path/version check alone races with atomic replacement.
         for _ in range(2):
@@ -1584,14 +1632,34 @@ def create_app(storage=None, env_path=None):
                 and name in raw_pending_files
             )
             source = segments.visible_file(out, name, context, request.args.get('v')) if whitelisted or mapped else None
-            if not source:
+            if not source or control.is_reparse_or_symlink(source):
                 break
+            open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = -1
             try:
-                stream = source.open('rb')
+                fd = os.open(str(source), open_flags)
+                file_stat = os.fstat(fd)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    os.close(fd)
+                    fd = -1
+                    break
+                stream = os.fdopen(fd, 'rb')
+                fd = -1
             except FileNotFoundError:
                 continue  # Publication removed/replaced this path; resolve once more.
-            stat = os.fstat(stream.fileno())
-            token = f'{stat.st_mtime_ns}:{stat.st_size}'
+            except OSError:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                break
+            token = f'{file_stat.st_mtime_ns}:{file_stat.st_size}'
             expected = request.args.get('v') or segments.file_version(source, out, context)
             if expected and ((expected != token) if ':' in expected else (expected != token.split(':')[0])):
                 stream.close()
@@ -1603,10 +1671,10 @@ def create_app(storage=None, env_path=None):
                     return app.response_class(content, mimetype='text/plain')
                 response = send_file(stream, download_name=Path(name).name, conditional=False,
                                      as_attachment=request.args.get('download') == '1')
-                response.content_length = stat.st_size
-                response.last_modified = stat.st_mtime
+                response.content_length = file_stat.st_size
+                response.last_modified = file_stat.st_mtime
                 response.set_etag(token)
-                response.make_conditional(request.environ, accept_ranges=True, complete_length=stat.st_size)
+                response.make_conditional(request.environ, accept_ranges=True, complete_length=file_stat.st_size)
                 response.call_on_close(stream.close)
                 return response
             except BaseException:

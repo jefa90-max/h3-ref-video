@@ -183,6 +183,86 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
+def safe_read_json(
+    path: Path | str,
+    *,
+    max_bytes: int = 10 * 1024 * 1024,
+    require_dict: bool = True,
+):
+    """Safely read a regular JSON file without following symlinks/junctions or blocking on FIFOs.
+
+    Returns (parsed_or_None_if_missing, unreadable_flag).
+    """
+    target = Path(path)
+    if is_reparse_or_symlink(target):
+        return None, True
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return None, True
+            raw_bytes = handle.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                return None, True
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError):
+        return None, True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if require_dict and not isinstance(parsed, dict):
+        return None, True
+    return parsed, False
+
+
+def safe_read_text_bounded(path: Path | str, *, max_bytes: int = 2 * 1024 * 1024) -> str:
+    """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
+    target = Path(path)
+    if is_reparse_or_symlink(target):
+        return ""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(str(target), flags)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return ""
+            raw_bytes = handle.read(max_bytes)
+        return raw_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
     """Resolve a direct child of <out_dir>/inputs without traversal, symlinks, or NTFS junctions."""
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):

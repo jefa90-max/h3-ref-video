@@ -1618,54 +1618,49 @@ def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False)
         if locked is not None:
             return locked
     pending_path = job_dir / "inputs" / "segment-edit.json"
-    if pending_path.exists():
-        try:
-            pending = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+    safe_pending = control.safe_inputs_child(job_dir, "segment-edit.json")
+    if safe_pending is None:
+        return pending_path
+    pending, pending_bad = control.safe_read_json(safe_pending, require_dict=True)
+    if pending_bad:
+        return pending_path
+    if pending and not pending.get("applied"):
+        if pending.get("publishing") or pending.get("generated"):
             return pending_path
-        if not isinstance(pending, dict):
+        revision = pending.get("revision")
+        number = pending.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
             return pending_path
-        if pending and not pending.get("applied"):
-            if pending.get("publishing") or pending.get("generated"):
+        staged_file = control.safe_staged_state_path(job_dir, revision)
+        if staged_file is None:
+            return pending_path
+        staged, staged_bad = control.safe_read_json(staged_file, require_dict=True)
+        if staged_bad:
+            return pending_path
+        if staged is not None:
+            staged_segs = staged.get("segs")
+            if staged_segs is not None and not isinstance(staged_segs, dict):
                 return pending_path
-            revision = pending.get("revision")
-            number = pending.get("number")
-            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            staged_rec = (staged_segs or {}).get(str(number - 1))
+            if staged_rec is not None and not isinstance(staged_rec, dict):
                 return pending_path
-            staged_file = control.safe_staged_state_path(job_dir, revision)
-            if staged_file is None:
+            rec_dict = staged_rec or {}
+            if _segment_task_unresolved(rec_dict):
                 return pending_path
-            if staged_file.is_file():
-                try:
-                    staged = json.loads(staged_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    return pending_path
-                if not isinstance(staged, dict):
-                    return pending_path
-                staged_segs = staged.get("segs")
-                if staged_segs is not None and not isinstance(staged_segs, dict):
-                    return pending_path
-                staged_rec = (staged_segs or {}).get(str(number - 1))
-                if staged_rec is not None and not isinstance(staged_rec, dict):
-                    return pending_path
-                rec_dict = staged_rec or {}
-                if _segment_task_unresolved(rec_dict):
-                    return pending_path
-                if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or rec_dict.get("cny") is not None):
-                    return pending_path
+            if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or rec_dict.get("cny") is not None):
+                return pending_path
     frame_pending_path = job_dir / "inputs" / "frame-edit.json"
-    if frame_pending_path.exists():
-        try:
-            frame_pending = json.loads(frame_pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+    safe_frame_pending = control.safe_inputs_child(job_dir, "frame-edit.json")
+    if safe_frame_pending is None:
+        return frame_pending_path
+    frame_pending, frame_bad = control.safe_read_json(safe_frame_pending, require_dict=True)
+    if frame_bad:
+        return frame_pending_path
+    if frame_pending and not frame_pending.get("applied"):
+        if (frame_pending.get("downloaded")
+                or (frame_pending.get("submission_unknown") and not frame_pending.get("task"))
+                or (frame_pending.get("task") and not frame_pending.get("task_failed") and not frame_pending.get("moderation_error"))):
             return frame_pending_path
-        if not isinstance(frame_pending, dict):
-            return frame_pending_path
-        if frame_pending and not frame_pending.get("applied"):
-            if (frame_pending.get("downloaded")
-                    or (frame_pending.get("submission_unknown") and not frame_pending.get("task"))
-                    or (frame_pending.get("task") and not frame_pending.get("task_failed") and not frame_pending.get("moderation_error"))):
-                return frame_pending_path
     return None
 
 
