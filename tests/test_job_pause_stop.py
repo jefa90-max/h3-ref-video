@@ -7518,6 +7518,27 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 }
                 wb_inputs.validate(payload_big, root)
 
+            # Symlinked output_dir (absolute, trailing slash, and relative intermediate symlink) must not read external state.json.
+            sym_out = root / "sym_out_dir"
+            os.symlink(outside, sym_out)
+            for cand_dir in (str(sym_out), str(sym_out) + os.sep, "sym_out_dir"):
+                payload_sym = {
+                    "kind": "film", "demo": False, "frames": "shot",
+                    "output_dir": cand_dir, "film": _sample_film(root, shots=1),
+                }
+                self.assertEqual(wb_inputs.validate(payload_sym, root)["kind"], "film")
+
+            nested_ext = outside / "nested"
+            nested_ext.mkdir()
+            (nested_ext / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"character_reference_paths": many_refs}},
+            }), encoding="utf-8")
+            payload_nested = {
+                "kind": "film", "demo": False, "frames": "shot",
+                "output_dir": "sym_out_dir/nested", "film": _sample_film(root, shots=1),
+            }
+            self.assertEqual(wb_inputs.validate(payload_nested, root)["kind"], "film")
+
     # Value: protects=drain_only preflight in segments.py and inputs.py tolerates invalid non-key COMFYUI vars and malformed env COMFYUI_URL when saved URLs exist; fails_when=segments.preflight skips drain_video_env or inputs.preflight rejects malformed env COMFYUI_URL during mixed drain_only; why_new=existing drain tests covered single-saved-url happy path but not empty/needs_pool segment drain or mixed-pool malformed COMFYUI_URL; seam=none; no_claim=offline preflight validation only
     def test_drain_only_preflight_tolerates_invalid_comfy_preset_and_malformed_env_url(self):
         from workbench import inputs as wb_inputs, segments as seg_mod
