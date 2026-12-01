@@ -127,18 +127,18 @@ class ControlModuleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             job_dir = Path(tmp)
             _write_control(job_dir, "pause", "op-retry")
-            real_read = Path.read_text
+            real_open = os.open
             calls = {"n": 0}
 
-            def flaky_read(self_path, *args, **kwargs):
-                if self_path.name == "control.json":
+            def flaky_open(path_str, *args, **kwargs):
+                if Path(path_str).name == "control.json":
                     calls["n"] += 1
                     if calls["n"] < 3:
                         raise PermissionError("locked by writer")
-                return real_read(self_path, *args, **kwargs)
+                return real_open(path_str, *args, **kwargs)
 
             with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-retry"}):
-                with mock.patch.object(Path, "read_text", flaky_read), mock.patch.object(control.time, "sleep"):
+                with mock.patch("h3ref.control.os.open", side_effect=flaky_open), mock.patch.object(control.time, "sleep"):
                     self.assertTrue(control.should_pause(job_dir))
             self.assertEqual(calls["n"], 3)
 
