@@ -7562,8 +7562,9 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 seg_mod.preflight(seg_req, bad_url_env)
             self.assertEqual(cm.exception.key, "keys")
 
-            # 2. inputs.preflight(drain_only=True) with mixed saved_urls + needs_pool=True and malformed env COMFYUI_URL
-            #    must fall back to drain_video_env(env, comfyui_urls=saved_urls) instead of raising invalid COMFYUI_URL.
+            # 2. inputs.preflight(drain_only=True) with mixed saved_urls + needs_pool=True:
+            #    valid env COMFYUI_URL + broken COMFYUI_PRESET passes via drain_video_env,
+            #    while malformed env COMFYUI_URL still rejects with InputError because needs_pool requires a valid pool URL.
             mix_out = root / "mix_drain"
             (mix_out / "inputs").mkdir(parents=True)
             two_seg_script = _sample_film(root, shots=6)
@@ -7579,7 +7580,9 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 "output_dir": str(mix_out), "operation": "pipeline",
                 "drain_only": True, "film": two_seg_script,
             }
-            wb_inputs.preflight(mix_req, bad_url_env)
+            wb_inputs.preflight(mix_req, bad_preset_env)
+            with self.assertRaises(InputError):
+                wb_inputs.preflight(mix_req, bad_url_env)
 
     # Value: protects=Flask @app.errorhandler routes for DeleteIOError and ControlWriteError return 500 RFC 9457 application/problem+json with side_effects and correlation instance; fails_when=error handlers regress status, media type, code, or side_effects propagation; why_new=existing tests called Jobs.delete/pause directly without Flask HTTP errorhandler round-trip; seam=none; no_claim=Flask test_client mock injection only
     def test_http_delete_io_and_control_write_errors_return_rfc9457(self):
