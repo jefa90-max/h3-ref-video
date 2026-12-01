@@ -36,7 +36,7 @@ def plan(request, check_images=True, *, records=None):
     source = out / "inputs" / ("demo-film.json" if request["demo"] else "film.json")
     try:
         script = film.load(source, check_images=check_images, normalized_times=True)
-    except (SystemExit, film.FilmValidationError) as exc:
+    except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     segments = film.plan(script["shots"])
     resolve_cache: dict[str, str] = {}
@@ -81,7 +81,9 @@ def frame_records(request):
     path = out / "inputs" / "demo-frames.json" if request["demo"] else out / "state.json"
     raw, _ = read_json_safe(path, {"frames": {}})
     frames_map = raw.get("frames") if isinstance(raw, dict) else {}
-    return frames_map if isinstance(frames_map, dict) else {}
+    if not isinstance(frames_map, dict):
+        return {}
+    return {k: v for k, v in frames_map.items() if isinstance(v, dict)}
 
 
 def character_references(request, identifier):
@@ -89,7 +91,7 @@ def character_references(request, identifier):
     source = inputs / "demo-film.json" if request["demo"] and (inputs / "demo-film.json").exists() else inputs / "film.json"
     try:
         script = film.load(source, check_images=False, normalized_times=True)
-    except (SystemExit, film.FilmValidationError) as exc:
+    except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     references = []
     groups = film.group_cast_by_picture(script.get("cast") or [], script.get("cast") or [])
@@ -174,9 +176,12 @@ def review_state(out):
     dirty = saved.get("dirty_segments")
     if not isinstance(dirty, list):
         saved = {**saved, "dirty_segments": []}
+    else:
+        saved = {**saved, "dirty_segments": [x for x in dirty if isinstance(x, int) and not isinstance(x, bool)]}
     request, _ = read_json_safe(out / "inputs" / "request.json", {})
     if request.get("operation") == "pipeline" and request.get("reset_applied"):
-        applied = set(request.get("redo") or [])
+        raw_redo = request.get("redo")
+        applied = {x for x in raw_redo if isinstance(x, int) and not isinstance(x, bool)} if isinstance(raw_redo, list) else set()
         saved["dirty_segments"] = [number for number in saved.get("dirty_segments", []) if number not in applied]
     return saved
 

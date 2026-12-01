@@ -60,7 +60,7 @@ def verify_image(path):
         raise InputError("image", path=str(path)) from exc
 
 
-def validate(payload, root, *, normalized_times=False):
+def validate(payload, root, *, normalized_times=False, allow_missing_images=None):
     if not isinstance(payload, dict):
         invalid("request", payload, "object")
     job = copy.deepcopy(payload)
@@ -75,7 +75,8 @@ def validate(payload, root, *, normalized_times=False):
         "operation",
         ("pipeline", "frames", "frame", "segment", "assemble", "rewrite_segment", "rewrite_prompts"),
     )
-    skip_images = bool(job["demo"] or job.get("drain_only"))
+    drain_skip = job.get("drain_only") if allow_missing_images is None else allow_missing_images
+    skip_images = bool(job["demo"] or drain_skip)
     if job["kind"] == "one":
         choice(job["operation"], "operation", ("pipeline",))
         job["prompt"] = text(job.get("prompt"), "prompt")

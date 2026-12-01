@@ -1,6 +1,7 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
 import json
+import re
 import shutil
 import sys
 import threading
@@ -13,6 +14,16 @@ from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .jobs import write_json
 from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
+
+_REVISION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _valid_segment_number(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _valid_revision(value):
+    return isinstance(value, str) and bool(_REVISION_RE.fullmatch(value))
 
 
 def _read_json_safe(path, default):
@@ -53,8 +64,11 @@ def read_context(request):
     prompt_rewrite = raw_prompt_rw if isinstance(raw_prompt_rw, dict) else {}
     unreadable = unreadable or bool(rw_bad)
     records = {k: v for k, v in (state.get('segs') or {}).items() if isinstance(v, dict)}
-    pending_num = pending.get('number') if isinstance(pending.get('number'), int) and not isinstance(pending.get('number'), bool) else 0
-    current = records.get(str(pending_num - 1), {})
+    pending_num = pending.get('number') if _valid_segment_number(pending.get('number')) else 0
+    if pending and not pending.get('applied'):
+        if not pending_num or not _valid_revision(pending.get('revision')):
+            unreadable = True
+    current = records.get(str(pending_num - 1), {}) if pending_num >= 1 else {}
     if pending.get('applied'):
         publication_current = bool(pending.get('active') and current.get('revision') == pending.get('revision'))
     else:
@@ -75,7 +89,8 @@ def artifact_context(out):
     if pending.get('publishing'):
         state, _ = _read_json_safe(out / 'state.json', {'frames': {}, 'segs': {}})
         segs = state.get('segs') if isinstance(state.get('segs'), dict) else {}
-        current = segs.get(str(pending.get('number', 0) - 1), {})
+        pending_num = pending.get('number') if _valid_segment_number(pending.get('number')) else 0
+        current = segs.get(str(pending_num - 1), {}) if pending_num >= 1 else {}
         if not isinstance(current, dict):
             current = {}
         if pending.get('applied'):
@@ -626,7 +641,15 @@ def automatic_inputs(request, number, context):
             context['planned'] = film.plan(request['film']['shots'])
         planned = context['planned']
         segment = planned[number - 1]
-        records = context['state'].get('frames', {})
+        raw_frames = context['state'].get('frames')
+        if isinstance(raw_frames, dict):
+            records = {k: v for k, v in raw_frames.items() if isinstance(v, dict)}
+            if len(records) != len(raw_frames):
+                context['state_unreadable'] = True
+        else:
+            records = {}
+            if raw_frames is not None:
+                context['state_unreadable'] = True
         if 'compositions' not in context and not records:
             context['compositions'] = {}
         if 'compositions' not in context:
@@ -652,11 +675,30 @@ def automatic_inputs(request, number, context):
 
 def attempt_record(request, context, number):
     pending = context['pending']
-    if pending.get('number') != number or pending.get('applied'):
+    if not _valid_segment_number(number):
+        return {}, {}
+    pending_num = pending.get('number')
+    if not _valid_segment_number(pending_num) or pending_num != number or pending.get('applied'):
+        if pending and not pending.get('applied') and not _valid_segment_number(pending_num):
+            context['state_unreadable'] = True
+        return {}, {}
+    revision = pending.get('revision')
+    if not _valid_revision(revision):
+        context['state_unreadable'] = True
+        return {}, {}
+    inputs_dir = (Path(request['output_dir']) / 'inputs').resolve()
+    staged_dir = inputs_dir / f"segment-{revision}"
+    try:
+        resolved_staged = staged_dir.resolve()
+        if resolved_staged.parent != inputs_dir or staged_dir.is_symlink():
+            context['state_unreadable'] = True
+            return {}, {}
+    except OSError:
+        context['state_unreadable'] = True
         return {}, {}
     active = context['records'].get(str(number - 1), {})
     if 'staged' not in context:
-        path = Path(request['output_dir']) / 'inputs' / f"segment-{pending['revision']}" / 'state.json'
+        path = resolved_staged / 'state.json'
         staged_doc, staged_bad = _read_json_safe(path, {})
         raw_segs = staged_doc.get('segs') if isinstance(staged_doc, dict) else None
         if staged_bad or (raw_segs is not None and not isinstance(raw_segs, dict)):

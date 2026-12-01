@@ -395,13 +395,16 @@ def reference_version(paths, *, metadata=None) -> str:
 def frame_reference_versions(film: dict, segs: list[dict], records: dict, *, resolve_cache: dict[str, str] | None = None) -> dict[str, str]:
     metadata = {}
     cache = {} if resolve_cache is None else resolve_cache
-    return {_frame_key(s['idx'], j): reference_version(frame_reference_paths(film, shot, records.get(_frame_key(s['idx'], j), {}), resolve_cache=cache), metadata=metadata)
+    return {_frame_key(s['idx'], j): reference_version(
+                frame_reference_paths(film, shot, records.get(_frame_key(s['idx'], j)) if isinstance(records.get(_frame_key(s['idx'], j)), dict) else {}, resolve_cache=cache),
+                metadata=metadata)
             for s in segs for j, shot in enumerate(s['shots'])}
 
 
 def saved_compositions(records: dict, *, reference_versions: dict[str, str]) -> dict[str, dict]:
     return {key: rec['composition'] for key, rec in records.items()
-            if staging.is_structured(rec.get('composition'))
+            if isinstance(rec, dict)
+            and staging.is_structured(rec.get('composition'))
             and isinstance(rec.get('prompt'), str) and rec['prompt'].strip()
             and rec.get('composition_prompt') == rec['prompt']
             and rec.get('composition_reference_version')

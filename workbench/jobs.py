@@ -28,6 +28,10 @@ RESUMABLE_STATUSES = ("failed", "interrupted", "paused", "stopped")
 SETTLED_STATUSES = ("succeeded", "failed", "interrupted", "paused", "stopped")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SUMMARY_CACHE_TTL_SEC = 10.0
+_INTERNAL_REQUEST_KEYS = (
+    "redo", "reset_applied", "resume_frame_tasks", "drain_only", "drain_no_assemble",
+    "_restore_operation", "_reconciled_segs", "_segment_preparation",
+)
 
 ARTIFACT_TYPES = {".mp4": "video", ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
                   ".md": "report", ".txt": "file", ".json": "file"}
@@ -1071,10 +1075,11 @@ class Jobs:
 
         from .storyboard import frame_edit_task_pending
         unroutable_seg_op = False
-        if op in ("assemble", "rewrite_segment", "rewrite_prompts"):
-            raw_p = context.get("pending") if isinstance(context, dict) else None
-            if isinstance(raw_p, dict) and raw_p and not raw_p.get("applied"):
-                from . import segments as seg_mod
+        seg_edit_retrievable = False
+        raw_p = context.get("pending") if isinstance(context, dict) else None
+        if isinstance(raw_p, dict) and raw_p and not raw_p.get("applied"):
+            from . import segments as seg_mod
+            if op in ("assemble", "rewrite_segment", "rewrite_prompts"):
                 p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, raw_p.get("number", 0))
                 if p_seg and (
                     p_seg.get("publishing")
@@ -1085,7 +1090,32 @@ class Jobs:
                     or p_staged.get("cny") is not None
                 ):
                     unroutable_seg_op = True
-        if op == "frame" and frame_edit_task_pending(active_frame) and not has_unknown_frame and not result.get("state_unreadable"):
+            elif op == "segment":
+                seg_num = (saved or {}).get("segment")
+                if isinstance(seg_num, int) and not isinstance(seg_num, bool) and seg_num >= 1:
+                    p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, seg_num)
+                    seg_edit_retrievable = bool(
+                        p_seg
+                        and not (p_staged.get("submission_unknown") and not p_staged.get("task"))
+                        and (
+                            seg_mod.task_unresolved(p_staged)
+                            or p_seg.get("publishing")
+                            or p_seg.get("generated")
+                            or p_staged.get("file")
+                            or p_staged.get("cny") is not None
+                        )
+                    )
+        if (
+            op == "frame"
+            and active_frame
+            and not active_frame.get("applied")
+            and (frame_edit_task_pending(active_frame) or active_frame.get("downloaded"))
+            and not has_unknown_frame
+            and not result.get("state_unreadable")
+            and record["status"] in SETTLED_STATUSES
+        ):
+            return "retrieve_only", blocking_target
+        if op == "segment" and seg_edit_retrievable and not result.get("state_unreadable") and record["status"] in SETTLED_STATUSES:
             return "retrieve_only", blocking_target
         if result.get("can_resume_frames") and result.get("can_resume_video") is not False:
             if has_inflight_frame and not has_unsubmitted_frame and not has_unknown_frame:
@@ -1097,9 +1127,9 @@ class Jobs:
             and not unroutable_seg_op
             and not (op == "frame" and (has_unknown_frame or active_frame.get("downloaded")))
             and not result.get("state_unreadable")
-            and (result.get("can_resume_pipeline") or record["status"] in RESUMABLE_STATUSES)
+            and (result.get("can_resume_pipeline") or record["status"] in SETTLED_STATUSES)
         ):
-            if has_blocking_seg or not has_unsubmitted_seg:
+            if has_blocking_seg or not has_unsubmitted_seg or (record["status"] == "succeeded" and not result.get("can_resume_pipeline")):
                 return "retrieve_only", blocking_target
         if (result.get("can_resume_pipeline") or (record["status"] in RESUMABLE_STATUSES and not result.get("can_continue") and not (result.get("can_assemble") and result.get("pending_assembly")))) and result.get("can_resume_video") is not False:
             if op == "frame" and active_frame and not active_frame.get("applied"):
@@ -1211,19 +1241,49 @@ class Jobs:
             ):
                 saved = {**saved, "operation": "frame"}
             result["title"] = record.get("title") or _extract_job_title(saved, out)
-            result["character_references"] = character_references(saved, identifier)
-            safe_frame_records = context["state"].get("frames") if isinstance(context["state"].get("frames"), dict) else {}
-            result["storyboard"] = view(saved, artifacts, can_edit_frames(saved, record["status"]), identifier,
-                                        failed_only=record["status"] != "succeeded" and saved.get("operation") in ("frames", "frame"),
-                                        records=None if saved.get("demo") else safe_frame_records)
-            for frame in result["storyboard"]:
-                if frame.get("error"):
-                    frame["error"] = self.redact(str(frame["error"]))
-            result["review"] = review_status(saved, result["storyboard"])
+            if saved.get("operation") == "pipeline" and saved.get("reset_applied"):
+                raw_redo = saved.get("redo")
+                if raw_redo is not None and (
+                    not isinstance(raw_redo, list)
+                    or any(not isinstance(x, int) or isinstance(x, bool) for x in raw_redo)
+                ):
+                    json_corrupt = True
+                    result["state_unreadable"] = True
+            raw_frames_map = context["state"].get("frames")
+            if isinstance(raw_frames_map, dict):
+                safe_frame_records = {k: v for k, v in raw_frames_map.items() if isinstance(v, dict)}
+                if len(safe_frame_records) != len(raw_frames_map):
+                    json_corrupt = True
+                    result["state_unreadable"] = True
+            else:
+                safe_frame_records = {}
+                if raw_frames_map is not None:
+                    json_corrupt = True
+                    result["state_unreadable"] = True
+            try:
+                result["character_references"] = character_references(saved, identifier)
+                result["storyboard"] = view(saved, artifacts, can_edit_frames(saved, record["status"]), identifier,
+                                            failed_only=record["status"] != "succeeded" and saved.get("operation") in ("frames", "frame"),
+                                            records=None if saved.get("demo") else safe_frame_records)
+                for frame in result["storyboard"]:
+                    if frame.get("error"):
+                        frame["error"] = self.redact(str(frame["error"]))
+                result["review"] = review_status(saved, result["storyboard"])
+            except (InputError, OSError, ValueError, TypeError, KeyError):
+                result["state_unreadable"] = True
+                result["can_resume_video"] = False
+                return result
             result["progress"]["frames_total"] = int(result["review"]["total"])
             result["frame_failures"] = sum(bool(frame.get("error")) for frame in result["storyboard"])
-            _, rev_bad = _safe_read_json_dict(out / "inputs" / "review.json")
-            if rev_bad:
+            rev_doc, rev_bad = _safe_read_json_dict(out / "inputs" / "review.json")
+            if rev_bad or (
+                isinstance(rev_doc, dict)
+                and rev_doc.get("dirty_segments") is not None
+                and (
+                    not isinstance(rev_doc.get("dirty_segments"), list)
+                    or any(not isinstance(x, int) or isinstance(x, bool) for x in rev_doc.get("dirty_segments"))
+                )
+            ):
                 json_corrupt = True
                 result["state_unreadable"] = True
             result["pending_video"] = bool(review_state(out)["dirty_segments"])
@@ -1296,6 +1356,8 @@ class Jobs:
                     if bad:
                         result["state_unreadable"] = True
                     frames_sum += val
+                else:
+                    result["state_unreadable"] = True
             video_sum = 0.0
             gpu_sum = 0.0
             for r in (raw_segs_state or {}).values():
@@ -1306,6 +1368,8 @@ class Jobs:
                         result["state_unreadable"] = True
                     video_sum += val_cny
                     gpu_sum += val_gpu
+                else:
+                    result["state_unreadable"] = True
             frames_cny, f_ovf = _finalize_finite_sum(frames_sum, 4)
             video_cny, v_ovf = _finalize_finite_sum(video_sum, 4)
             total_cny, t_ovf = _finalize_finite_sum(frames_cny + video_cny, 4)
@@ -1418,7 +1482,7 @@ class Jobs:
             if context.get("state_unreadable"):
                 json_corrupt = True
                 result["state_unreadable"] = True
-            if json_corrupt:
+            if json_corrupt or result.get("state_unreadable"):
                 result["can_resume_video"] = False
             has_locked_segment = any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
@@ -1769,13 +1833,18 @@ class Jobs:
         return live_env
 
     def create(self, payload, env, lang):
+        clean_payload = (
+            {k: v for k, v in payload.items() if k not in _INTERNAL_REQUEST_KEYS}
+            if isinstance(payload, dict)
+            else payload
+        )
         snapshot = None
-        if isinstance(payload, dict) and payload.get("kind") == "film" and isinstance(payload.get("film"), dict):
-            shots = payload["film"].get("shots")
+        if isinstance(clean_payload, dict) and clean_payload.get("kind") == "film" and isinstance(clean_payload.get("film"), dict):
+            shots = clean_payload["film"].get("shots")
             oversized = isinstance(shots, list) and len(shots) > max(2000, config.max_shots() * 2)
             if not oversized and env.get("H3_SKIP_PREFLIGHT", "").strip() != "1":
-                snapshot = inspect_automatic(payload["film"], env)
-        request = validate(payload, self.root)
+                snapshot = inspect_automatic(clean_payload["film"], env)
+        request = validate(clean_payload, self.root, allow_missing_images=False)
         if request["operation"] == "frame":
             raise InputError("frame_operation")
         if request["operation"] in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
@@ -1783,11 +1852,8 @@ class Jobs:
         if request["kind"] == "film":
             # Creation always stops after frames. Only the reviewed continuation can generate a film.
             request["operation"] = "frames"
-        request.pop("redo", None)
-        request.pop("reset_applied", None)
-        request.pop("resume_frame_tasks", None)
-        request.pop("drain_only", None)
-        request.pop("drain_no_assemble", None)
+        for internal_key in _INTERNAL_REQUEST_KEYS:
+            request.pop(internal_key, None)
         preflight(request, env)
         probe_request = {**request, "lang": lang}
 
@@ -1895,11 +1961,11 @@ class Jobs:
             seg_context = segments.read_context({"output_dir": str(out)})
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
-                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending["number"])
+                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
                 if (seg_pending.get("publishing") or seg_pending.get("generated")
                         or segments.task_unresolved(pending_staged)
                         or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
-                    raise InputError("segment_locked", number=seg_pending["number"])
+                    raise InputError("segment_locked", number=seg_pending.get("number"))
             affected = ({description["segment"]} if request["frames"] == "shot"
                         else {s["idx"] + 1 for s in planned_segments if s["idx"] + 1 >= description["segment"]})
             for seg_num in sorted(affected):
@@ -1931,6 +1997,9 @@ class Jobs:
             request.update(operation="frame")
             request.pop("drain_only", None)
             request.pop("drain_no_assemble", None)
+            request.pop("_restore_operation", None)
+            request.pop("_reconciled_segs", None)
+            request.pop("_segment_preparation", None)
             preflight(request, env)
             if active_pending.get("key") and active_pending.get("key") != key:
                 if active_pending.get("task_failed") or active_pending.get("moderation_error"):
@@ -1981,11 +2050,11 @@ class Jobs:
             seg_context = segments.read_context({"output_dir": str(out)})
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
-                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending["number"])
+                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
                 if (seg_pending.get("publishing") or seg_pending.get("generated")
                         or segments.task_unresolved(pending_staged)
                         or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
-                    raise InputError("segment_locked", number=seg_pending["number"])
+                    raise InputError("segment_locked", number=seg_pending.get("number"))
             dirty = review_state(out).get("dirty_segments", [])
             affected = set()
             if dirty:
@@ -2007,6 +2076,9 @@ class Jobs:
             request.update(operation="pipeline", redo=review_state(out).get("dirty_segments", []), reset_applied=False)
             request.pop("drain_only", None)
             request.pop("drain_no_assemble", None)
+            request.pop("_restore_operation", None)
+            request.pop("_reconciled_segs", None)
+            request.pop("_segment_preparation", None)
             reconciled_segs = None
             seg_changed = False
             if seg_pending and not seg_pending.get("applied"):
@@ -2109,7 +2181,7 @@ class Jobs:
                 if locked_card:
                     raise InputError("segment_locked", number=locked_card["number"])
             request.update(operation=operation)
-            for key in ("redo", "reset_applied", "segment_revision", "rewrite_scope", "drain_only", "drain_no_assemble"):
+            for key in ("redo", "reset_applied", "segment_revision", "rewrite_scope", "drain_only", "drain_no_assemble", "_restore_operation", "_reconciled_segs", "_segment_preparation"):
                 request.pop(key, None)
             if operation == "segment":
                 request["segment"] = number
@@ -2161,10 +2233,10 @@ class Jobs:
     def _safe_control_snapshot(self, identifier, fallback_record):
         try:
             return self.snapshot(identifier)
-        except (JobLogUnsafeError, InputError, OSError, ValueError):
+        except (JobLogUnsafeError, InputError, OSError, ValueError, TypeError, KeyError):
             try:
                 return self.snapshot(identifier, include_logs=False)
-            except (InputError, OSError, ValueError):
+            except (InputError, OSError, ValueError, TypeError, KeyError):
                 fallback = {k: v for k, v in fallback_record.items() if k not in ("pid", "lang")}
                 fallback["logs"] = None
                 fallback["state_unreadable"] = True
@@ -2289,9 +2361,9 @@ class Jobs:
                 except JobLogUnsafeError:
                     try:
                         payload = self.snapshot(identifier, include_logs=False)
-                    except (InputError, OSError, ValueError):
+                    except (InputError, OSError, ValueError, TypeError, KeyError):
                         payload = outcome.to_payload()
-                except (InputError, OSError, ValueError):
+                except (InputError, OSError, ValueError, TypeError, KeyError):
                     payload = outcome.to_payload()
                 if payload.get("operation_id") != outcome.operation_id:
                     payload = outcome.to_payload()
@@ -2309,9 +2381,9 @@ class Jobs:
         except JobLogUnsafeError:
             try:
                 payload = self.snapshot(identifier, include_logs=False)
-            except (InputError, OSError, ValueError):
+            except (InputError, OSError, ValueError, TypeError, KeyError):
                 payload = None
-        except (InputError, OSError, ValueError):
+        except (InputError, OSError, ValueError, TypeError, KeyError):
             payload = None
         if payload is None:
             with self.lock:
@@ -2412,7 +2484,16 @@ class Jobs:
             snapshot = self.snapshot(identifier)
             remaining_frames = bool(snapshot.get('can_resume_frames'))
             remaining_pipeline = bool(snapshot.get('can_resume_pipeline'))
-            if record["status"] not in RESUMABLE_STATUSES and not remaining_frames and not remaining_pipeline:
+            has_settled_retrieve = (
+                intent == "retrieve_only"
+                and record["status"] in SETTLED_STATUSES
+                and (
+                    any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
+                    or any(c.get("task_pending") for c in (snapshot.get("segments") or []))
+                    or bool(snapshot.get("has_unsettled_tasks"))
+                )
+            )
+            if record["status"] not in RESUMABLE_STATUSES and not remaining_frames and not remaining_pipeline and not has_settled_retrieve:
                 raise InputError("resume")
             self.available(_allow_probing=allow_probing)
             out_dir = Path(record["output_dir"])
@@ -2433,6 +2514,7 @@ class Jobs:
                 request.pop("_restore_operation", None)
             original_operation = request.get("operation", "pipeline")
             frame_edit_retrievable = False
+            seg_edit_retrievable = False
             has_retrievable_frame = False
             has_retrievable_seg = False
             preserve_frame_edit_draft = False
@@ -2448,9 +2530,30 @@ class Jobs:
                     )
                 if request.get("operation") == "frame":
                     from .storyboard import frame_edit_task_pending
-                    fe, _ = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                    frame_edit_retrievable = bool(fe and frame_edit_task_pending(fe))
-                if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable):
+                    fe, fe_bad_ret = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+                    frame_edit_retrievable = bool(
+                        not fe_bad_ret
+                        and fe
+                        and not fe.get("applied")
+                        and (frame_edit_task_pending(fe) or bool(fe.get("downloaded")))
+                    )
+                if request.get("operation") == "segment":
+                    from . import segments as seg_mod
+                    seg_ctx_ret = seg_mod.read_context({"output_dir": str(out_dir)})
+                    seg_num_ret = request.get("segment")
+                    if isinstance(seg_num_ret, int) and not isinstance(seg_num_ret, bool) and seg_num_ret >= 1:
+                        pend_seg_ret, staged_rec_ret = seg_mod.attempt_record(request, seg_ctx_ret, seg_num_ret)
+                        seg_edit_retrievable = bool(
+                            pend_seg_ret
+                            and not (staged_rec_ret.get("submission_unknown") and not staged_rec_ret.get("task"))
+                            and (
+                                seg_mod.task_unresolved(staged_rec_ret)
+                                or bool(pend_seg_ret.get("publishing") or pend_seg_ret.get("generated"))
+                                or bool(staged_rec_ret.get("file"))
+                                or staged_rec_ret.get("cny") is not None
+                            )
+                        )
+                if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable or seg_edit_retrievable):
                     raise InputError("resume_retrieve_none")
                 request["drain_only"] = True
                 drain_routed_to_pipeline = False
@@ -2556,7 +2659,7 @@ class Jobs:
                 request['operation'] = 'pipeline'
                 for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied'):
                     request.pop(key, None)
-            elif remaining_frames and not (intent == "retrieve_only" and (has_retrievable_seg or frame_edit_retrievable)):
+            elif remaining_frames and not (intent == "retrieve_only" and (has_retrievable_seg or frame_edit_retrievable or seg_edit_retrievable)):
                 request["operation"] = "frames"
             if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline:
                 total_segs = len(snapshot["review"]["plan"]["segments"])
@@ -2638,10 +2741,11 @@ class Jobs:
                     from . import segments as seg_mod
                     seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
                     seg_num = request.get("segment")
-                    if isinstance(seg_num, int) and seg_num >= 1:
+                    if isinstance(seg_num, int) and not isinstance(seg_num, bool) and seg_num >= 1:
                         pend_seg, staged_rec = seg_mod.attempt_record(request, seg_ctx, seg_num)
                         retrieve_op_ok = bool(
-                            not (staged_rec.get("submission_unknown") and not staged_rec.get("task"))
+                            pend_seg
+                            and not (staged_rec.get("submission_unknown") and not staged_rec.get("task"))
                             and (
                                 seg_mod.task_unresolved(staged_rec)
                                 or bool(pend_seg.get("publishing") or pend_seg.get("generated"))
