@@ -37,9 +37,11 @@ from h3ref.i18n import message  # noqa: E402
 def cmd_one(a):
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    locked = film._posix_worker_lock_path(out)
-    if locked is not None:
-        raise RuntimeError(message("segment_publication_pending", path=locked))
+    with film.hold_posix_worker_lock(out):
+        _cmd_one_locked(a, out)
+
+
+def _cmd_one_locked(a, out: Path):
     pause_check = control.make_pause_checker(out)
     state_file = out / "state.json"
     st = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}

@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from h3ref import config  # noqa: E402
 from workbench.instance import single_instance  # noqa: E402
-from workbench.jobs import ACTIVE_STATUSES, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
+from workbench.jobs import ACTIVE_STATUSES, _posix_group_alive, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -101,24 +101,32 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
                 )
                 continue
+            pid = record.get("pid")
             if out_dir and os.name != "nt" and worker_locked(str(out_dir)):
                 blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
                 continue
+            if os.name != "nt" and status == "interrupted" and _posix_group_alive(pid):
+                blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
+                continue
             has_posix_lock = bool(os.name != "nt" and out_dir and (out_dir / "inputs" / "worker.lock").exists())
             skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or has_posix_lock)
-            if not skip_posix_pid and record.get("pid") and process_alive(record.get("pid")):
-                blockers.append(f"job {jid}: worker pid={record['pid']} is still alive")
+            if not skip_posix_pid and pid and pid != os.getpid() and process_alive(pid):
+                blockers.append(f"job {jid}: worker pid={pid} is still alive")
                 continue
 
             if record.get("kind") == "film":
-                if status in ("paused", "stopped") and (out_dir is None or not out_dir.is_dir()):
-                    blockers.append(
-                        f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"
-                    )
-                    continue
-                if out_dir and out_dir.is_dir():
+                if out_dir is None or not out_dir.is_dir():
+                    if status in ("paused", "stopped") or (
+                        status != "succeeded"
+                        and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                    ):
+                        blockers.append(
+                            f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"
+                        )
+                        continue
+                else:
                     frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
-                    if unreadable and status in ("paused", "stopped"):
+                    if unreadable:
                         blockers.append(
                             f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
                         )

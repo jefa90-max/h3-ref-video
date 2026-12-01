@@ -449,8 +449,18 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
             staged_state, staged_bad = _safe_read_json_dict(out / staged_rel)
             if staged_bad:
                 unreadable = True
-            staged_segs = (staged_state or {}).get("segs") if isinstance((staged_state or {}).get("segs"), dict) else {}
-            staged_rec = staged_segs.get(str(number - 1)) if isinstance(staged_segs.get(str(number - 1)), dict) else {}
+            raw_staged_segs = staged_state.get("segs") if staged_state is not None else None
+            if raw_staged_segs is not None and not isinstance(raw_staged_segs, dict):
+                unreadable = True
+                staged_segs = {}
+            else:
+                staged_segs = raw_staged_segs or {}
+            raw_staged_rec = staged_segs.get(str(number - 1))
+            if raw_staged_rec is not None and not isinstance(raw_staged_rec, dict):
+                unreadable = True
+                staged_rec = {}
+            else:
+                staged_rec = raw_staged_rec or {}
             active_rec = (raw_segs or {}).get(str(number - 1)) if isinstance((raw_segs or {}).get(str(number - 1)), dict) else {}
             if not segments.pending_superseded(active_rec, seg_edit, staged_rec):
                 if seg_edit.get("publishing") or seg_edit.get("generated"):
@@ -583,6 +593,8 @@ class Jobs:
                         record.update(status="stopped", error=None)
                     else:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
+                    if out_dir and os.path.isfile(os.path.join(str(out_dir), "inputs", "frame-edit.json")):
+                        self._restore_drain_operation_if_needed(out_dir, record)
                     self._persist_settled_summary_fields(record)
                 else:
                     record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
@@ -828,6 +840,7 @@ class Jobs:
                         cursor = line_end
                         budget = max(0, budget - consumed)
 
+            withheld_active_eof = False
             if budget > 0 and cursor < file_size:
                 raw = self._fd_read_at(fd, cursor, min(budget, file_size - cursor))
                 last_nl = raw.rfind(b"\n")
@@ -835,6 +848,8 @@ class Jobs:
                     complete_raw = raw[:last_nl + 1]
                     chunks.append(self.redact(complete_raw.decode("utf-8", errors="replace")))
                     cursor += len(complete_raw)
+                    if cursor + (len(raw) - len(complete_raw)) == file_size and status not in SETTLED_STATUSES:
+                        withheld_active_eof = True
                 else:
                     if cursor + len(raw) < file_size:
                         if cursor == start_offset:
@@ -847,12 +862,14 @@ class Jobs:
                         if status in SETTLED_STATUSES:
                             chunks.append(self.redact(raw.decode("utf-8", errors="replace")))
                             cursor += len(raw)
+                        else:
+                            withheld_active_eof = True
             return {
                 "status": status,
                 "offset": start_offset,
                 "next_offset": cursor,
                 "chunk": "".join(chunks),
-                "truncated": cursor < file_size,
+                "truncated": (cursor < file_size) and not withheld_active_eof,
                 "reset": reset,
                 "generation": current_gen,
             }
@@ -1053,14 +1070,34 @@ class Jobs:
         has_unsubmitted_frame = any(not f.get("url") and not f.get("task_pending") and not f.get("error") for f in sb)
 
         from .storyboard import frame_edit_task_pending
-        if op == "frame" and frame_edit_task_pending(active_frame) and not has_unknown_frame:
+        unroutable_seg_op = False
+        if op in ("assemble", "rewrite_segment", "rewrite_prompts"):
+            raw_p = context.get("pending") if isinstance(context, dict) else None
+            if isinstance(raw_p, dict) and raw_p and not raw_p.get("applied"):
+                from . import segments as seg_mod
+                p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, raw_p.get("number", 0))
+                if p_seg and (
+                    p_seg.get("publishing")
+                    or p_seg.get("generated")
+                    or seg_mod.task_unresolved(p_staged)
+                    or (p_staged.get("submission_unknown") and not p_staged.get("task"))
+                    or p_staged.get("file")
+                    or p_staged.get("cny") is not None
+                ):
+                    unroutable_seg_op = True
+        if op == "frame" and frame_edit_task_pending(active_frame) and not has_unknown_frame and not result.get("state_unreadable"):
             return "retrieve_only", blocking_target
         if result.get("can_resume_frames") and result.get("can_resume_video") is not False:
             if has_inflight_frame and not has_unsubmitted_frame and not has_unknown_frame:
                 return "retrieve_only", blocking_target
             return "resume_frames", blocking_target
-        if has_inflight_seg and not has_unknown_seg and (
-            result.get("can_resume_pipeline") or record["status"] in RESUMABLE_STATUSES
+        if (
+            has_inflight_seg
+            and not has_unknown_seg
+            and not unroutable_seg_op
+            and not (op == "frame" and (has_unknown_frame or active_frame.get("downloaded")))
+            and not result.get("state_unreadable")
+            and (result.get("can_resume_pipeline") or record["status"] in RESUMABLE_STATUSES)
         ):
             if has_blocking_seg or not has_unsubmitted_seg:
                 return "retrieve_only", blocking_target
@@ -1119,8 +1156,9 @@ class Jobs:
         result.setdefault("log_alert_seq", int(record.get("log_alert_seq") or 0))
         result.setdefault("log_alert_counts", dict(record.get("log_alert_counts") or {"warn": 0, "error": 0}))
         blocking_items, state_unreadable = unsettled_tasks(out, record["kind"]) if out.is_dir() else ([], False)
+        json_corrupt = bool(state_unreadable or context.get("state_unreadable"))
         result["has_unsettled_tasks"] = bool(blocking_items)
-        result["state_unreadable"] = bool(state_unreadable)
+        result["state_unreadable"] = json_corrupt
         result["output_dir_missing"] = not out.is_dir()
         result.update(
             storyboard=[], character_references=[], pending_video=False, can_continue=False, review=None, review_needed=False,
@@ -1135,9 +1173,20 @@ class Jobs:
             one_state = context["state"] if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
                 result["live_progress"] = dict(one_state["live_progress"])
-            result["can_resume_video"] = not bool(
-                (one_state.get("submission_unknown") and not one_state.get("task"))
-                or one_state.get("terminal_failed")
+            saved, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            if saved is not None:
+                result["title"] = record.get("title") or _extract_job_title(saved, out)
+            elif req_bad:
+                json_corrupt = True
+                result["state_unreadable"] = True
+            result["can_resume_video"] = (
+                out.is_dir()
+                and saved is not None
+                and not json_corrupt
+                and not bool(
+                    (one_state.get("submission_unknown") and not one_state.get("task"))
+                    or one_state.get("terminal_failed")
+                )
             )
             raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
             raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
@@ -1146,13 +1195,8 @@ class Jobs:
             video_cny = round(raw_cny, 4)
             gpu_s = round(raw_run_s, 2)
             result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
-            saved, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
-            if saved is not None:
-                result["title"] = record.get("title") or _extract_job_title(saved, out)
-            elif req_bad:
-                result["state_unreadable"] = True
         if record["kind"] == "film":
-            from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, read_json, review_state, review_status, view
+            from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, review_state, review_status, view
             saved, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
             if saved is None or not isinstance(saved.get("film"), dict) or not isinstance(saved["film"].get("shots"), list):
                 result["output_dir_missing"] = not out.is_dir() or not (out / "inputs" / "request.json").exists()
@@ -1160,6 +1204,12 @@ class Jobs:
                     result["state_unreadable"] = True
                 result["can_resume_video"] = False
                 return result
+            if (
+                record["status"] in SETTLED_STATUSES
+                and saved.get("_restore_operation") == "frame"
+                and (out / "inputs" / "frame-edit.json").is_file()
+            ):
+                saved = {**saved, "operation": "frame"}
             result["title"] = record.get("title") or _extract_job_title(saved, out)
             result["character_references"] = character_references(saved, identifier)
             safe_frame_records = context["state"].get("frames") if isinstance(context["state"].get("frames"), dict) else {}
@@ -1172,9 +1222,16 @@ class Jobs:
             result["review"] = review_status(saved, result["storyboard"])
             result["progress"]["frames_total"] = int(result["review"]["total"])
             result["frame_failures"] = sum(bool(frame.get("error")) for frame in result["storyboard"])
+            _, rev_bad = _safe_read_json_dict(out / "inputs" / "review.json")
+            if rev_bad:
+                json_corrupt = True
+                result["state_unreadable"] = True
             result["pending_video"] = bool(review_state(out)["dirty_segments"])
             result["can_continue"] = record["status"] == "succeeded" and result["review"]["ready"] and (saved.get("operation") == "frames" or result["pending_video"])
-            raw_frame_pending = read_json(out / "inputs" / "frame-edit.json", {}) if saved.get("operation") == "frame" else {}
+            raw_frame_pending, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json") if saved.get("operation") == "frame" else ({}, False)
+            if fe_bad:
+                json_corrupt = True
+                result["state_unreadable"] = True
             active_frame = raw_frame_pending if isinstance(raw_frame_pending, dict) and raw_frame_pending and not raw_frame_pending.get("applied") else {}
             settled_dead_frame = bool(
                 record["status"] in RESUMABLE_STATUSES and saved.get("operation") == "frame"
@@ -1358,6 +1415,11 @@ class Jobs:
                 )
             result["assembly"] = segments.assembly_status(saved, context=context)
             result["pending_assembly"] = result["assembly"]["pending"]
+            if context.get("state_unreadable"):
+                json_corrupt = True
+                result["state_unreadable"] = True
+            if json_corrupt:
+                result["can_resume_video"] = False
             has_locked_segment = any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
                 for card in result["segments"]
@@ -1401,18 +1463,33 @@ class Jobs:
         frames_done = 0
         clips_done = 0
         cost_cny = 0.0
-        if out.is_dir():
+        dir_bad = False
+        try:
+            out_exists = out.is_dir()
+        except OSError:
+            out_exists = False
+            dir_bad = True
+        if out_exists:
             frames_dir = out / "frames"
-            if frames_dir.is_dir():
-                frames_done = sum(1 for p in frames_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() in ARTIFACT_TYPES)
+            try:
+                if frames_dir.is_dir():
+                    frames_done = sum(1 for p in frames_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() in ARTIFACT_TYPES)
+            except OSError:
+                dir_bad = True
             clips_dir = out / "clips"
-            if clips_dir.is_dir():
-                clips_done = sum(1 for p in clips_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() == ".mp4")
-            if record["kind"] == "one" and (out / "clip.mp4").is_file():
-                clips_done = 1
+            try:
+                if clips_dir.is_dir():
+                    clips_done = sum(1 for p in clips_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() == ".mp4")
+            except OSError:
+                dir_bad = True
+            try:
+                if record["kind"] == "one" and (out / "clip.mp4").is_file():
+                    clips_done = 1
+            except OSError:
+                dir_bad = True
             state, state_bad = _safe_read_json_dict(out / "state.json")
             state = state or {}
-            cost_bad = bool(state_bad)
+            cost_bad = bool(state_bad or dir_bad)
             if record["kind"] == "one":
                 val, bad = _safe_finite_float(state.get("cny"))
                 cost_bad = cost_bad or bad
@@ -2081,26 +2158,37 @@ class Jobs:
                 with self.lock:
                     self._probing_launch = False
 
+    def _safe_control_snapshot(self, identifier, fallback_record):
+        try:
+            return self.snapshot(identifier)
+        except (JobLogUnsafeError, InputError, OSError, ValueError):
+            try:
+                return self.snapshot(identifier, include_logs=False)
+            except (InputError, OSError, ValueError):
+                fallback = {k: v for k, v in fallback_record.items() if k not in ("pid", "lang")}
+                fallback["logs"] = None
+                fallback["state_unreadable"] = True
+                return fallback
+
     def pause(self, identifier, *, operation_id=None):
         with self.lock:
             record = self.find(identifier)
             if operation_id is not None and record.get("operation_id") != operation_id:
                 raise OperationMismatchError(operation_id, record.get("operation_id"), record["status"])
             if record["status"] == "pausing":
-                try:
-                    return self.snapshot(identifier)
-                except JobLogUnsafeError:
-                    return self.snapshot(identifier, include_logs=False)
+                fallback_rec = dict(record)
+                return self._safe_control_snapshot(identifier, fallback_rec)
             if record["status"] not in ("queued", "running"):
                 raise JobControlStateError("job_not_active", status=record["status"])
             prev_status = record["status"]
             op_id = record.get("operation_id") or ""
             record["status"] = "pausing"
-            ctrl_path = control.control_file(record["output_dir"])
             try:
                 self.save(record)
-                ctrl_path.parent.mkdir(parents=True, exist_ok=True)
-                write_json(ctrl_path, {"action": "pause", "requested_at": time.time(), "operation_id": op_id})
+                control.write_control_file(
+                    record["output_dir"],
+                    {"action": "pause", "requested_at": time.time(), "operation_id": op_id},
+                )
             except OSError as exc:
                 record["status"] = prev_status
                 try:
@@ -2110,10 +2198,8 @@ class Jobs:
                 raise ControlWriteError(str(exc)) from exc
             self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
             self.invalidate_summary_cache(identifier)
-        try:
-            return self.snapshot(identifier)
-        except JobLogUnsafeError:
-            return self.snapshot(identifier, include_logs=False)
+            fallback_rec = dict(record)
+        return self._safe_control_snapshot(identifier, fallback_rec)
 
     def stop(self, identifier, *, operation_id=None, wait_seconds=1.5):
         with self.lock:
@@ -2121,10 +2207,8 @@ class Jobs:
             if operation_id is not None and record.get("operation_id") != operation_id:
                 raise OperationMismatchError(operation_id, record.get("operation_id"), record["status"])
             if record["status"] == "stopped" and operation_id is not None and record.get("operation_id") == operation_id:
-                try:
-                    return 200, self.snapshot(identifier)
-                except JobLogUnsafeError:
-                    return 200, self.snapshot(identifier, include_logs=False)
+                fallback_rec = dict(record)
+                return 200, self._safe_control_snapshot(identifier, fallback_rec)
             if record["status"] not in ACTIVE_STATUSES:
                 raise JobControlStateError("job_not_active", status=record["status"])
             run_state = self._run_states.get(identifier)
@@ -2137,10 +2221,11 @@ class Jobs:
                 except OSError as exc:
                     record["status"] = prev_status
                     raise ControlWriteError(str(exc)) from exc
-                ctrl_path = control.control_file(record["output_dir"])
                 try:
-                    ctrl_path.parent.mkdir(parents=True, exist_ok=True)
-                    write_json(ctrl_path, {"action": "stop", "requested_at": time.time(), "operation_id": expected_op})
+                    control.write_control_file(
+                        record["output_dir"],
+                        {"action": "stop", "requested_at": time.time(), "operation_id": expected_op},
+                    )
                 except OSError as exc:
                     # Best-effort control.json on /stop: warn and continue terminating local process tree.
                     self.append_job_log(
@@ -2204,9 +2289,9 @@ class Jobs:
                 except JobLogUnsafeError:
                     try:
                         payload = self.snapshot(identifier, include_logs=False)
-                    except (InputError, OSError):
+                    except (InputError, OSError, ValueError):
                         payload = outcome.to_payload()
-                except (InputError, OSError):
+                except (InputError, OSError, ValueError):
                     payload = outcome.to_payload()
                 if payload.get("operation_id") != outcome.operation_id:
                     payload = outcome.to_payload()
@@ -2224,9 +2309,9 @@ class Jobs:
         except JobLogUnsafeError:
             try:
                 payload = self.snapshot(identifier, include_logs=False)
-            except (InputError, OSError):
+            except (InputError, OSError, ValueError):
                 payload = None
-        except (InputError, OSError):
+        except (InputError, OSError, ValueError):
             payload = None
         if payload is None:
             with self.lock:
@@ -2280,8 +2365,13 @@ class Jobs:
                 blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
             else:
                 blocking = []
-                unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
-                if record.get("has_unsettled_tasks"):
+                if record.get("demo"):
+                    unreadable = False
+                elif "has_unsettled_tasks" not in record or "state_unreadable" not in record:
+                    unreadable = True
+                else:
+                    unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                if record.get("has_unsettled_tasks") or unreadable:
                     blocking.append({
                         "kind": record["kind"],
                         "key_or_number": identifier,
@@ -2326,10 +2416,26 @@ class Jobs:
                 raise InputError("resume")
             self.available(_allow_probing=allow_probing)
             out_dir = Path(record["output_dir"])
-            request = json.loads((out_dir / "inputs" / "request.json").read_text(encoding="utf-8"))
+            if not out_dir.is_dir():
+                raise InputError("job_output_dir_missing", path=str(out_dir))
+            request, req_bad = _safe_read_json_dict(out_dir / "inputs" / "request.json")
+            if req_bad:
+                raise InputError("job_prefill_corrupt", detail="invalid JSON")
+            if request is None:
+                raise InputError("job_prefill_missing")
+            if (
+                intent != "retrieve_only"
+                and request.get("_restore_operation") == "frame"
+                and (out_dir / "inputs" / "frame-edit.json").is_file()
+            ):
+                request["operation"] = "frame"
+            if intent != "retrieve_only":
+                request.pop("_restore_operation", None)
             original_operation = request.get("operation", "pipeline")
             frame_edit_retrievable = False
+            has_retrievable_frame = False
             has_retrievable_seg = False
+            preserve_frame_edit_draft = False
             if intent == "retrieve_only":
                 has_retrievable_frame = any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
                 has_retrievable_seg = any(c.get("task_pending") for c in (snapshot.get("segments") or []))
@@ -2365,6 +2471,18 @@ class Jobs:
                                 )
                             )
                         )
+                    )
+
+                def _is_unsubmitted_errorless_draft(fe_cur):
+                    return bool(
+                        fe_cur
+                        and not fe_cur.get("applied")
+                        and not fe_cur.get("downloaded")
+                        and not fe_cur.get("submission_unknown")
+                        and not fe_cur.get("task")
+                        and not fe_cur.get("error")
+                        and not fe_cur.get("moderation_error")
+                        and not fe_cur.get("task_failed")
                     )
 
                 if (
@@ -2407,10 +2525,16 @@ class Jobs:
                         if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                             remaining_pipeline = True
                             drain_routed_to_pipeline = True
+                            if _is_unsubmitted_errorless_draft(fe_cur):
+                                preserve_frame_edit_draft = True
+                                request["_restore_operation"] = "frame"
                 if request.get("operation") == "frame" and not remaining_frames and not remaining_pipeline and not frame_edit_retrievable and has_retrievable_frame:
                     fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
                     if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                         remaining_frames = True
+                        if _is_unsubmitted_errorless_draft(fe_cur):
+                            preserve_frame_edit_draft = True
+                            request["_restore_operation"] = "frame"
                 drain_no_assemble = bool(
                     has_retrievable_seg
                     and (
@@ -2462,9 +2586,26 @@ class Jobs:
                     request["drain_no_assemble"] = True
                 else:
                     request.pop("drain_no_assemble", None)
+                if preserve_frame_edit_draft:
+                    request["_restore_operation"] = "frame"
             else:
                 request.pop("drain_only", None)
                 request.pop("drain_no_assemble", None)
+                request.pop("_restore_operation", None)
+            if (
+                intent != "retrieve_only"
+                and request["kind"] == "film"
+                and request.get("operation") == "pipeline"
+                and snapshot.get("pending_video")
+                and snapshot["review"]["complete"]
+                and not request.get("redo")
+                and not request.get("reset_applied")
+            ):
+                from .storyboard import review_state
+                dirty = list(review_state(out_dir).get("dirty_segments") or [])
+                if dirty:
+                    request["redo"] = dirty
+                    request["reset_applied"] = False
             if (
                 request["kind"] == "film"
                 and request["operation"] == "pipeline"
@@ -2477,16 +2618,42 @@ class Jobs:
                 request.pop("reset_applied", None)
             if request["kind"] == "one" and snapshot.get("can_resume_video") is False:
                 raise InputError("resume")
+            resolved_op = request.get("operation", "pipeline")
+            retrieve_op_ok = False
+            if intent == "retrieve_only" and request["kind"] == "film":
+                if resolved_op == "pipeline":
+                    retrieve_op_ok = bool(has_retrievable_seg or has_retrievable_frame)
+                elif resolved_op == "frames":
+                    retrieve_op_ok = bool(has_retrievable_frame)
+                elif resolved_op == "frame":
+                    fe_check, fe_check_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+                    retrieve_op_ok = bool(
+                        not fe_check_bad
+                        and (
+                            frame_edit_retrievable
+                            or bool(fe_check and not fe_check.get("applied") and fe_check.get("downloaded"))
+                        )
+                    )
+                elif resolved_op == "segment":
+                    from . import segments as seg_mod
+                    seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
+                    seg_num = request.get("segment")
+                    if isinstance(seg_num, int) and seg_num >= 1:
+                        pend_seg, staged_rec = seg_mod.attempt_record(request, seg_ctx, seg_num)
+                        retrieve_op_ok = bool(
+                            not (staged_rec.get("submission_unknown") and not staged_rec.get("task"))
+                            and (
+                                seg_mod.task_unresolved(staged_rec)
+                                or bool(pend_seg.get("publishing") or pend_seg.get("generated"))
+                                or bool(staged_rec.get("file"))
+                                or staged_rec.get("cny") is not None
+                            )
+                        )
+                if not retrieve_op_ok:
+                    raise InputError("resume" if snapshot.get("can_resume_video") is False else "resume_retrieve_none")
             can_drain_pipeline = (
                 (remaining_pipeline and not any(c["submission_unknown"] for c in snapshot["segments"]) and any(c["task_pending"] for c in snapshot["segments"]))
-                or (
-                    intent == "retrieve_only"
-                    and (
-                        any(c["task_pending"] for c in snapshot["segments"])
-                        or any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
-                        or frame_edit_retrievable
-                    )
-                )
+                or (intent == "retrieve_only" and retrieve_op_ok)
             )
             if (
                 request["kind"] == "film"
@@ -2520,9 +2687,9 @@ class Jobs:
                 preflight(request, check_env)
             finally:
                 request.pop("_reconciled_segs", None)
-            return record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_req
+            return record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, probe_req
 
-        def _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, launch_env):
+        def _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, launch_env):
             if remaining_pipeline:
                 from . import segments
                 segments.reconcile_pending_segment(out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments)
@@ -2538,7 +2705,8 @@ class Jobs:
                 if cleared_blocker:
                     job.save()
             if (
-                request.get("operation") != "frame"
+                not preserve_frame_edit_draft
+                and request.get("operation") != "frame"
                 and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
                 and (out_dir / "inputs" / "frame-edit.json").exists()
             ):
@@ -2572,21 +2740,48 @@ class Jobs:
             with self.lock:
                 if self.env_provider is not None:
                     env = dict(self.env_provider())
-                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, probe_request = _prepare_resume(env)
+                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, probe_request = _prepare_resume(env)
                 if self.before_video_launch is not None and not request["demo"]:
                     self._probing_launch = True
                     probing = True
                 else:
-                    return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
+                    return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, env)
             env = self._probe_before_video_launch(probe_request, env)
             with self.lock:
                 env = self._refresh_env_under_lock(probe_request, env)
-                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, _ = _prepare_resume(env, allow_probing=True)
-                return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, env)
+                record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, _ = _prepare_resume(env, allow_probing=True)
+                return _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, env)
         finally:
             if probing:
                 with self.lock:
                     self._probing_launch = False
+
+    @staticmethod
+    def _restore_drain_operation_if_needed(out_dir, record: dict, request: dict | None = None) -> None:
+        inputs_dir = os.path.join(str(out_dir), "inputs")
+        frame_edit_path = os.path.join(inputs_dir, "frame-edit.json")
+        if not os.path.isfile(frame_edit_path):
+            return
+        req_path = os.path.join(inputs_dir, "request.json")
+        req = request
+        if req is None:
+            try:
+                raw = json.loads(Path(req_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError, NotImplementedError):
+                return
+            if not isinstance(raw, dict):
+                return
+            req = raw
+        if req.get("_restore_operation") == "frame":
+            req["operation"] = "frame"
+            req.pop("_restore_operation", None)
+            req.pop("drain_only", None)
+            req.pop("drain_no_assemble", None)
+            try:
+                write_json(Path(req_path), req)
+            except (OSError, NotImplementedError):
+                pass
+            record["operation"] = "frame"
 
     def launch(self, record, request, env):
         with self.lock:
@@ -2595,7 +2790,7 @@ class Jobs:
             run_state = RunState(op_id)
             try:
                 if record.get("output_dir"):
-                    control.control_file(record["output_dir"]).unlink(missing_ok=True)
+                    control.unlink_control_file(record["output_dir"])
                 self._run_states[record["id"]] = run_state
                 self.remember_secrets(env)
                 thread = threading.Thread(target=self.run, args=(record, request, dict(env), run_state), daemon=True)
@@ -2622,6 +2817,78 @@ class Jobs:
         except Exception:
             pass
 
+    def _finalize_run_locked(self, identifier, record, request, run_state, child, cleanup_failed):
+        if child is not None and self.children.get(identifier) is child:
+            self.children.pop(identifier, None)
+        if cleanup_failed and child is not None:
+            self._uncleaned_children[identifier] = child
+        elif not cleanup_failed:
+            self._uncleaned_children.pop(identifier, None)
+            record.pop("pid", None)
+        if request.get("_restore_operation") and record.get("output_dir"):
+            self._restore_drain_operation_if_needed(Path(record["output_dir"]), record, request)
+        self._persist_settled_summary_fields(record)
+        try:
+            self.save(record)
+        except OSError:
+            pass
+        self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+        self.invalidate_summary_cache(identifier)
+        run_state.outcome = RunOutcome(
+            identifier,
+            record["status"],
+            run_state.operation_id,
+            error=record.get("error"),
+            cleanup_failed=cleanup_failed,
+        )
+        run_state.event.set()
+        if self._run_states.get(identifier) is run_state:
+            self._run_states.pop(identifier, None)
+
+    def _sync_completed_outputs_on_zero_exit(self, request, record, lang, *, best_effort=False):
+        try:
+            if not request["demo"] and request["kind"] == "one":
+                out = Path(record["output_dir"])
+                state_path = out / "state.json"
+                if not best_effort or ((out / "clip.mp4").is_file() and state_path.is_file()):
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    rep_text = message("one_report", lang, path=out / "clip.mp4", cost=state.get("cny"), gpu=state.get("run_s"),
+                                       checks=json.dumps(state.get("subtitles", message("unchecked", lang)), ensure_ascii=False, indent=2))
+                    (out / "report.md").write_text(self.redact(rep_text), encoding="utf-8")
+            if request["kind"] == "film" and request.get("operation", "pipeline") == "pipeline":
+                from .storyboard import read_json_safe, review_state
+                out = Path(record["output_dir"])
+                dirty_now = review_state(out).get("dirty_segments") or []
+                drain_blocks_assembly = bool(
+                    request.get("drain_only")
+                    and (
+                        (request.get("redo") and not request.get("reset_applied"))
+                        or request.get("drain_no_assemble")
+                        or bool(dirty_now)
+                    )
+                )
+                if drain_blocks_assembly:
+                    return "paused"
+                st_doc, _ = read_json_safe(out / "state.json", {})
+                if st_doc.get("frame_failures"):
+                    if not best_effort:
+                        request["operation"] = "frames"
+                        write_json(out / "inputs" / "request.json", request)
+                        record["operation"] = "frames"
+                    return "succeeded"
+                if not best_effort or (out / "film.mp4").is_file():
+                    review = review_state(out)
+                    review["dirty_segments"] = []
+                    write_json(out / "inputs" / "review.json", review)
+                    from .segments import record_assembly
+                    record_assembly(request)
+                return "succeeded"
+            return "succeeded"
+        except Exception:
+            if best_effort:
+                return None
+            raise
+
     def run(self, record, request, env, run_state=None):
         identifier, lang = record["id"], record["lang"]
         with self.lock:
@@ -2636,6 +2903,7 @@ class Jobs:
         local_cleanup_error = None
         exit_code = None
         run_exception = None
+        settled_in_lock = False
         try:
             self.append_job_log(
                 identifier,
@@ -2645,16 +2913,29 @@ class Jobs:
             env.update(H3_REWRITER="llm", H3_LANG=lang, H3_SKIP_DOTENV="1",
                        PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
             with self.lock:
+                if record.get("operation_id") != run_state.operation_id:
+                    run_state.outcome = RunOutcome(identifier, "stopped", run_state.operation_id)
+                    run_state.event.set()
+                    if self._run_states.get(identifier) is run_state:
+                        self._run_states.pop(identifier, None)
+                    settled_in_lock = True
+                    return
                 if self.closing:
                     record.update(status="interrupted", error=message("interrupted", lang))
+                    self._finalize_run_locked(identifier, record, request, run_state, None, False)
+                    settled_in_lock = True
                     return
                 if record.get("status") == "stopping":
                     record.update(status="stopped", error=None)
                     self.append_job_log(identifier, message("job_stopped_logged", lang) + "\n", record=record)
+                    self._finalize_run_locked(identifier, record, request, run_state, None, False)
+                    settled_in_lock = True
                     return
                 if record.get("status") == "pausing":
                     record.update(status="paused", error=None)
                     self.append_job_log(identifier, message("job_paused_logged", lang) + "\n", record=record)
+                    self._finalize_run_locked(identifier, record, request, run_state, None, False)
+                    settled_in_lock = True
                     return
                 start = subprocess.Popen
                 if os.name == "nt":
@@ -2733,94 +3014,59 @@ class Jobs:
                 if log_reader is not None:
                     log_reader.join(timeout=2.0)
 
-            with self.lock:
-                cleanup_failed = bool(local_cleanup_failed or run_state.cleanup_failed)
-                cleanup_err = run_state.cleanup_error or local_cleanup_error
-                is_stopping = record.get("status") == "stopping"
-                already_settled_pre_spawn = child is None and run_exception is None and record.get("status") in ("interrupted", "stopped", "paused")
-                if not already_settled_pre_spawn:
-                    if self.closing:
-                        record.update(status="interrupted", error=message("interrupted", lang))
-                    elif cleanup_failed:
-                        record.update(status="failed", error=cleanup_err, cleanup_failed=True)
-                    elif is_stopping:
-                        record.update(status="stopped", error=None)
-                        self.append_job_log(identifier, message("job_stopped_logged", lang) + "\n", record=record)
-                    elif exit_code == EXIT_CODE_PAUSED:
-                        record.update(status="paused", error=None)
-                        self.append_job_log(identifier, message("job_paused_logged", lang) + "\n", record=record)
-                    elif run_exception is not None:
-                        detail = self.redact(f"{type(run_exception).__name__}: {run_exception}")
-                        record.update(status="failed", error=detail)
-                        self.append_job_log(identifier, detail + "\n", record=record)
-                    elif exit_code == 0:
-                        try:
-                            if not request["demo"] and request["kind"] == "one":
-                                out = Path(record["output_dir"])
-                                state = json.loads((out / "state.json").read_text(encoding="utf-8"))
-                                rep_text = message("one_report", lang, path=out / "clip.mp4", cost=state.get("cny"), gpu=state.get("run_s"),
-                                                   checks=json.dumps(state.get("subtitles", message("unchecked", lang)), ensure_ascii=False, indent=2))
-                                (out / "report.md").write_text(self.redact(rep_text), encoding="utf-8")
-                            if request["kind"] == "film" and request.get("operation", "pipeline") == "pipeline":
-                                from .storyboard import read_json, review_state
-                                out = Path(record["output_dir"])
-                                drain_blocks_assembly = bool(
-                                    request.get("drain_only")
-                                    and (
-                                        (request.get("redo") and not request.get("reset_applied"))
-                                        or request.get("drain_no_assemble")
-                                    )
-                                )
-                                if drain_blocks_assembly:
-                                    record.update(status="paused", error=None)
-                                    self.append_job_log(identifier, message("job_paused_logged", lang) + "\n", record=record)
-                                elif read_json(out / "state.json", {}).get("frame_failures"):
-                                    request["operation"] = "frames"
-                                    write_json(out / "inputs" / "request.json", request)
-                                    record["operation"] = "frames"
-                                    record.update(status="succeeded", error=None)
-                                else:
-                                    review = review_state(out)
-                                    review["dirty_segments"] = []
-                                    write_json(out / "inputs" / "review.json", review)
-                                    from .segments import record_assembly
-                                    record_assembly(request)
-                                    record.update(status="succeeded", error=None)
-                            else:
-                                record.update(status="succeeded", error=None)
-                        except Exception as post_exc:
-                            detail = self.redact(f"{type(post_exc).__name__}: {post_exc}")
+            if not settled_in_lock:
+                with self.lock:
+                    cleanup_failed = bool(local_cleanup_failed or run_state.cleanup_failed)
+                    cleanup_err = run_state.cleanup_error or local_cleanup_error
+                    if record.get("operation_id") != run_state.operation_id:
+                        if child is not None and self.children.get(identifier) is child:
+                            self.children.pop(identifier, None)
+                        run_state.outcome = RunOutcome(
+                            identifier,
+                            "failed" if cleanup_failed else "stopped",
+                            run_state.operation_id,
+                            error=cleanup_err if cleanup_failed else None,
+                            cleanup_failed=cleanup_failed,
+                        )
+                        run_state.event.set()
+                        if self._run_states.get(identifier) is run_state:
+                            self._run_states.pop(identifier, None)
+                    else:
+                        is_stopping = record.get("status") == "stopping"
+                        if self.closing:
+                            record.update(status="interrupted", error=message("interrupted", lang))
+                        elif cleanup_failed:
+                            record.update(status="failed", error=cleanup_err, cleanup_failed=True)
+                        elif is_stopping:
+                            if exit_code == 0 and run_exception is None:
+                                self._sync_completed_outputs_on_zero_exit(request, record, lang, best_effort=True)
+                            record.update(status="stopped", error=None)
+                            self.append_job_log(identifier, message("job_stopped_logged", lang) + "\n", record=record)
+                        elif exit_code == EXIT_CODE_PAUSED:
+                            record.update(status="paused", error=None)
+                            self.append_job_log(identifier, message("job_paused_logged", lang) + "\n", record=record)
+                        elif run_exception is not None:
+                            detail = self.redact(f"{type(run_exception).__name__}: {run_exception}")
                             record.update(status="failed", error=detail)
                             self.append_job_log(identifier, detail + "\n", record=record)
-                    else:
-                        detail = self.redact(f"RuntimeError: {message('exit', lang, code=exit_code)}")
-                        record.update(status="failed", error=detail)
-                        self.append_job_log(identifier, detail + "\n", record=record)
+                        elif exit_code == 0:
+                            try:
+                                settled_status = self._sync_completed_outputs_on_zero_exit(request, record, lang, best_effort=False)
+                                if settled_status == "paused":
+                                    record.update(status="paused", error=None)
+                                    self.append_job_log(identifier, message("job_paused_logged", lang) + "\n", record=record)
+                                else:
+                                    record.update(status="succeeded", error=None)
+                            except Exception as post_exc:
+                                detail = self.redact(f"{type(post_exc).__name__}: {post_exc}")
+                                record.update(status="failed", error=detail)
+                                self.append_job_log(identifier, detail + "\n", record=record)
+                        else:
+                            detail = self.redact(f"RuntimeError: {message('exit', lang, code=exit_code)}")
+                            record.update(status="failed", error=detail)
+                            self.append_job_log(identifier, detail + "\n", record=record)
 
-                if child is not None and self.children.get(identifier) is child:
-                    self.children.pop(identifier, None)
-                if cleanup_failed and child is not None:
-                    self._uncleaned_children[identifier] = child
-                elif not cleanup_failed:
-                    self._uncleaned_children.pop(identifier, None)
-                    record.pop("pid", None)
-                self._persist_settled_summary_fields(record)
-                try:
-                    self.save(record)
-                except OSError:
-                    pass
-                self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
-                self.invalidate_summary_cache(identifier)
-                run_state.outcome = RunOutcome(
-                    identifier,
-                    record["status"],
-                    run_state.operation_id,
-                    error=record.get("error"),
-                    cleanup_failed=cleanup_failed,
-                )
-                run_state.event.set()
-                if self._run_states.get(identifier) is run_state:
-                    self._run_states.pop(identifier, None)
+                        self._finalize_run_locked(identifier, record, request, run_state, child, cleanup_failed)
 
     def close(self):
         with self.lock:

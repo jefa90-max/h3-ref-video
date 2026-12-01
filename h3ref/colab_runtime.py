@@ -2084,25 +2084,36 @@ class ColabRuntimeManager:
                 buf_parts: list[str] = []
                 buf_len = 0
                 tail_win = ""
+                discarding = False
                 while True:
                     ch = proc.stdout.read(1)
                     if not ch:
                         if buf_parts:
                             _emit_drive_line("".join(buf_parts))
                         break
-                    buf_parts.append(ch)
-                    buf_len += len(ch)
                     tail_win = (tail_win + ch)[-_DRIVE_PROMPT_LEN:]
                     hit_prompt = tail_win == _DRIVE_PROMPT
-                    if ch == "\n" or hit_prompt or buf_len >= MAX_READER_LINE_BYTES:
-                        line_text = "".join(buf_parts)
-                        if buf_len >= MAX_READER_LINE_BYTES and ch != "\n" and not hit_prompt:
-                            _emit_drive_line(line_text + " [truncated]\n")
-                        else:
-                            _emit_drive_line(line_text)
+                    if discarding:
+                        if ch == "\n":
+                            discarding = False
+                            tail_win = ""
+                        elif hit_prompt:
+                            _emit_drive_line(_DRIVE_PROMPT)
+                            discarding = False
+                            tail_win = ""
+                        continue
+                    buf_parts.append(ch)
+                    buf_len += len(ch)
+                    if ch == "\n" or hit_prompt:
+                        _emit_drive_line("".join(buf_parts))
                         buf_parts.clear()
                         buf_len = 0
                         tail_win = ""
+                    elif buf_len >= MAX_READER_LINE_BYTES:
+                        _emit_drive_line("".join(buf_parts) + " [truncated]\n")
+                        buf_parts.clear()
+                        buf_len = 0
+                        discarding = True
             except Exception:
                 pass
 

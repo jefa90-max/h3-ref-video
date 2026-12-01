@@ -19,6 +19,18 @@ def read_json(path, default):
         return default
 
 
+def read_json_safe(path, default, *, reader=None):
+    """Read JSON without crashing snapshot paths on corrupt/truncated files; returns (data, unreadable)."""
+    load = read_json if reader is None else reader
+    try:
+        raw = load(path, default)
+    except (OSError, ValueError):
+        return default, True
+    if isinstance(default, dict) and not isinstance(raw, dict):
+        return default, True
+    return raw, False
+
+
 def plan(request, check_images=True, *, records=None):
     out = Path(request["output_dir"])
     source = out / "inputs" / ("demo-film.json" if request["demo"] else "film.json")
@@ -32,7 +44,7 @@ def plan(request, check_images=True, *, records=None):
     wanted = [(s["idx"], p["shot"]) for s in segments for p in pictures[s["idx"]] if p["kind"] == "frame"]
     descriptions = []
     records = frame_records(request) if records is None else records
-    pending = read_json(out / "inputs" / "frame-edit.json", {})
+    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
     active_pending = pending if pending and not pending.get("applied") else {}
     compositions = film.saved_compositions(records, reference_versions=film.frame_reference_versions(script, segments, records, resolve_cache=resolve_cache))
     all_cast = script.get("cast") or []
@@ -67,7 +79,9 @@ def plan(request, check_images=True, *, records=None):
 def frame_records(request):
     out = Path(request["output_dir"])
     path = out / "inputs" / "demo-frames.json" if request["demo"] else out / "state.json"
-    return read_json(path, {"frames": {}}).get("frames", {})
+    raw, _ = read_json_safe(path, {"frames": {}})
+    frames_map = raw.get("frames") if isinstance(raw, dict) else {}
+    return frames_map if isinstance(frames_map, dict) else {}
 
 
 def character_references(request, identifier):
@@ -101,7 +115,7 @@ def can_edit_frames(request, status):
         return True
     if status not in ("failed", "interrupted", "paused", "stopped"):
         return False
-    pending = read_json(Path(request["output_dir"]) / "inputs" / "frame-edit.json", {})
+    pending, _ = read_json_safe(Path(request["output_dir"]) / "inputs" / "frame-edit.json", {})
     return request.get("operation") != "frame" or bool(
         pending.get("moderation_error") or pending.get("task_failed") or unsubmitted_frame_pending(pending)
     )
@@ -124,7 +138,7 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
     if not source.exists():
         return []
     records = frame_records(request) if records is None else records
-    pending = read_json(out / "inputs" / "frame-edit.json", {})
+    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
     active_pending = pending if pending and not pending.get("applied") else {}
     _, _, _, descriptions = plan(request, check_images=False, records=records)
     urls = {a["path"]: a["url"] for a in artifacts if a["kind"] == "image"}
@@ -156,8 +170,11 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
 
 
 def review_state(out):
-    saved = read_json(out / "inputs" / "review.json", {"dirty_segments": []})
-    request = read_json(out / "inputs" / "request.json", {})
+    saved, _ = read_json_safe(out / "inputs" / "review.json", {"dirty_segments": []})
+    dirty = saved.get("dirty_segments")
+    if not isinstance(dirty, list):
+        saved = {**saved, "dirty_segments": []}
+    request, _ = read_json_safe(out / "inputs" / "request.json", {})
     if request.get("operation") == "pipeline" and request.get("reset_applied"):
         applied = set(request.get("redo") or [])
         saved["dirty_segments"] = [number for number in saved.get("dirty_segments", []) if number not in applied]
@@ -167,7 +184,7 @@ def review_state(out):
 def review_status(request, descriptions):
     out = Path(request["output_dir"])
     saved = review_state(out)
-    pending = read_json(out / "inputs" / "frame-edit.json", {})
+    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
     active_pending = bool(pending and not pending.get("applied"))
     versions = []
     for description in descriptions:
@@ -311,7 +328,7 @@ def run(request):
         from .demo import run as demo_run
         demo_run(request)
     elif operation == "frames":
-        script, segments, pictures, _ = plan(request)
+        script, segments, pictures, _ = plan(request, check_images=not request.get("drain_only"))
         job = film.Job(out)
         film.log_created_preflight(job, out / "inputs" / "film.json")
         optimize = bool(request.get("optimize_storyboard", True))
@@ -326,7 +343,7 @@ def run(request):
     else:
         # Apply the CLI's --redo rule once, before any new paid generation. Retries
         # use the saved tasks instead of resetting them again with repeated --redo.
-        if not request.get("reset_applied") and not request.get("drain_only"):
+        if not request.get("reset_applied") and not request.get("drain_only") and not control.should_pause(out):
             fjob = film.Job(out)
             planned_count = None
             if (request.get("film") or {}).get("shots"):

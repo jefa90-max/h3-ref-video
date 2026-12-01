@@ -11,9 +11,11 @@ import os
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
+from . import config
 from .i18n import message, use_lang
 
 EXIT_CODE_PAUSED = 75
@@ -108,6 +110,59 @@ class JobPaused(Exception):
 
 def control_file(job_dir: Path | str) -> Path:
     return Path(job_dir) / "inputs" / "control.json"
+
+
+def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
+    root = Path(job_dir)
+    if root.is_symlink():
+        raise OSError(f"Refusing symlinked job directory: {root}")
+    root_resolved = root.resolve()
+    inputs_dir = root / "inputs"
+    if inputs_dir.is_symlink():
+        raise OSError(f"Refusing symlinked control directory: {inputs_dir}")
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    if inputs_dir.is_symlink():
+        raise OSError(f"Refusing symlinked control directory: {inputs_dir}")
+    inputs_resolved = inputs_dir.resolve()
+    if inputs_resolved != root_resolved / "inputs":
+        raise OSError(f"Control directory escapes job root: {inputs_dir}")
+    ctrl_path = inputs_dir / "control.json"
+    if ctrl_path.is_symlink():
+        raise OSError(f"Refusing symlinked control file: {ctrl_path}")
+    return inputs_dir, ctrl_path
+
+
+def write_control_file(job_dir: Path | str, payload: dict) -> Path:
+    """Atomically write inputs/control.json without following symlinks or fixed .tmp paths."""
+    inputs_dir, ctrl_path = _assert_safe_control_parent(job_dir)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = inputs_dir / f".control.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            handle.flush()
+        if ctrl_path.is_symlink():
+            raise OSError(f"Refusing symlinked control file: {ctrl_path}")
+        config.atomic_replace(tmp_path, ctrl_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return ctrl_path
+
+
+def unlink_control_file(job_dir: Path | str) -> None:
+    root = Path(job_dir)
+    inputs_dir = root / "inputs"
+    if root.is_symlink() or inputs_dir.is_symlink():
+        return
+    ctrl_path = inputs_dir / "control.json"
+    if ctrl_path.is_symlink():
+        return
+    ctrl_path.unlink(missing_ok=True)
 
 
 def active_pause_checker() -> Callable[[], bool] | None:

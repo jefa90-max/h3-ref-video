@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -1571,10 +1572,43 @@ def _posix_worker_lock_path(job_dir: Path) -> Path | None:
     return None
 
 
-def _workbench_activity_locked(job_dir: Path) -> Path | None:
-    locked = _posix_worker_lock_path(job_dir)
-    if locked is not None:
-        return locked
+@contextmanager
+def hold_posix_worker_lock(job_dir: Path):
+    """Hold inputs/worker.lock exclusively for the lifetime of a direct CLI run on POSIX."""
+    in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
+    if in_wb or os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    inputs_dir = job_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = inputs_dir / "worker.lock"
+    try:
+        handle = lock_path.open("a+b")
+    except OSError as exc:
+        raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as exc:
+            raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+        try:
+            yield lock_path
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
+
+
+def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False) -> Path | None:
+    if not skip_worker_lock:
+        locked = _posix_worker_lock_path(job_dir)
+        if locked is not None:
+            return locked
     pending_path = job_dir / "inputs" / "segment-edit.json"
     if pending_path.exists():
         try:
@@ -1613,6 +1647,22 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
 def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
         *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
         should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
+    resolved_dir = Path(job_dir).resolve()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    with hold_posix_worker_lock(resolved_dir):
+        return _run_locked(
+            resolved_dir, film_path, mode, redo,
+            resume_frame_tasks=resume_frame_tasks,
+            optimize_storyboard=optimize_storyboard,
+            should_pause=should_pause,
+            drain_only=drain_only,
+            no_assemble=no_assemble,
+        )
+
+
+def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
+        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
+        should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
     job = Job(job_dir)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     if film_path:
@@ -1625,18 +1675,19 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
         raise SystemExit("新任务要给 --film")
     mode = job.state.get("mode", mode)
     optimize = bool(job.state.get("optimize_storyboard", optimize_storyboard))
-    locked_artifact = _workbench_activity_locked(job.dir)
+    locked_artifact = _workbench_activity_locked(job.dir, skip_worker_lock=True)
     if locked_artifact is not None:
         raise RuntimeError(message("segment_publication_pending", path=locked_artifact))
     source = Path(job.state["film_path"])
     normalized_times = source == job.dir / "inputs" / "film.json" and source.with_name("request.json").is_file()
     script = preflight.read_script(source)
     candidate = _preflight_candidate(job, source, script=script, normalized_times=normalized_times)
-    film = _load_script(script, source, normalized_times=normalized_times)
+    film = _load_script(script, source, check_images=not drain_only, normalized_times=normalized_times)
     segs = plan(film["shots"])
     pics = {s["idx"]: refs(film, s, mode) for s in segs}
     _publish_preflight(job, *candidate, normalized_times=normalized_times)
-    if redo and not drain_only and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
+    paused_at_start = bool(pause_check is not None and pause_check())
+    if redo and not drain_only and not paused_at_start and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
         invalidate_segments(job, mode, redo)
     job.state["t_start"] = time.time()
     job.save()

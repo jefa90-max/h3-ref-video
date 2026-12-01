@@ -75,6 +75,7 @@ def validate(payload, root, *, normalized_times=False):
         "operation",
         ("pipeline", "frames", "frame", "segment", "assemble", "rewrite_segment", "rewrite_prompts"),
     )
+    skip_images = bool(job["demo"] or job.get("drain_only"))
     if job["kind"] == "one":
         choice(job["operation"], "operation", ("pipeline",))
         job["prompt"] = text(job.get("prompt"), "prompt")
@@ -84,8 +85,8 @@ def validate(payload, root, *, normalized_times=False):
         job["seconds"] = int(seconds)
         job["aspect"] = choice(job.get("aspect", "9:16"), "aspect", config.SIZES)
         images = array(job.get("images", []), "images")
-        number(len(images), "images.length", 0 if job["demo"] else 1, 9)
-        job["images"] = [image_path(p, root) for p in images]
+        number(len(images), "images.length", 0 if skip_images else 1, 9)
+        job["images"] = [image_path(p, root, skip_images) for p in images]
         if job.get("seed") is not None:
             number(job["seed"], "seed", 0, 2 ** 53 - 1)
             if not isinstance(job["seed"], int):
@@ -115,10 +116,10 @@ def validate(payload, root, *, normalized_times=False):
             text(person.get("look") or "", f"cast[{index}].look", empty=True)
             for alias in array(person.get("aliases") or [], f"cast[{index}].aliases"):
                 text(alias, f"cast[{index}].aliases")
-            person["picture"] = image_path(person.get("picture"), base, job["demo"])
+            person["picture"] = image_path(person.get("picture"), base, skip_images)
         script["cast"] = cast
         if script.get("board"):
-            script["board"] = image_path(script["board"], base, job["demo"])
+            script["board"] = image_path(script["board"], base, skip_images)
         shots = array(script.get("shots"), "film.shots")
         limit_shots = config.max_shots()
         if len(shots) > max(2000, limit_shots * 2):
@@ -145,7 +146,7 @@ def validate(payload, root, *, normalized_times=False):
             source = Path(temporary) / "film.json"
             source.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
             try:
-                loaded = film.load(source, check_images=not job["demo"], normalized_times=normalized_times)
+                loaded = film.load(source, check_images=not skip_images, normalized_times=normalized_times)
                 planned = film.plan(loaded["shots"])
             except (SystemExit, ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise InputError("film_invalid", detail=str(exc)) from exc

@@ -12,7 +12,11 @@ from h3ref import comfy, config, control, film, media
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .jobs import write_json
-from .storyboard import read_json
+from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
+
+
+def _read_json_safe(path, default):
+    return _storyboard_read_json_safe(path, default, reader=read_json)
 
 
 def clip_version(path, out):
@@ -29,16 +33,25 @@ def read_context(request):
         clip_version(out / 'inputs' / 'segment-edit.json', out),
         clip_version(out / 'inputs' / 'prompt-rewrite.json', out),
     )
-    raw_state = read_json(out / 'state.json', {'frames': {}, 'segs': {}})
+    raw_state, state_bad = _read_json_safe(out / 'state.json', {'frames': {}, 'segs': {}})
     state = raw_state if isinstance(raw_state, dict) else {'frames': {}, 'segs': {}}
-    if not isinstance(state.get('frames'), dict):
+    unreadable = bool(state_bad)
+    if state.get('frames') is not None and not isinstance(state.get('frames'), dict):
+        unreadable = True
         state = {**state, 'frames': {}}
-    if not isinstance(state.get('segs'), dict):
+    elif not isinstance(state.get('frames'), dict):
+        state = {**state, 'frames': {}}
+    if state.get('segs') is not None and not isinstance(state.get('segs'), dict):
+        unreadable = True
         state = {**state, 'segs': {}}
-    raw_pending = read_json(out / 'inputs' / 'segment-edit.json', {})
+    elif not isinstance(state.get('segs'), dict):
+        state = {**state, 'segs': {}}
+    raw_pending, pending_bad = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
     pending = raw_pending if isinstance(raw_pending, dict) else {}
-    raw_prompt_rw = read_json(out / 'inputs' / 'prompt-rewrite.json', {})
+    unreadable = unreadable or bool(pending_bad)
+    raw_prompt_rw, rw_bad = _read_json_safe(out / 'inputs' / 'prompt-rewrite.json', {})
     prompt_rewrite = raw_prompt_rw if isinstance(raw_prompt_rw, dict) else {}
+    unreadable = unreadable or bool(rw_bad)
     records = {k: v for k, v in (state.get('segs') or {}).items() if isinstance(v, dict)}
     pending_num = pending.get('number') if isinstance(pending.get('number'), int) and not isinstance(pending.get('number'), bool) else 0
     current = records.get(str(pending_num - 1), {})
@@ -52,16 +65,19 @@ def read_context(request):
         records[str(pending_num - 1)] = pending['previous']
     elif pending.get('publishing') and pending.get('applied') and isinstance(pending.get('active'), dict) and publication_current and pending_num >= 1:
         records[str(pending_num - 1)] = pending['active']
-    return {'pending_stamp': pending_stamp, 'state': state, 'records': records, 'pending': pending, 'prompt_rewrite': prompt_rewrite, 'publication_current': publication_current, 'automatic': {}, 'path_versions': {}, 'file_versions': {}}
+    return {'pending_stamp': pending_stamp, 'state': state, 'records': records, 'pending': pending, 'prompt_rewrite': prompt_rewrite, 'publication_current': publication_current, 'state_unreadable': unreadable, 'automatic': {}, 'path_versions': {}, 'file_versions': {}}
 
 
 def artifact_context(out):
     out = Path(out)
-    pending = read_json(out / 'inputs' / 'segment-edit.json', {})
+    pending, _ = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
     publication_current = True
     if pending.get('publishing'):
-        state = read_json(out / 'state.json', {'frames': {}, 'segs': {}})
-        current = state.get('segs', {}).get(str(pending.get('number', 0) - 1), {})
+        state, _ = _read_json_safe(out / 'state.json', {'frames': {}, 'segs': {}})
+        segs = state.get('segs') if isinstance(state.get('segs'), dict) else {}
+        current = segs.get(str(pending.get('number', 0) - 1), {})
+        if not isinstance(current, dict):
+            current = {}
         if pending.get('applied'):
             publication_current = bool(pending.get('active') and current.get('revision') == pending.get('revision'))
         else:
@@ -489,7 +505,9 @@ def assembly_status(request, context=None):
     versions = [file_version(path, out, context) for path in paths]
     version = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
     ready = bool(paths) and all(versions)
-    saved = read_json(out / 'inputs' / 'assembly.json', {})
+    saved, asm_bad = _read_json_safe(out / 'inputs' / 'assembly.json', {})
+    if asm_bad:
+        context['state_unreadable'] = True
     final = out / 'film.mp4'
     if saved:
         pending = saved.get('version') != version or not clip_version(final, out)
@@ -639,7 +657,19 @@ def attempt_record(request, context, number):
     active = context['records'].get(str(number - 1), {})
     if 'staged' not in context:
         path = Path(request['output_dir']) / 'inputs' / f"segment-{pending['revision']}" / 'state.json'
-        context['staged'] = read_json(path, {}).get('segs', {}).get(str(number - 1), {})
+        staged_doc, staged_bad = _read_json_safe(path, {})
+        raw_segs = staged_doc.get('segs') if isinstance(staged_doc, dict) else None
+        if staged_bad or (raw_segs is not None and not isinstance(raw_segs, dict)):
+            context['state_unreadable'] = True
+            staged_segs = {}
+        else:
+            staged_segs = raw_segs or {}
+        raw_rec = staged_segs.get(str(number - 1))
+        if raw_rec is not None and not isinstance(raw_rec, dict):
+            context['state_unreadable'] = True
+            context['staged'] = {}
+        else:
+            context['staged'] = raw_rec or {}
     if pending_superseded(active, pending, context['staged']):
         return {}, {}
     return pending, context['staged']
