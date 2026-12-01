@@ -144,6 +144,16 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
                         )
                         continue
+                    if (
+                        not record.get("demo")
+                        and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                        and not (out_dir / "state.json").exists()
+                        and not (out_dir / "inputs" / "frame-edit.json").exists()
+                    ):
+                        blockers.append(
+                            f"job {jid}: output_dir exists ({out_dir}) without state.json/frame-edit.json while record flags unsettled or unreadable state; inspect before downgrading"
+                        )
+                        continue
 
             if status in ("paused", "stopped"):
                 candidates.append((path, record))

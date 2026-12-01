@@ -233,20 +233,14 @@ def _video_env_signature(env):
 def worker_locked(output_dir):
     if not output_dir or os.name == "nt":
         return False
-    lock_path = Path(output_dir) / "inputs" / "worker.lock"
     import fcntl
-    import stat as stat_mod
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(lock_path), flags)
+        fd = control.open_safe_posix_worker_lock(output_dir, create=False)
     except FileNotFoundError:
         return False
     except OSError:
         return True
     try:
-        st = os.fstat(fd)
-        if not stat_mod.S_ISREG(st.st_mode):
-            return True
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -356,19 +350,43 @@ def _finalize_finite_sum(total: float, digits: int) -> tuple[float, bool]:
 
 
 def _safe_read_json_dict(path: Path) -> tuple[dict | None, bool]:
-    """Return (parsed_dict_or_None_if_missing, unreadable_flag); fail closed on EACCES/ELOOP/broken symlinks."""
+    """Return (parsed_dict_or_None_if_missing, unreadable_flag); fail closed on EACCES/ELOOP/FIFO/oversized/bad UTF-8."""
+    import stat as stat_mod
+
+    if control.is_reparse_or_symlink(path):
+        return None, True
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    max_json_bytes = 10 * 1024 * 1024
+    fd = -1
     try:
-        raw = path.read_text(encoding="utf-8")
+        fd = os.open(str(path), flags)
     except FileNotFoundError:
-        if path.is_symlink():
-            return None, True
         return None, False
     except OSError:
         return None, True
     try:
-        parsed = json.loads(raw)
-    except ValueError:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            st = os.fstat(handle.fileno())
+            if not stat_mod.S_ISREG(st.st_mode) or st.st_size > max_json_bytes:
+                return None, True
+            raw_bytes = handle.read(max_json_bytes + 1)
+            if len(raw_bytes) > max_json_bytes:
+                return None, True
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError):
         return None, True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not isinstance(parsed, dict):
         return None, True
     return parsed, False
@@ -958,10 +976,13 @@ class Jobs:
         if isinstance(raw_pending_files, dict):
             out_resolved = out.resolve()
             for name in raw_pending_files:
-                if not isinstance(name, str) or not name:
+                if not segments.is_safe_pending_artifact_key(name):
                     context["state_unreadable"] = True
                     continue
                 cand = out / name
+                if control.is_reparse_or_symlink(cand):
+                    context["state_unreadable"] = True
+                    continue
                 try:
                     if not cand.resolve().is_relative_to(out_resolved):
                         context["state_unreadable"] = True
@@ -3082,37 +3103,39 @@ class Jobs:
         elif not cleanup_failed:
             self._uncleaned_children.pop(identifier, None)
             record.pop("pid", None)
-        if request.get("_restore_operation") and record.get("output_dir"):
-            self._restore_drain_operation_if_needed(Path(record["output_dir"]), record, request)
-        self._persist_settled_summary_fields(record)
-        try:
-            self.save(record)
-        except OSError:
-            pass
-        self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
-        self.invalidate_summary_cache(identifier)
         has_sub_unknown = False
-        if record.get("output_dir") and not record.get("demo"):
+        try:
+            if request.get("_restore_operation") and record.get("output_dir"):
+                self._restore_drain_operation_if_needed(Path(record["output_dir"]), record, request)
+            self._persist_settled_summary_fields(record)
             try:
-                out_p = Path(record["output_dir"])
-                if out_p.is_dir():
-                    blk_now, _ = unsettled_tasks(out_p, record.get("kind", "film"))
-                    has_sub_unknown = any(b.get("state") == "submission_unknown" for b in blk_now)
+                self.save(record)
             except OSError:
                 pass
-        run_state.outcome = RunOutcome(
-            identifier,
-            record["status"],
-            run_state.operation_id,
-            error=record.get("error"),
-            cleanup_failed=cleanup_failed,
-            has_unsettled_tasks=bool(record.get("has_unsettled_tasks")),
-            state_unreadable=bool(record.get("state_unreadable")),
-            has_submission_unknown=has_sub_unknown,
-        )
-        run_state.event.set()
-        if self._run_states.get(identifier) is run_state:
-            self._run_states.pop(identifier, None)
+            self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+            self.invalidate_summary_cache(identifier)
+            if record.get("output_dir") and not record.get("demo"):
+                try:
+                    out_p = Path(record["output_dir"])
+                    if out_p.is_dir():
+                        blk_now, _ = unsettled_tasks(out_p, record.get("kind", "film"))
+                        has_sub_unknown = any(b.get("state") == "submission_unknown" for b in blk_now)
+                except Exception:
+                    pass
+        finally:
+            run_state.outcome = RunOutcome(
+                identifier,
+                record["status"],
+                run_state.operation_id,
+                error=record.get("error"),
+                cleanup_failed=cleanup_failed,
+                has_unsettled_tasks=bool(record.get("has_unsettled_tasks")),
+                state_unreadable=bool(record.get("state_unreadable")),
+                has_submission_unknown=has_sub_unknown,
+            )
+            run_state.event.set()
+            if self._run_states.get(identifier) is run_state:
+                self._run_states.pop(identifier, None)
 
     def _sync_completed_outputs_on_zero_exit(self, request, record, lang, *, best_effort=False):
         try:
@@ -3214,7 +3237,8 @@ class Jobs:
                 popen_extra = {}
                 if os.name != "nt" and record.get("output_dir") and (Path(record["output_dir"]) / "inputs").is_dir():
                     import fcntl
-                    lock_handle = (Path(record["output_dir"]) / "inputs" / "worker.lock").open("a+b")
+                    lock_fd = control.open_safe_posix_worker_lock(record["output_dir"], create=True)
+                    lock_handle = os.fdopen(lock_fd, "r+b")
                     try:
                         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as exc:

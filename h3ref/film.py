@@ -1558,20 +1558,26 @@ def _posix_worker_lock_path(job_dir: Path) -> Path | None:
     in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
     if not in_wb and os.name != "nt":
         lock_path = job_dir / "inputs" / "worker.lock"
-        if lock_path.exists():
-            import fcntl
+        import fcntl
+        fd = -1
+        try:
+            fd = control.open_safe_posix_worker_lock(job_dir, create=False)
             try:
-                with lock_path.open("rb") as handle:
-                    try:
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        return lock_path
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except FileNotFoundError:
-                return None
-            except OSError as exc:
-                if exc.errno != errno.ENOENT:
-                    return lock_path
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return lock_path
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                return lock_path
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     return None
 
 
@@ -1584,13 +1590,12 @@ def hold_posix_worker_lock(job_dir: Path):
         return
     import fcntl
 
-    inputs_dir = job_dir / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = inputs_dir / "worker.lock"
+    lock_path = job_dir / "inputs" / "worker.lock"
     try:
-        handle = lock_path.open("a+b")
+        fd = control.open_safe_posix_worker_lock(job_dir, create=True)
     except OSError as exc:
         raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+    handle = os.fdopen(fd, "r+b")
     try:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -135,7 +135,10 @@ _PREFILL_SHOT_TEXT_FIELDS = ("camera", "action", "line", "burned_text", "text")
 def _finite_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(val):
         return None
     return val

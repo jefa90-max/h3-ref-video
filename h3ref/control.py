@@ -9,6 +9,7 @@ import contextvars
 import json
 import os
 import re
+import stat
 import sys
 import time
 import uuid
@@ -124,7 +125,62 @@ def is_reparse_or_symlink(path: Path) -> bool:
     if path.is_symlink():
         return True
     is_junc = getattr(path, "is_junction", None)
-    return bool(callable(is_junc) and is_junc())
+    if callable(is_junc):
+        return bool(is_junc())
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if attrs & reparse_flag:
+        tag = getattr(st, "st_reparse_tag", 0)
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+        if tag in (mount_tag, symlink_tag):
+            return True
+    return False
+
+
+def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
+    """Open <job_dir>/inputs/worker.lock safely on POSIX without following symlinks or blocking on FIFOs.
+
+    Raises FileNotFoundError when create=False and the lock does not exist,
+    or OSError when any parent/leaf is a symlink/junction, escapes job_dir/inputs, or is non-regular.
+    """
+    root = Path(job_dir)
+    inputs_dir = root / "inputs"
+    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+        raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
+    if create:
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        if is_reparse_or_symlink(inputs_dir):
+            raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
+    root_resolved = root.resolve()
+    inputs_resolved = inputs_dir.resolve()
+    if inputs_resolved != root_resolved / "inputs":
+        raise OSError(f"Lock directory escapes job root: {inputs_dir}")
+    lock_path = inputs_dir / "worker.lock"
+    if is_reparse_or_symlink(lock_path):
+        raise OSError(f"Refusing symlinked lock file: {lock_path}")
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if create:
+        flags |= os.O_RDWR | os.O_CREAT
+        fd = os.open(str(lock_path), flags, 0o600)
+    else:
+        flags |= os.O_RDONLY
+        fd = os.open(str(lock_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular lock file: {lock_path}")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
 
 
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
@@ -198,17 +254,29 @@ def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
 def write_control_file(job_dir: Path | str, payload: dict) -> Path:
     """Atomically write inputs/control.json without following symlinks or fixed .tmp paths."""
     inputs_dir, ctrl_path = _assert_safe_control_parent(job_dir)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     tmp_path = inputs_dir / f".control.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     fd = os.open(str(tmp_path), flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
             handle.flush()
         if is_reparse_or_symlink(ctrl_path):
             raise OSError(f"Refusing symlinked control file: {ctrl_path}")
         config.atomic_replace(tmp_path, ctrl_path)
     except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -268,12 +336,35 @@ def should_pause(
     expected_op = (os.environ.get("H3_WORKBENCH_OPERATION_ID") or "").strip()
     if not expected_op:
         return False
-    path = control_file(job_dir)
-    raw = None
+    path = safe_inputs_child(job_dir, "control.json")
+    if path is None:
+        sys.stderr.write(f"[WARN] unsafe control file {control_file(job_dir)}: SymlinkOrJunction\n")
+        sys.stderr.flush()
+        return False
+    max_control_bytes = 64 * 1024
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    raw_bytes = None
     last_exc: Exception | None = None
     for attempt in range(3):
+        fd = -1
         try:
-            raw = path.read_text(encoding="utf-8")
+            fd = os.open(str(path), flags)
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("control file is not a regular file")
+                if st.st_size > max_control_bytes:
+                    raise OSError("control file exceeds size limit")
+                chunk = handle.read(max_control_bytes + 1)
+                if len(chunk) > max_control_bytes:
+                    raise OSError("control file exceeds size limit")
+                raw_bytes = chunk
             last_exc = None
             break
         except FileNotFoundError:
@@ -286,12 +377,19 @@ def should_pause(
         except OSError as exc:
             last_exc = exc
             break
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     if last_exc is not None:
         sys.stderr.write(f"[WARN] unreadable control file {path}: {type(last_exc).__name__}\n")
         sys.stderr.flush()
         return False
     try:
-        payload = json.loads(raw or "")
+        raw = (raw_bytes or b"").decode("utf-8")
+        payload = json.loads(raw)
     except ValueError as exc:
         sys.stderr.write(f"[WARN] corrupt control file {path}: {type(exc).__name__}\n")
         sys.stderr.flush()

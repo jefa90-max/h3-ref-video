@@ -120,9 +120,34 @@ def read_context(request):
     return {'pending_stamp': pending_stamp, 'state': state, 'records': records, 'pending': pending, 'prompt_rewrite': prompt_rewrite, 'publication_current': publication_current, 'state_unreadable': unreadable, 'automatic': {}, 'path_versions': {}, 'file_versions': {}}
 
 
+def is_safe_pending_artifact_key(name) -> bool:
+    """Return True only for safe two-part relative artifact keys under clips/ or prompts/."""
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name or name.startswith("/"):
+        return False
+    path = Path(name)
+    if path.is_absolute():
+        return False
+    parts = path.parts
+    if len(parts) != 2 or parts[0] not in ("clips", "prompts"):
+        return False
+    leaf = parts[1]
+    return leaf not in ("", ".", "..") and not leaf.startswith(".")
+
+
 def artifact_context(out):
     out = Path(out)
     pending, _ = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
+    if isinstance(pending, dict) and 'files' in pending:
+        raw_files = pending.get('files')
+        if isinstance(raw_files, dict):
+            pending = dict(pending)
+            pending['files'] = {
+                k: v for k, v in raw_files.items()
+                if is_safe_pending_artifact_key(k) and isinstance(v, dict)
+            }
+        else:
+            pending = dict(pending)
+            pending['files'] = {}
     publication_current = True
     if pending.get('publishing'):
         state, _ = _read_json_safe(out / 'state.json', {'frames': {}, 'segs': {}})

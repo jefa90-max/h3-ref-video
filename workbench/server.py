@@ -1137,6 +1137,28 @@ def create_app(storage=None, env_path=None):
                 context={"path": raw_str},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
+        if is_win:
+            for ancestor in reversed(raw_out.parents):
+                if not ancestor.name:
+                    continue
+                if control.is_reparse_or_symlink(ancestor):
+                    try:
+                        target_str = os.readlink(ancestor).replace("/", "\\")
+                    except OSError:
+                        target_str = "\\\\"
+                    if (
+                        target_str.startswith("\\\\")
+                        or target_str.upper().startswith("\\??\\UNC\\")
+                        or target_str.upper().startswith("\\\\?\\UNC\\")
+                    ):
+                        return job_problem(
+                            "open_folder_unsafe_target",
+                            message("open_folder_unsafe_target", lang, path=raw_str),
+                            400,
+                            fix=message("open_folder_manual_fix", lang, path=raw_str),
+                            context={"path": raw_str},
+                            recovery={"action": "ask_human", "side_effects": "none"},
+                        )
         if control.is_reparse_or_symlink(raw_out):
             return job_problem(
                 "open_folder_unsafe_target",
@@ -1284,7 +1306,12 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json"},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         try:
             fd = os.open(str(req_path), flags)
         except FileNotFoundError:
@@ -1549,7 +1576,13 @@ def create_app(storage=None, env_path=None):
                 record = jobs.find(identifier)
                 out = Path(record['output_dir'])
             context = segments.artifact_context(out)
-            mapped = bool(kind and name in context['pending'].get('files', {}))
+            raw_pending_files = context['pending'].get('files') if isinstance(context.get('pending'), dict) else None
+            mapped = bool(
+                kind
+                and segments.is_safe_pending_artifact_key(name)
+                and isinstance(raw_pending_files, dict)
+                and name in raw_pending_files
+            )
             source = segments.visible_file(out, name, context, request.args.get('v')) if whitelisted or mapped else None
             if not source:
                 break
