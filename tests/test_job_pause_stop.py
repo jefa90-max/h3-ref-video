@@ -8051,5 +8051,164 @@ class Step11Batch2StateLockPrefillRegressionsTest(unittest.TestCase):
             self.assertEqual(resp.get_json()["code"], "job_prefill_corrupt")
 
 
+class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCase):
+    """Regressions for Step 11 segment retrieve_only mismatch, >4KB log redaction, /stop 202 polling, and prepare_downgrade."""
+
+    # Value: protects=_compute_recovery_action from advertising retrieve_only on op='segment' with submission_unknown and an inflight sibling segment; fails_when=unroutable_seg_op omits op='segment' so snapshot enables Retrieve while /resume rejects with HTTP 400; why_new=prior unroutable_seg_op tests only covered assemble/rewrite_segment/rewrite_prompts, never op='segment'; seam=none; no_claim=live UI clicks
+    def test_segment_op_with_submission_unknown_and_inflight_sibling_returns_jump_blocker(self):
+        from h3ref import film
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            out = root / "seg_unknown_sib"
+            (out / "inputs" / "segment-revu1").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            script = _sample_film(root, shots=4)
+            for idx, sh in enumerate(script["shots"]):
+                sh["start"] = idx * 6.0
+                sh["end"] = (idx + 1) * 6.0
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            for s_obj in film.plan(script["shots"]):
+                for p_obj in film.refs(script, s_obj, "shot"):
+                    if p_obj["kind"] == "frame":
+                        (out / "frames" / f"s{s_obj['idx'] + 1}-{p_obj['shot'] + 1}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            from workbench import segments as seg_mod
+            clip1 = out / "clips" / "seg1.mp4"
+            clip1.write_bytes(b"mp4-seg1")
+            clip1_ver = seg_mod.clip_version(clip1, out)
+            (out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {"file": str(clip1), "cny": 0.1},
+                    "1": {"task": "rh-sib-inflight", "provider": "runninghub", "submitted": 1700000000.0},
+                },
+            }), encoding="utf-8")
+            (out / "inputs" / "segment-revu1" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"submission_unknown": True, "provider": "runninghub"}},
+            }), encoding="utf-8")
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "revu1", "applied": False, "generated": False, "publishing": False,
+                "version": clip1_ver, "previous": {"file": str(clip1), "cny": 0.1},
+            }), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "segment", "segment": 1, "segment_revision": "revu1", "film": script,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            rec = {
+                "id": "segu1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "segment", "operation_id": "op-segu1",
+            }
+            runner.records["segu1"] = rec
+            runner.save(rec)
+
+            snap = runner.snapshot("segu1", include_logs=False)
+            self.assertEqual(snap["recovery_action"], "jump_blocker")
+            self.assertEqual(snap["blocking_target"], {"kind": "segment", "key_or_number": 1})
+            with self.assertRaises(jobs_mod.InputError):
+                runner.resume("segu1", {"RUNNINGHUB_API_KEY": "test-key"}, intent="retrieve_only")
+
+    # Value: protects=Jobs.read_log_chunk against splitting secret-redaction boundaries when an unaligned offset falls >4096 bytes into a single log line; fails_when=4096-byte lookback clamps mid-key-prefix so RUNNINGHUB_API_KEY=... regex fails and leaks suffix; why_new=prior log realignment tests only tested <100 byte lines; seam=none; no_claim=streaming multi-MB log lines
+    def test_read_log_chunk_unaligned_offset_inside_over_4kb_line_redacts_secret(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            out = root / "log_over4k"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "log4k", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-log4k",
+            }
+            runner.records["log4k"] = rec
+            runner.save(rec)
+            # At offset=4098, old 4096-byte lookback clamped line_start=2 (cutting off bytes 0..1 of the secret
+            # while secret_tail starts at byte 4100 > offset), causing self.redact() to miss and leak secret_tail!
+            secret_tail = "LEAKED_TAIL_987654321"
+            long_val = ("X" * 4100) + secret_tail
+            runner.remember_secrets({"RUNNINGHUB_API_KEY": long_val})
+            line_bytes = f"{long_val}\nnext line\n".encode("utf-8")
+            (runner.storage / "jobs" / "log4k.log").write_bytes(line_bytes)
+
+            res = runner.read_log_chunk("log4k", offset=4098, limit=16384)
+            self.assertNotIn(secret_tail, res["chunk"], "secret tail leaked across 4096-byte lookback boundary")
+            self.assertIn("next line", res["chunk"])
+
+            # Also verify that when the true enclosing line exceeds limit, unaligned offset emits truncation marker.
+            res_small = runner.read_log_chunk("log4k", offset=4098, limit=1024)
+            self.assertNotIn(secret_tail, res_small["chunk"])
+            self.assertIn("[line truncated:", res_small["chunk"])
+
+    # Value: protects=GET /api/jobs/<id> poll_url contract after restart-recovery /stop returns 202 on interrupted+stop_requested; fails_when=snapshot never transitions interrupted+stop_requested to stopped after orphan worker exits; why_new=prior restart-recovery test only re-called POST /stop, never polled GET poll_url; seam=none; no_claim=real OS orphan exit timing
+    def test_restart_recovery_stop_202_poll_url_transitions_to_stopped_when_orphan_exits(self):
+        from workbench import jobs as jobs_mod
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = root / "st"
+            (st / "jobs").mkdir(parents=True)
+            out = root / "rr_poll"
+            (out / "inputs").mkdir(parents=True)
+            (st / "jobs" / "rrp1.json").write_text(json.dumps({
+                "id": "rrp1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "interrupted", "error": "interrupted",
+                "lang": "en", "operation": "pipeline", "operation_id": "op-rrp1",
+                "stop_requested": True, "pid": 77711,
+            }), encoding="utf-8")
+            app = create_app(storage=st, env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            client = app.test_client()
+            headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+
+            alive = {"v": True}
+            with mock.patch.object(runner, "_record_owns_live_process", side_effect=lambda *_a, **_kw: (alive["v"], 77711 if alive["v"] else None)):
+                r_stop = client.post("/api/jobs/rrp1/stop", json={"operation_id": "op-rrp1"}, headers=headers)
+                self.assertEqual(r_stop.status_code, 202)
+                poll_url = r_stop.get_json()["poll_url"]
+                self.assertEqual(poll_url, "/api/jobs/rrp1")
+
+                # Orphan exits; polling GET poll_url must settle the record to status='stopped'.
+                alive["v"] = False
+                r_poll = client.get(poll_url, headers={"Accept-Language": "en"})
+                self.assertEqual(r_poll.status_code, 200)
+                body = r_poll.get_json()
+                self.assertEqual(body["status"], "stopped")
+                self.assertIsNone(body.get("error"))
+                self.assertFalse(body.get("stop_requested"))
+                self.assertEqual(runner.records["rrp1"]["status"], "stopped")
+
+    # Value: protects=scripts/prepare_downgrade.py against failing open when inputs/frame-edit.json or segment-edit.json vanished on non-demo film job with has_unsettled_tasks=True; fails_when=downgrade only checks state.json.exists() and converts record to interrupted; why_new=prior downgrade tests only deleted state.json, never inputs/frame-edit.json or inputs/segment-edit.json; seam=none; no_claim=multi-process filesystem races
+    def test_prepare_downgrade_blocks_missing_frame_and_segment_edit_when_has_unsettled_tasks(self):
+        import scripts.prepare_downgrade as dg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, (op_name, expected_file) in enumerate((("frame", "frame-edit.json"), ("segment", "segment-edit.json")), start=1):
+                wb = root / f"wb_{op_name}"
+                (wb / "jobs").mkdir(parents=True)
+                out = root / f"out_{op_name}"
+                (out / "inputs").mkdir(parents=True)
+                (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+                # Intentionally omit inputs/frame-edit.json or inputs/segment-edit.json!
+                (wb / "jobs" / f"dg{idx}.json").write_text(json.dumps({
+                    "id": f"dg{idx}", "kind": "film", "demo": False, "output_dir": str(out),
+                    "status": "paused", "operation": op_name, "has_unsettled_tasks": True, "state_unreadable": False,
+                }), encoding="utf-8")
+                converted, ids, blockers = dg_mod.prepare_downgrade(wb, dry_run=True)
+                self.assertEqual(converted, 0, f"expected downgrade blocked for missing {expected_file}")
+                self.assertEqual(ids, [])
+                self.assertTrue(any(expected_file in b for b in blockers), blockers)
+
+
 if __name__ == "__main__":
     unittest.main()

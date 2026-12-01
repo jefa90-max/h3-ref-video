@@ -1538,6 +1538,29 @@ class ColabRuntimeTest(unittest.TestCase):
             for entry in mgr._logs_tail("secondary"):
                 self.assertLessEqual(len(entry), 65536 + 64)
 
+    # Value: protects=ColabRuntimeManager.status() against multi-ten-MiB JSON response blowup from large ASCII/Unicode slot logs and duplicated primary logs; fails_when=200 lines x 64KB across two slots serializes to >20 MiB per status poll; why_new=prior log cap test only checked 25 short lines, never large multi-KB lines across both slots; seam=none; no_claim=real Colab runtime output
+    def test_status_enforces_total_log_byte_budget(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            big_unicode = "中" * 8000  # ~48 KB when JSON-escaped with ensure_ascii=True
+            for idx in range(200):
+                mgr._append_log(f"p-{idx}-{big_unicode}", slot="primary")
+                mgr._append_log(f"s-{idx}-{big_unicode}", slot="secondary")
+            mgr._append_log("LATEST_PRIMARY_LINE", slot="primary")
+            mgr._append_log("LATEST_SECONDARY_LINE", slot="secondary")
+            env = {"COMFYUI_URL": "https://demo.trycloudflare.com", "COLAB_BIN": ""}
+            with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+                 patch.object(colab_runtime, "find_colab_bin", return_value=None):
+                st = mgr.status(env)
+            serialized = json.dumps(st, ensure_ascii=True).encode("ascii")
+            self.assertLessEqual(len(serialized), 512 * 1024, f"status payload too large: {len(serialized)} bytes")
+            self.assertTrue(st["logs_truncated"])
+            self.assertTrue(st["managed_nodes"][0]["logs_truncated"])
+            self.assertTrue(st["managed_nodes"][1]["logs_truncated"])
+            self.assertIn("LATEST_PRIMARY_LINE", st["logs"][-1])
+            self.assertIn("LATEST_SECONDARY_LINE", st["managed_nodes"][1]["logs"][-1])
+
 
 if __name__ == "__main__":
     unittest.main()
