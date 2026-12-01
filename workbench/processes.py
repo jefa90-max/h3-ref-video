@@ -38,6 +38,104 @@ def windows_process_alive(pid):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+class _FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+def windows_process_create_time(pid):
+    """Return 'win:<100ns-FILETIME>' for a live Windows PID, 'inaccessible' on ACCESS_DENIED, or None if dead."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:
+            return None
+        if error == 5:
+            return "inaccessible"
+        return None
+    try:
+        created, exited, kernel_t, user_t = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+        if not kernel.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_t), ctypes.byref(user_t)
+        ):
+            return None
+        ft = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        return f"win:{ft}"
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def windows_terminate_verified_pid(pid, expected_identity, timeout=5.0):
+    """Terminate a Windows process ONLY after verifying its creation time matches expected_identity."""
+    if not expected_identity or not isinstance(expected_identity, str) or not expected_identity.startswith("win:"):
+        raise PermissionError(f"Refusing to terminate unverified Windows pid={pid}")
+    actual = windows_process_create_time(pid)
+    if actual is None:
+        return
+    if actual != expected_identity:
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.TerminateProcess.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    # PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:
+            return
+        raise ctypes.WinError(error)
+    try:
+        # Re-verify on the opened handle before terminating to prevent PID-reuse TOCTOU.
+        created, exited, kernel_t, user_t = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+        if not kernel.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_t), ctypes.byref(user_t)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ft = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        if f"win:{ft}" != expected_identity:
+            return
+        if not kernel.TerminateProcess(handle, 1):
+            error = ctypes.get_last_error()
+            if windows_process_create_time(pid) != expected_identity:
+                return
+            raise ctypes.WinError(error)
+        wait_res = kernel.WaitForSingleObject(handle, int(max(timeout, 0.1) * 1000))
+        if wait_res != 0:
+            raise TimeoutError(f"Timed out waiting for verified Windows pid={pid} to exit")
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class JobBasicLimits(ctypes.Structure):
     _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
                 ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),

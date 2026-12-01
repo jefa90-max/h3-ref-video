@@ -120,9 +120,12 @@ def valid_revision(value) -> bool:
     return isinstance(value, str) and bool(REVISION_RE.fullmatch(value))
 
 
-def is_reparse_or_symlink(path: Path) -> bool:
+def is_reparse_or_symlink(path: Path | str) -> bool:
     """Return True if path is a POSIX symlink or Windows NTFS junction/symlink."""
-    if path.is_symlink():
+    if isinstance(path, Path):
+        if path.is_symlink():
+            return True
+    elif os.path.islink(path):
         return True
     is_junc = getattr(path, "is_junction", None)
     if callable(is_junc):
@@ -183,10 +186,13 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
+SAFE_JSON_MAX_BYTES = 10 * 1024 * 1024
+
+
 def safe_read_json(
     path: Path | str,
     *,
-    max_bytes: int = 10 * 1024 * 1024,
+    max_bytes: int = SAFE_JSON_MAX_BYTES,
     require_dict: bool = True,
 ):
     """Safely read a regular JSON file without following symlinks/junctions or blocking on FIFOs.
@@ -261,6 +267,70 @@ def safe_read_text_bounded(path: Path | str, *, max_bytes: int = 2 * 1024 * 1024
                 os.close(fd)
             except OSError:
                 pass
+
+
+def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
+    """Resolve a direct child of <out_dir> without traversal, symlinks, or NTFS junctions."""
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+        return None
+    root = Path(out_dir)
+    if is_reparse_or_symlink(root):
+        return None
+    try:
+        root_resolved = root.resolve()
+        candidate = root / name
+        if is_reparse_or_symlink(candidate):
+            return None
+        resolved = candidate.resolve()
+        if resolved.parent != root_resolved:
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def atomic_write_text_safe(path: Path | str, text: str) -> None:
+    """Atomically write UTF-8 text via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
+    path_cls = type(path) if isinstance(path, Path) else Path
+    target_str = os.fspath(path)
+    parent_str = os.path.dirname(target_str) or "."
+    base_name = os.path.basename(target_str)
+    if is_reparse_or_symlink(path_cls(parent_str)) or is_reparse_or_symlink(path_cls(target_str)):
+        raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+    raw_bytes = text.encode("utf-8")
+    tmp_str = os.path.join(parent_str, f".{base_name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(tmp_str, flags, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(raw_bytes)
+        if is_reparse_or_symlink(path_cls(target_str)):
+            raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+        config.atomic_replace(path_cls(tmp_str), path_cls(target_str))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_str)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json_safe(path: Path | str, value) -> None:
+    """Atomically write indented JSON using atomic_write_text_safe."""
+    atomic_write_text_safe(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:

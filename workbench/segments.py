@@ -85,11 +85,17 @@ def clip_version(path, out):
 def read_context(request):
     """One immutable read context per snapshot, including an interrupted publication."""
     out = Path(request['output_dir'])
+    state_path = control.safe_output_child(out, 'state.json')
+    seg_edit_path = control.safe_inputs_child(out, 'segment-edit.json')
+    rw_path = control.safe_inputs_child(out, 'prompt-rewrite.json')
     pending_stamp = (
-        clip_version(out / 'inputs' / 'segment-edit.json', out),
-        clip_version(out / 'inputs' / 'prompt-rewrite.json', out),
+        clip_version(seg_edit_path, out) if seg_edit_path is not None else None,
+        clip_version(rw_path, out) if rw_path is not None else None,
     )
-    raw_state, state_bad = _read_json_safe(out / 'state.json', {'frames': {}, 'segs': {}})
+    if state_path is None:
+        raw_state, state_bad = {'frames': {}, 'segs': {}}, True
+    else:
+        raw_state, state_bad = _read_json_safe(state_path, {'frames': {}, 'segs': {}})
     state = raw_state if isinstance(raw_state, dict) else {'frames': {}, 'segs': {}}
     unreadable = bool(state_bad)
     if state.get('frames') is not None and not isinstance(state.get('frames'), dict):
@@ -102,10 +108,16 @@ def read_context(request):
         state = {**state, 'segs': {}}
     elif not isinstance(state.get('segs'), dict):
         state = {**state, 'segs': {}}
-    raw_pending, pending_bad = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
+    if seg_edit_path is None:
+        raw_pending, pending_bad = {}, True
+    else:
+        raw_pending, pending_bad = _read_json_safe(seg_edit_path, {})
     pending = raw_pending if isinstance(raw_pending, dict) else {}
     unreadable = unreadable or bool(pending_bad)
-    raw_prompt_rw, rw_bad = _read_json_safe(out / 'inputs' / 'prompt-rewrite.json', {})
+    if rw_path is None:
+        raw_prompt_rw, rw_bad = {}, True
+    else:
+        raw_prompt_rw, rw_bad = _read_json_safe(rw_path, {})
     prompt_rewrite = raw_prompt_rw if isinstance(raw_prompt_rw, dict) else {}
     unreadable = unreadable or bool(rw_bad)
     raw_segs_map = state.get('segs') or {}
@@ -232,7 +244,8 @@ def is_safe_staged_artifact_path(out: Path | str, revision, candidate_path, expe
 
 def artifact_context(out):
     out = Path(out)
-    pending, _ = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
+    seg_edit_path = control.safe_inputs_child(out, 'segment-edit.json')
+    pending, _ = _read_json_safe(seg_edit_path, {}) if seg_edit_path is not None else ({}, True)
     if isinstance(pending, dict) and 'files' in pending:
         raw_files = pending.get('files')
         pending = dict(pending)
@@ -1054,10 +1067,12 @@ def preflight(request, env):
             targets = film.plan(request['film']['shots'])
         out = Path(request['output_dir'])
         context = read_context(request)
+        _require_readable_context(request, context, number=request.get('segment') if request['operation'] == 'rewrite_segment' else None)
         _ensure_no_locked_segments(request, context, target_number=request.get('segment') if request['operation'] == 'rewrite_segment' else None)
         for seg in targets:
             number = seg['idx'] + 1
             pending_seg, staged_seg = attempt_record(request, context, number)
+            _require_readable_context(request, context, number=number)
             attempted = staged_seg if pending_seg else context['records'].get(str(seg['idx']), {})
             if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
                 raise InputError('segment_locked', number=number)
@@ -1084,7 +1099,10 @@ def preflight(request, env):
     if '_segment_preparation' in request:
         pending = request['_segment_preparation'] or {}
     else:
-        pending, pend_bad = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
+        seg_edit_path = control.safe_inputs_child(out, 'segment-edit.json')
+        if seg_edit_path is None:
+            raise InputError('segment_changed', number=request['segment'])
+        pending, pend_bad = _read_json_safe(seg_edit_path, {})
         if pend_bad:
             raise InputError('segment_changed', number=request['segment'])
     if pending.get('applied') or pending.get('generated'):
@@ -1092,7 +1110,12 @@ def preflight(request, env):
     staged, staged_bad = _read_staged_segment(out, pending, str(segment['idx']))
     if staged_bad:
         raise InputError('segment_changed', number=request['segment'])
-    raw_state, _ = _read_json_safe(out / 'state.json', {})
+    state_path = control.safe_output_child(out, 'state.json')
+    if state_path is None:
+        raise InputError('segment_changed', number=request['segment'])
+    raw_state, raw_state_bad = _read_json_safe(state_path, {})
+    if raw_state_bad:
+        raise InputError('segment_changed', number=request['segment'])
     raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
     raw_active = raw_segs.get(str(segment['idx'])) if isinstance(raw_segs, dict) else {}
     active_rec = raw_active if isinstance(raw_active, dict) else {}
@@ -1140,6 +1163,7 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
     selected_segment(request, number)
     out = Path(request['output_dir'])
     context = read_context(request)
+    _require_readable_context(request, context, number=number)
     previous = context['records'].get(str(number - 1), {})
     other = context['pending']
     other_num = other.get('number') if isinstance(other, dict) else None
@@ -1147,9 +1171,11 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
         if not _valid_segment_number(other_num):
             raise InputError('segment_changed', number=number)
         other_pending, other_record = attempt_record(request, context, other_num)
+        _require_readable_context(request, context, number=other_num)
         if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
             raise InputError('segment_locked', number=other_num)
     pending, staged = attempt_record(request, context, number)
+    _require_readable_context(request, context, number=number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
@@ -1302,7 +1328,12 @@ def _regenerate(request):
     if staged_dir is None or control.safe_staged_state_path(out, pending.get("revision")) is None:
         raise InputError("segment_changed", number=number)
     staged = film.Job(staged_dir)
-    raw_active_state, _ = _read_json_safe(out / "state.json", {})
+    active_state_path = control.safe_output_child(out, "state.json")
+    if active_state_path is None:
+        raise InputError("segment_changed", number=number)
+    raw_active_state, active_state_bad = _read_json_safe(active_state_path, {})
+    if active_state_bad:
+        raise InputError("segment_changed", number=number)
     raw_active_segs = raw_active_state.get("segs") if isinstance(raw_active_state, dict) else {}
     raw_active_rec = raw_active_segs.get(index) if isinstance(raw_active_segs, dict) else {}
     active_rec = raw_active_rec if isinstance(raw_active_rec, dict) else {}
@@ -1400,8 +1431,14 @@ def regenerate(request):
         raise
 
 
+def _require_readable_context(request, context, *, number=None):
+    if context.get('state_unreadable') or context.get('staged_bad'):
+        raise InputError('segment_changed', number=number or request.get('segment') or 1)
+
+
 def require_committed_publication(request):
     context = read_context(request)
+    _require_readable_context(request, context)
     pending = context['pending']
     if pending and not pending.get('applied'):
         pnum = pending.get('number')
@@ -1409,6 +1446,7 @@ def require_committed_publication(request):
             raise InputError('segment_publishing', number=pnum if _valid_segment_number(pnum) else (request.get('segment') or 1))
         if _valid_segment_number(pnum):
             pend_seg, staged_rec = attempt_record(request, context, pnum)
+            _require_readable_context(request, context, number=pnum)
             if staged_clip_ready(pend_seg, staged_rec):
                 raise InputError('segment_publishing', number=pnum)
 
@@ -1481,12 +1519,14 @@ def _write_text_atomic(path: Path, content: str):
 
 
 def _ensure_no_locked_segments(request, context, *, target_number=None):
+    _require_readable_context(request, context, number=target_number)
     other = context['pending']
     other_num = other.get('number') if isinstance(other, dict) else None
     if other and not other.get('applied') and (target_number is None or other_num != target_number):
         if not _valid_segment_number(other_num):
             raise InputError('segment_changed', number=target_number or 1)
         other_pending, other_record = attempt_record(request, context, other_num)
+        _require_readable_context(request, context, number=other_num)
         if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
             raise InputError('segment_locked', number=other_num)
 
@@ -1498,6 +1538,7 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     _ensure_no_locked_segments(request, context, target_number=number)
     previous = context['records'].get(str(number - 1), {})
     pending, staged = attempt_record(request, context, number)
+    _require_readable_context(request, context, number=number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
@@ -1583,6 +1624,7 @@ def prepare_rewrite_prompts(request, scope='missing'):
         number = seg['idx'] + 1
         rec = context['records'].get(str(seg['idx']), {})
         pending, staged = attempt_record(request, context, number)
+        _require_readable_context(request, context, number=number)
         attempted = staged if pending else rec
         if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
             raise InputError('segment_locked', number=number)

@@ -1707,7 +1707,13 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
     pics = {s["idx"]: refs(film, s, mode) for s in segs}
     _publish_preflight(job, *candidate, normalized_times=normalized_times)
     paused_at_start = bool(pause_check is not None and pause_check())
-    if redo and not drain_only and not paused_at_start and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
+    if (
+        redo
+        and not drain_only
+        and not paused_at_start
+        and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None
+        and not (pause_check is not None and pause_check())
+    ):
         invalidate_segments(job, mode, redo)
     job.state["t_start"] = time.time()
     job.save()

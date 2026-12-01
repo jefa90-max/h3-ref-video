@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from h3ref import config  # noqa: E402
+from h3ref import config, control  # noqa: E402
 from workbench.instance import single_instance  # noqa: E402
-from workbench.jobs import ACTIVE_STATUSES, _posix_group_alive, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
+from workbench.jobs import ACTIVE_STATUSES, _pid_reused, _posix_group_alive, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -27,7 +27,14 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
     blockers: list[str] = []
     unreadable = False
 
-    state, state_bad = _safe_read_json_dict(out_dir / "state.json")
+    if control.is_reparse_or_symlink(out_dir):
+        return [], True
+
+    state_path = control.safe_output_child(out_dir, "state.json")
+    if state_path is None:
+        state, state_bad = None, True
+    else:
+        state, state_bad = _safe_read_json_dict(state_path)
     if state_bad:
         unreadable = True
     elif state is not None:
@@ -48,7 +55,11 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
                 ):
                     blockers.append(f"state.json:frames.{key} (task={rec['task']})")
 
-    frame_edit, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+    fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
+    if fe_path is None:
+        frame_edit, fe_bad = None, True
+    else:
+        frame_edit, fe_bad = _safe_read_json_dict(fe_path)
     if fe_bad:
         unreadable = True
     elif frame_edit and not frame_edit.get("applied"):
@@ -89,6 +100,9 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             jid = str(record.get("id") or path.stem)
             status = record.get("status")
             out_raw = record.get("output_dir")
+            if out_raw is not None and not isinstance(out_raw, str):
+                blockers.append(f"job {jid}: invalid non-string output_dir in job metadata")
+                continue
             out_dir = Path(out_raw) if out_raw else None
 
             if status in ACTIVE_STATUSES:
@@ -102,20 +116,25 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 )
                 continue
             pid = record.get("pid")
+            pid_reused = _pid_reused(pid, record.get("pid_identity"))
             if out_dir and os.name != "nt" and worker_locked(str(out_dir)):
                 blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
                 continue
-            if os.name != "nt" and status == "interrupted" and _posix_group_alive(pid):
+            if os.name != "nt" and status == "interrupted" and not pid_reused and _posix_group_alive(pid):
                 blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
                 continue
             has_posix_lock = bool(os.name != "nt" and out_dir and (out_dir / "inputs" / "worker.lock").exists())
             skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or has_posix_lock)
-            if not skip_posix_pid and pid and pid != os.getpid() and process_alive(pid):
+            if not skip_posix_pid and not pid_reused and pid and pid != os.getpid() and process_alive(pid):
                 blockers.append(f"job {jid}: worker pid={pid} is still alive")
                 continue
 
             if record.get("kind") == "film":
-                if out_dir is None or not out_dir.is_dir():
+                try:
+                    out_is_dir = bool(out_dir is not None and out_dir.is_dir())
+                except OSError:
+                    out_is_dir = False
+                if not out_is_dir:
                     missing_flags = (
                         not record.get("demo")
                         and status != "succeeded"

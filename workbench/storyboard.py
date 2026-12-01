@@ -173,14 +173,33 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
     return descriptions
 
 
-def review_state(out):
-    saved, _ = read_json_safe(out / "inputs" / "review.json", {"dirty_segments": []})
+def review_state(out, *, strict: bool = False):
+    out_path = Path(out)
+    review_path = control.safe_inputs_child(out_path, "review.json")
+    if review_path is None:
+        if strict:
+            raise OSError(f"Unsafe review.json path under {out_path}")
+        saved, rev_bad = {"dirty_segments": []}, True
+    else:
+        saved, rev_bad = read_json_safe(review_path, {"dirty_segments": []})
+        if strict and rev_bad:
+            raise OSError(f"Unreadable review.json: {review_path}")
     dirty = saved.get("dirty_segments")
     if not isinstance(dirty, list):
+        if strict and dirty is not None:
+            raise OSError(f"Invalid dirty_segments in {review_path}")
         saved = {**saved, "dirty_segments": []}
     else:
         saved = {**saved, "dirty_segments": [x for x in dirty if isinstance(x, int) and not isinstance(x, bool)]}
-    request, _ = read_json_safe(out / "inputs" / "request.json", {})
+    req_path = control.safe_inputs_child(out_path, "request.json")
+    if req_path is None:
+        if strict:
+            raise OSError(f"Unsafe request.json path under {out_path}")
+        request, req_bad = {}, True
+    else:
+        request, req_bad = read_json_safe(req_path, {})
+        if strict and req_bad:
+            raise OSError(f"Unreadable request.json: {req_path}")
     if request.get("operation") == "pipeline" and request.get("reset_applied"):
         raw_redo = request.get("redo")
         applied = {x for x in raw_redo if isinstance(x, int) and not isinstance(x, bool)} if isinstance(raw_redo, list) else set()
@@ -191,8 +210,12 @@ def review_state(out):
 def review_status(request, descriptions):
     out = Path(request["output_dir"])
     saved = review_state(out)
-    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
-    active_pending = bool(pending and not pending.get("applied"))
+    fe_path = control.safe_inputs_child(out, "frame-edit.json")
+    if fe_path is None:
+        pending, fe_bad = {}, True
+    else:
+        pending, fe_bad = read_json_safe(fe_path, {})
+    active_pending = bool(fe_bad or (pending and not pending.get("applied")))
     versions = []
     for description in descriptions:
         path = Path(description["path"])
@@ -303,7 +326,7 @@ def regenerate(request):
 
     # Persist invalidation before swapping pixels. A crash can resume this transaction
     # without paying again; the old image stays available until download succeeds.
-    review = review_state(out)
+    review = review_state(out, strict=True)
     review["dirty_segments"] = sorted(set(review["dirty_segments"]) | {description["segment"]})
     review.pop("confirmed_version", None)
     write_json(out / "inputs" / "review.json", review)
@@ -369,7 +392,10 @@ def run(request):
                     planned_count = len(film.plan(film.load(out / "inputs" / "film.json", check_images=False, normalized_times=True)["shots"]))
                 except (SystemExit, film.FilmValidationError) as exc:
                     raise InputError("film_invalid", detail=str(exc)) from exc
-            if film.unaffected_segment_blocker(fjob, request["frames"], request.get("redo", []), planned_count=planned_count) is None:
+            if (
+                film.unaffected_segment_blocker(fjob, request["frames"], request.get("redo", []), planned_count=planned_count) is None
+                and not control.should_pause(out)
+            ):
                 film.invalidate_segments(fjob, request["frames"], request.get("redo", []))
                 request["reset_applied"] = True
                 write_json(out / "inputs" / "request.json", request)
@@ -382,7 +408,7 @@ def run(request):
                 opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):
                     run_redo = list(request.get("redo") or [])
-                if request.get("drain_no_assemble") or review_state(out).get("dirty_segments"):
+                if request.get("drain_no_assemble") or review_state(out, strict=True).get("dirty_segments"):
                     opt_kw["no_assemble"] = True
             film.run(out, out / "inputs" / "film.json", request["frames"], run_redo, **opt_kw)
         finally:

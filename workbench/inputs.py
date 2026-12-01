@@ -530,7 +530,9 @@ def preflight(job, env):
         if operation == "frame":
             frame_downloaded = False
             if drain_only and out is not None:
-                fe_doc, fe_bad = read_json_safe(out / "inputs" / "frame-edit.json", {})
+                from h3ref import control
+                fe_path = control.safe_inputs_child(out, "frame-edit.json")
+                fe_doc, fe_bad = read_json_safe(fe_path, {}) if fe_path is not None else ({}, True)
                 frame_downloaded = bool(
                     not fe_bad and fe_doc and not fe_doc.get("applied") and fe_doc.get("downloaded")
                 )
@@ -555,7 +557,15 @@ def preflight(job, env):
                     except ValueError:
                         invalid("COMFYUI_URL", "[URL]", "choice")
                     merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
-                    check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
+                    check_env = (
+                        config.drain_video_env(env, comfyui_urls=merged_urls)
+                        if drain_only
+                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
+                    )
+                elif drain_only:
+                    check_env = config.drain_video_env(env)
+            elif drain_only:
+                check_env = config.drain_video_env(env)
         required.extend(video_provider_missing_keys(provider, check_env))
     if needs_rewrite or needs_composition:
         names = config.llm_settings(env)["key_names"]

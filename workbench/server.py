@@ -64,6 +64,7 @@ _MACOS_BLOCKED_SUFFIXES = frozenset({
 _WINDOWS_LOCAL_VERBATIM_DRIVE_RE = re.compile(r"^(?:\\\\\?|\\\?\?)\\([A-Za-z]:)(?:\\(.*))?$")
 _WINDOWS_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _WINDOWS_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_WINDOWS_NT_NAMESPACE_RE = re.compile(r"^\\(?:device|global\?\?|dosdevices|basenamedobjects)(?:\\|$)", re.I)
 
 
 def _is_windows() -> bool:
@@ -71,7 +72,7 @@ def _is_windows() -> bool:
 
 
 def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path | None:
-    """Return local target Path if safe, or None for UNC, device namespaces, or empty targets."""
+    """Return local target Path if safe, or None for UNC, device/NT namespaces, or empty targets."""
     if not isinstance(raw_target, str) or not raw_target:
         return None
     norm = raw_target.replace("/", "\\")
@@ -79,7 +80,9 @@ def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path
     if local_verbatim:
         drive, rest = local_verbatim.group(1), local_verbatim.group(2) or ""
         return Path(f"{drive}\\{rest}")
-    if norm.startswith("\\\\") or norm.upper().startswith("\\??\\"):
+    if norm.startswith("\\\\") or norm.upper().startswith("\\??\\") or _WINDOWS_NT_NAMESPACE_RE.match(norm):
+        return None
+    if os.name == "nt" and norm.startswith("\\"):
         return None
     if _WINDOWS_DRIVE_REL_RE.match(raw_target):
         return None
@@ -1384,7 +1387,7 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json"},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        max_prefill_bytes = 10 * 1024 * 1024
+        max_prefill_bytes = control.SAFE_JSON_MAX_BYTES
         try:
             with os.fdopen(fd, "rb") as handle:
                 fd = -1
@@ -1427,7 +1430,7 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json", "line": exc.lineno},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return job_problem(
                 "job_prefill_corrupt",
                 message("job_prefill_corrupt", lang, detail=str(exc)),
