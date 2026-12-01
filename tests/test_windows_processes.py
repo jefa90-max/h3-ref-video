@@ -283,6 +283,35 @@ class WindowsJobOwnership(unittest.TestCase):
             owned2.wait_for_exit(child)
         child.wait.assert_called_once()
 
+    # Value: protects=workbench/processes.py windows_process_create_time and windows_terminate_verified_pid against Windows PID reuse; fails_when=mismatched creation FILETIME still invokes TerminateProcess or invalid identity is accepted; why_new=new Windows PID creation-time verification helper added for Pass 3 B2/B3 crash recovery; seam=none; no_claim=real Win32 kernel32 execution (mocked WinDLL)
+    def test_windows_process_create_time_and_verified_terminate_guard_pid_reuse(self):
+        fake_kernel = Mock()
+        fake_kernel.OpenProcess.return_value = 0x555
+        fake_kernel.CloseHandle.return_value = 1
+        fake_kernel.TerminateProcess.return_value = 1
+        fake_kernel.WaitForSingleObject.return_value = 0
+
+        def _fill_times(_h, created_ptr, _ex, _kt, _ut):
+            created_ptr._obj.dwLowDateTime = 0x00001234
+            created_ptr._obj.dwHighDateTime = 0x00000002
+            return 1
+
+        fake_kernel.GetProcessTimes.side_effect = _fill_times
+        expected = f"win:{(0x00000002 << 32) | 0x00001234}"
+
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=fake_kernel):
+            self.assertEqual(processes.windows_process_create_time(4321), expected)
+            # 1. Mismatched expected identity (PID reused) must NOT call TerminateProcess!
+            processes.windows_terminate_verified_pid(4321, "win:999999")
+            fake_kernel.TerminateProcess.assert_not_called()
+            # 2. Matching identity DOES invoke TerminateProcess + WaitForSingleObject.
+            processes.windows_terminate_verified_pid(4321, expected)
+            fake_kernel.TerminateProcess.assert_called_once_with(0x555, 1)
+            fake_kernel.WaitForSingleObject.assert_called_once()
+            # 3. Unverified non-win identity raises PermissionError.
+            with self.assertRaises(PermissionError):
+                processes.windows_terminate_verified_pid(4321, None)
+
 
 
 @unittest.skipIf(os.name == "nt", "requires POSIX process groups")

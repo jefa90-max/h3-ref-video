@@ -619,4 +619,3 @@ test("PR 1 legacy-UI adapter handles stopped stage, errorless submission_unknown
   assert.equal(select("resume-hint").textContent, enMessages.resumeBlockedHint);
 });
 
-
