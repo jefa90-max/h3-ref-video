@@ -7621,6 +7621,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 "operation": "pipeline", "operation_id": "op-err1", "output_dir": str(out_dir),
             }), encoding="utf-8")
             app = create_app(storage=st, env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
             client = app.test_client()
             hdr = {"X-Workbench": "1"}
 
@@ -7652,6 +7653,182 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 self.assertEqual(body["code"], "job_control_write_failed")
                 self.assertEqual(body["recovery"]["side_effects"], "none")
                 self.assertTrue(body.get("instance"))
+
+
+class Step11Batch1SafetyRegressionsTest(unittest.TestCase):
+    """Regressions for Step 11 P0 safety, pause, stop-grace, and delete guards."""
+
+    # Value: protects=POSIX _terminate_verified_orphan and Jobs.__init__ startup stop recovery against signaling unverified PIDs when current identity is unreadable; fails_when=_pid_reused returns False on None/inaccessible identity and killpg fires; why_new=prior PID reuse test only tested explicit mismatch (OLD!=NEW), not unreadable current identity; seam=none; no_claim=real OS PID reuse race
+    @unittest.skipIf(os.name == "nt", "POSIX orphan killpg guard")
+    def test_terminate_verified_orphan_and_startup_fail_closed_when_pid_identity_unreadable(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "orphan_unreadable"
+            (out / "inputs").mkdir(parents=True)
+
+            # 1. Direct _terminate_verified_orphan with live PID, unreadable current identity, unlocked worker.lock:
+            #    must raise PermissionError and NEVER call os.killpg or os.kill.
+            with mock.patch.object(jobs_mod, "process_alive", return_value=True), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=True), \
+                 mock.patch.object(jobs_mod, "capture_process_identity", return_value=None), \
+                 mock.patch.object(jobs_mod, "probe_worker_lock", return_value="unlocked"), \
+                 mock.patch.object(os, "killpg") as m_killpg, \
+                 mock.patch.object(os, "kill") as m_kill:
+                with self.assertRaises(PermissionError):
+                    jobs_mod._terminate_verified_orphan(88888, "posix:OLD_START_TIME", out)
+            m_killpg.assert_not_called()
+            m_kill.assert_not_called()
+
+            # 2. Startup recovery for status='stopping' with unreadable current identity must NOT spawn orphan killpg.
+            st = root / "st_unreadable"
+            (st / "jobs").mkdir(parents=True)
+            (st / "jobs" / "unrstop.json").write_text(json.dumps({
+                "id": "unrstop", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "stopping", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-us1",
+                "pid": 88888, "pid_identity": "posix:OLD_START_TIME",
+            }), encoding="utf-8")
+            with mock.patch.object(jobs_mod, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs_mod, "probe_worker_lock", return_value="unlocked"), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=True), \
+                 mock.patch.object(jobs_mod, "process_alive", return_value=True), \
+                 mock.patch.object(jobs_mod, "capture_process_identity", return_value=None), \
+                 mock.patch.object(jobs_mod, "_terminate_verified_orphan") as m_term:
+                runner = jobs_mod.Jobs(root, st)
+                self.addCleanup(runner.close)
+                self.assertEqual(runner.records["unrstop"]["status"], "interrupted")
+                self.assertTrue(runner.records["unrstop"].get("stop_requested"))
+            m_term.assert_not_called()
+
+    # Value: protects=film._run_locked and Jobs._sync_completed_outputs_on_zero_exit against swallowing JobPaused when frame_failures and drain_only/pause coincide; fails_when=except control.JobPaused: pass returns job.dir (exit 0) and settles pausing/drain_only job as succeeded; why_new=prior drain_only frame tests had missing PNGs (stage_frames raised before line 1734), never existing PNG + error; seam=none; no_claim=live video provider calls
+    def test_drain_only_and_pausing_with_frame_failures_raises_job_paused_not_succeeded(self):
+        from h3ref import control, film
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "drain_fail_pause"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            script = _sample_film(root, shots=2)
+            film_path = out / "inputs" / "film.json"
+            film_path.write_text(json.dumps(script), encoding="utf-8")
+            # Both prior frame PNGs exist on disk so stage_frames 'incomplete' is empty,
+            # while s1-1 carries an error and seg 0 has an in-flight video task.
+            (out / "frames" / "s1-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (out / "frames" / "s1-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            job_obj = film.Job(out)
+            job_obj.put("frames", "s1-1", error="moderation rejected")
+            job_obj.put("segs", "0", task="rh-seg-inflight", provider="runninghub")
+
+            with mock.patch.object(film, "stage_generate", side_effect=control.JobPaused()):
+                with self.assertRaises(control.JobPaused):
+                    film.run(out, film_path, "shot", drain_only=True, should_pause=lambda: True)
+
+            # Defense-in-depth: _sync_completed_outputs_on_zero_exit must return 'paused' (not 'succeeded')
+            # when record is 'pausing' or request has drain_only=True with unresolved frame_failures.
+            job_obj.state["frame_failures"] = ["s1-1"]
+            job_obj.save()
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            req_pipe = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "drain_only": True, "film": script,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req_pipe), encoding="utf-8")
+            rec_pipe = {
+                "id": "dfp1", "kind": "film", "demo": False, "output_dir": str(out),
+                "status": "pausing", "operation": "pipeline", "operation_id": "op-dfp1", "lang": "en",
+            }
+            settled = runner._sync_completed_outputs_on_zero_exit(req_pipe, rec_pipe, "en", best_effort=False)
+            self.assertEqual(settled, "paused")
+            self.assertEqual(rec_pipe["operation"], "pipeline")
+
+    # Value: protects=_bg_stop submission_unknown backend grace window from being shortened by HTTP wait_seconds; fails_when=short wait_seconds (e.g. 0.1s or default 1.5s) kills worker before provider task_id persists; why_new=prior grace tests used wait_seconds=3.0 where wait_seconds-0.5 happened to exceed task_id latency; seam=none; no_claim=real provider network latency
+    def test_stop_submission_unknown_grace_independent_of_wait_seconds(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            out = root / "grace_decoupled"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text(
+                json.dumps({"submission_unknown": True, "provider": "runninghub"}), encoding="utf-8"
+            )
+            rec = {
+                "id": "gdec1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-gdec1", "pid": 46461,
+            }
+            runner.records["gdec1"] = rec
+            runner.save(rec)
+            rs = jobs_mod.RunState("op-gdec1")
+            runner._run_states["gdec1"] = rs
+            child = mock.Mock(pid=46461)
+            child.poll.return_value = None
+            runner.children["gdec1"] = child
+
+            t_start = time.monotonic()
+            done_evt = threading.Event()
+            saw_task = {"ok": False}
+
+            def _delayed_task_id(_d, _k):
+                # Task ID persists at 0.85s (> old 0.5s grace for wait_seconds=0.1, < decoupled 2.5s grace).
+                if time.monotonic() - t_start >= 0.85:
+                    (out / "state.json").write_text(
+                        json.dumps({"task": "rh-decoupled-77", "submission_unknown": False, "provider": "runninghub"}),
+                        encoding="utf-8",
+                    )
+                    return [{"kind": "clip", "state": "task_pending", "task_id": "rh-decoupled-77"}], False
+                return [{"kind": "clip", "state": "submission_unknown", "task_id": None}], False
+
+            def _stop_child(_ch):
+                st_doc = json.loads((out / "state.json").read_text(encoding="utf-8"))
+                saw_task["ok"] = (st_doc.get("task") == "rh-decoupled-77" and not st_doc.get("submission_unknown"))
+                with runner.lock:
+                    rec.update(status="stopped", error=None)
+                    runner.children.pop("gdec1", None)
+                    rs.outcome = jobs_mod.RunOutcome("gdec1", "stopped", "op-gdec1", has_unsettled_tasks=True, has_submission_unknown=False)
+                    rs.event.set()
+                done_evt.set()
+
+            with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=_delayed_task_id), \
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child):
+                # Short HTTP wait_seconds=0.1 returns 202 promptly while backend still waits for task_id.
+                code, _ = runner.stop("gdec1", operation_id="op-gdec1", wait_seconds=0.1)
+                self.assertEqual(code, 202)
+                self.assertTrue(done_evt.wait(timeout=3.5), "_bg_stop did not finish in time")
+            self.assertTrue(saw_task["ok"], "stop_child killed worker before 0.85s provider response under wait_seconds=0.1")
+
+    # Value: protects=Jobs.delete against non-force deletion of legacy non-demo records missing has_unsettled_tasks/state_unreadable when output mountpoint is an empty existing directory; fails_when=out_is_dir branch skips missing-state guard because legacy record omits both fields; why_new=prior legacy delete test used missing output_dir (out_is_dir=False), not existing empty mountpoint; seam=none; no_claim=real OS unmount events
+    def test_delete_blocks_legacy_record_without_unsettled_fields_on_empty_mountpoint(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            empty_mount = root / "empty_mountpoint"
+            empty_mount.mkdir()
+            rec = {
+                "id": "legmp1", "kind": "film", "demo": False, "output_dir": str(empty_mount),
+                "created_at": "2026-10-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-legmp1",
+                # Intentionally omit has_unsettled_tasks and state_unreadable (pre-PR1 legacy record).
+            }
+            runner.records["legmp1"] = rec
+            runner.save(rec)
+            with self.assertRaises(jobs_mod.DeleteBlockedError) as ctx:
+                runner.delete("legmp1", force=False)
+            self.assertTrue(ctx.exception.state_unreadable)
+            self.assertTrue(any(item.get("state") == "state_missing" for item in ctx.exception.blocking_items))
+            self.assertIn("legmp1", runner.records)
+            res = runner.delete("legmp1", force=True, acknowledge_unsettled=True)
+            self.assertEqual(res, {"deleted": True, "id": "legmp1"})
 
 
 if __name__ == "__main__":
