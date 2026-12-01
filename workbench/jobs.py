@@ -137,7 +137,8 @@ class RunState:
 
 
 SUBMISSION_STOP_GRACE_MAX_SECONDS = 10.0
-SUBMISSION_STOP_GRACE_ASYNC_SECONDS = 5.0
+SUBMISSION_STOP_GRACE_SECONDS = 2.5
+SUBMISSION_STOP_GRACE_ASYNC_SECONDS = SUBMISSION_STOP_GRACE_SECONDS
 
 
 def _validate_request_json_size(request: dict) -> None:
@@ -316,27 +317,51 @@ def _pid_reused(pid, expected_identity) -> bool:
     return actual != expected_identity
 
 
+def _pid_identity_matches(pid, expected_identity) -> bool:
+    """Return True ONLY when pid is alive and its current creation identity explicitly matches expected_identity."""
+    if not expected_identity or not isinstance(expected_identity, str):
+        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return False
+    if not process_alive(pid):
+        return False
+    actual = capture_process_identity(pid)
+    if actual is None or actual == "inaccessible":
+        return False
+    return actual == expected_identity
+
+
 def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
-    """Terminate an orphan worker recovered on startup ONLY after verifying process identity or lock."""
+    """Terminate an orphan worker recovered on startup ONLY after verifying live process identity or held lock."""
     if os.name == "nt":
         from .processes import windows_terminate_verified_pid
 
         windows_terminate_verified_pid(pid, expected_identity, timeout=5.0)
         return
-    if _pid_reused(pid, expected_identity):
-        return
-    has_identity = bool(expected_identity and isinstance(expected_identity, str))
-    lock_held = bool(out_dir and probe_worker_lock(out_dir) == "held")
-    if not has_identity and not lock_held:
-        raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return
+    if _pid_reused(pid, expected_identity):
         return
     getpgrp = getattr(os, "getpgrp", None)
     own_pgrp = getpgrp() if callable(getpgrp) else None
     can_killpg = bool(callable(getattr(os, "killpg", None)) and (own_pgrp is None or pid != own_pgrp))
+    leader_verified = False
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if _pid_reused(pid, expected_identity):
             return
+        lock_held = bool(out_dir and probe_worker_lock(out_dir) == "held")
+        leader_alive = process_alive(pid)
+        group_alive = _posix_group_alive(pid)
+        if not leader_alive and not group_alive:
+            if not lock_held:
+                return
+            raise TimeoutError(f"Orphan worker lock still held for pid={pid}")
+        if leader_alive:
+            if not _pid_identity_matches(pid, expected_identity):
+                raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
+            leader_verified = True
+        elif not (can_killpg and (lock_held or leader_verified)):
+            raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
         try:
             if can_killpg:
                 os.killpg(pid, sig)
@@ -795,7 +820,16 @@ class Jobs:
                         self._restore_drain_operation_if_needed(out_dir, record)
                     self._persist_settled_summary_fields(record)
                 elif record["status"] == "stopping":
-                    verified_stop = bool(pid_id and not reused)
+                    if os.name == "nt":
+                        verified_stop = bool(pid_id and _pid_identity_matches(pid, pid_id))
+                    else:
+                        verified_stop = bool(
+                            pid_id
+                            and (
+                                _pid_identity_matches(pid, pid_id)
+                                or (not process_alive(pid) and _posix_group_alive(pid) and lock_held)
+                            )
+                        )
                     if verified_stop:
                         # Resume the interrupted /stop instead of dropping it to 'interrupted'.
                         op_id = record.get("operation_id") or uuid.uuid4().hex
@@ -2853,13 +2887,11 @@ class Jobs:
 
             def _bg_stop():
                 try:
-                    # Adaptive bounded grace when a remote submit is mid-flight (submission_unknown on disk)
-                    # so an in-flight provider response can persist its task_id before SIGTERM.
+                    # Bounded backend grace when a remote submit is mid-flight (submission_unknown on disk)
+                    # so an in-flight provider response can persist its task_id before SIGTERM,
+                    # completely decoupled from the HTTP client's wait_seconds timeout.
                     if stop_out_dir:
-                        if wait_seconds > 0:
-                            grace_sec = min(max(float(wait_seconds) - 0.5, 0.5), SUBMISSION_STOP_GRACE_MAX_SECONDS)
-                        else:
-                            grace_sec = min(SUBMISSION_STOP_GRACE_ASYNC_SECONDS, SUBMISSION_STOP_GRACE_MAX_SECONDS)
+                        grace_sec = min(SUBMISSION_STOP_GRACE_ASYNC_SECONDS, SUBMISSION_STOP_GRACE_MAX_SECONDS)
                         grace_deadline = time.monotonic() + grace_sec
                         saw_unknown = False
                         still_unknown = False
@@ -3020,11 +3052,12 @@ class Jobs:
                 out_is_dir = False
             if out_is_dir:
                 blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
+                legacy_untracked = "has_unsettled_tasks" not in record or "state_unreadable" not in record
                 if (
                     not blocking
                     and not unreadable
                     and not record.get("demo")
-                    and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                    and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
                 ):
                     safe_st = control.safe_output_child(out_dir, "state.json")
                     safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
@@ -3639,6 +3672,8 @@ class Jobs:
                     raise OSError("Unreadable state.json")
                 st_doc = st_doc or {}
                 if st_doc.get("frame_failures"):
+                    if record.get("status") == "pausing" or request.get("drain_only"):
+                        return "paused"
                     if not best_effort:
                         request["operation"] = "frames"
                         write_json(out / "inputs" / "request.json", request)
@@ -3651,6 +3686,18 @@ class Jobs:
                     from .segments import record_assembly
                     record_assembly(request)
                 return "succeeded"
+            if (
+                request["kind"] == "film"
+                and request.get("operation") == "frames"
+                and (record.get("status") == "pausing" or request.get("drain_only"))
+            ):
+                out = Path(record["output_dir"])
+                st_path = control.safe_output_child(out, "state.json")
+                if st_path is None:
+                    return "paused"
+                st_doc, st_bad = _safe_read_json_dict(st_path)
+                if st_bad or (st_doc or {}).get("frame_failures"):
+                    return "paused"
             return "succeeded"
         except Exception:
             if best_effort:

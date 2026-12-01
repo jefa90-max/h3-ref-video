@@ -1732,11 +1732,14 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
             stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
         raise
     if failures:
-        if drain_only and any(_has_inflight_task(job, s) for s in segs):
+        if (drain_only or (pause_check is not None and pause_check())) and any(_has_inflight_task(job, s) for s in segs):
             try:
                 stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
             except control.JobPaused:
-                pass
+                if drain_only or (pause_check is not None and pause_check()) or any(_has_inflight_task(job, s) for s in segs):
+                    raise
+        if drain_only or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
         job.log("frames", message("frames_partial", count=len(failures)))
         return job.dir
     if drain_only or (pause_check is not None and pause_check()):
