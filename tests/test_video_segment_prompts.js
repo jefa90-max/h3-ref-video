@@ -507,3 +507,45 @@ test("video-segments.js updates pending segment placeholder with live_progress i
   h.render();
   assert.equal(placeholderNode.textContent, h.state.messages.segmentWaiting);
 });
+
+// Value: protects=workbench/static/video-segments.js reconcileSegmentSubmissions clearing armed segmentRewrites on paused and stopped statuses; fails_when=paused or stopped leaves segmentRewrites armed so a subsequent unrelated succeeded job wipes the user's source draft and switches the editor to h3 view; why_new=existing test_video_segment_prompts.js only exercises failed status clearing segmentRewrites, leaving the paused/stopped branch added in this diff uncovered; seam=none; no_claim=real browser DOM events beyond node:vm harness
+test("video-segments.js clears pending segmentRewrites when a rewrite job pauses or stops", async () => {
+  for (const settledStatus of ["paused", "stopped"]) {
+    const h = harness("en");
+    h.job.demo = false;
+    h.job.can_rewrite_prompts = true;
+    h.context.initializeVideoSegments();
+    h.context.renderJob(h.job);
+
+    const c = await h.edit("Source edit before " + settledStatus, 2);
+    const origPost = h.context.post;
+    h.context.post = async (url, body) => {
+      h.posted.push({ url, body });
+      const next = structuredClone(h.state.selectedJob);
+      next.status = "queued";
+      next.operation = "rewrite_segment";
+      return next;
+    };
+    await c.rewriteH3.fire("click");
+    h.context.post = origPost;
+    assert.equal(h.state.segmentRewrites.has(2), true, `rewriteH3 click must arm segmentRewrites (${settledStatus})`);
+
+    h.state.selectedJob.status = settledStatus;
+    h.render();
+    assert.equal(h.state.segmentRewrites.has(2), false, `${settledStatus} status must clear pending segmentRewrites`);
+
+    // Subsequent unrelated succeeded poll with matching source_prompt must not delete source draft or hijack format to h3
+    h.state.selectedJob.status = "succeeded";
+    h.state.selectedJob.operation = "assemble";
+    h.state.selectedJob.segments[1].source_prompt = "Source edit before " + settledStatus;
+    h.state.selectedJob.segments[1].h3_prompt = "subject_definitions:\nExisting H3.";
+    h.state.selectedJob.segments[1].source_rewrite_required = false;
+    h.render();
+    assert.equal(
+      h.state.segmentDrafts.get(2)?.drafts?.source?.text,
+      "Source edit before " + settledStatus,
+      `Source draft must survive unrelated succeeded poll after ${settledStatus}`,
+    );
+    assert.equal(c.format.value, "source", `Editor format must stay on source after ${settledStatus}`);
+  }
+});
