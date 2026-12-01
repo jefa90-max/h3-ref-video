@@ -1203,35 +1203,56 @@ class Jobs:
             if cursor > 0:
                 prev_byte = self._fd_read_at(fd, cursor - 1, 1)
                 if prev_byte != b"\n":
-                    lookback = min(4096, cursor)
-                    prefix_window = self._fd_read_at(fd, cursor - lookback, lookback)
-                    last_nl = prefix_window.rfind(b"\n")
-                    line_start = (cursor - lookback + last_nl + 1) if last_nl != -1 else (cursor - lookback)
-                    # Scan forward from cursor to find the end of this enclosing line.
-                    line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size)
-                    if not reached_nl and status in ACTIVE_STATUSES and line_end == file_size and line_len <= limit:
-                        return {
-                            "status": status, "offset": start_offset, "next_offset": start_offset,
-                            "chunk": "", "truncated": False, "reset": reset, "generation": current_gen,
-                        }
-                    if line_len > limit:
-                        chunks.append(f"[line truncated: {line_len} bytes]\n")
+                    # Scan backward up to `limit` bytes to locate the true line start (prevents splitting secrets
+                    # across an arbitrary 4096-byte lookback window). If no newline is found within `limit` bytes
+                    # before `cursor`, the true logical line strictly exceeds `limit` and is truncated safely.
+                    max_back = min(cursor, max(1, int(limit)))
+                    scan_pos = cursor
+                    remaining_back = max_back
+                    line_start = None
+                    while remaining_back > 0 and scan_pos > 0:
+                        step = min(65536, remaining_back, scan_pos)
+                        window = self._fd_read_at(fd, scan_pos - step, step)
+                        last_nl = window.rfind(b"\n")
+                        if last_nl != -1:
+                            line_start = scan_pos - step + last_nl + 1
+                            break
+                        scan_pos -= step
+                        remaining_back -= step
+                    if line_start is None and scan_pos == 0:
+                        line_start = 0
+                    if line_start is None:
+                        line_end, tail_len, _ = self._scan_line_end(fd, cursor, file_size)
+                        reported_len = max_back + tail_len
+                        chunks.append(f"[line truncated: {reported_len} bytes]\n")
                         cursor = line_end
                         budget = 0
                     else:
-                        full_line = self._fd_read_at(fd, line_start, line_end - line_start)
-                        prefix_decoded = full_line[:cursor - line_start].decode("utf-8", errors="replace")
-                        full_decoded = full_line.decode("utf-8", errors="replace")
-                        redacted_full = self.redact(full_decoded)
-                        redacted_prefix = self.redact(prefix_decoded)
-                        lcp = 0
-                        max_lcp = min(len(redacted_full), len(redacted_prefix))
-                        while lcp < max_lcp and redacted_full[lcp] == redacted_prefix[lcp]:
-                            lcp += 1
-                        chunks.append(redacted_full[lcp:])
-                        consumed = line_end - cursor
-                        cursor = line_end
-                        budget = max(0, budget - consumed)
+                        # Scan forward from true line_start to find the end of this enclosing line.
+                        line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size)
+                        if not reached_nl and status in ACTIVE_STATUSES and line_end == file_size and line_len <= limit:
+                            return {
+                                "status": status, "offset": start_offset, "next_offset": start_offset,
+                                "chunk": "", "truncated": False, "reset": reset, "generation": current_gen,
+                            }
+                        if line_len > limit:
+                            chunks.append(f"[line truncated: {line_len} bytes]\n")
+                            cursor = line_end
+                            budget = 0
+                        else:
+                            full_line = self._fd_read_at(fd, line_start, line_end - line_start)
+                            prefix_decoded = full_line[:cursor - line_start].decode("utf-8", errors="replace")
+                            full_decoded = full_line.decode("utf-8", errors="replace")
+                            redacted_full = self.redact(full_decoded)
+                            redacted_prefix = self.redact(prefix_decoded)
+                            lcp = 0
+                            max_lcp = min(len(redacted_full), len(redacted_prefix))
+                            while lcp < max_lcp and redacted_full[lcp] == redacted_prefix[lcp]:
+                                lcp += 1
+                            chunks.append(redacted_full[lcp:])
+                            consumed = line_end - cursor
+                            cursor = line_end
+                            budget = max(0, budget - consumed)
 
             withheld_active_eof = False
             if budget > 0 and cursor < file_size:
@@ -1521,7 +1542,7 @@ class Jobs:
         raw_p = context.get("pending") if isinstance(context, dict) else None
         if isinstance(raw_p, dict) and raw_p and not raw_p.get("applied"):
             from . import segments as seg_mod
-            if op in ("assemble", "rewrite_segment", "rewrite_prompts"):
+            if op in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
                 p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, raw_p.get("number", 0))
                 if p_seg and (
                     p_seg.get("publishing")
@@ -1532,7 +1553,7 @@ class Jobs:
                     or p_staged.get("cny") is not None
                 ):
                     unroutable_seg_op = True
-            elif op == "segment":
+            if op == "segment":
                 seg_num = (saved or {}).get("segment")
                 if isinstance(seg_num, int) and not isinstance(seg_num, bool) and seg_num >= 1:
                     p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, seg_num)
@@ -1587,7 +1608,22 @@ class Jobs:
 
     def _snapshot(self, identifier, full=True, include_logs=True):
         with self.lock:
-            record = dict(self.find(identifier))
+            live_rec = self.find(identifier)
+            if live_rec.get("status") == "interrupted" and live_rec.get("stop_requested"):
+                owned, _ = self._record_owns_live_process(live_rec, mutate_stale=True)
+                if not owned:
+                    live_rec.pop("stop_requested", None)
+                    live_rec.update(status="stopped", error=None)
+                    if live_rec.get("output_dir"):
+                        self._restore_drain_operation_if_needed(Path(live_rec["output_dir"]), live_rec)
+                    self._persist_settled_summary_fields(live_rec)
+                    try:
+                        self.save(live_rec)
+                    except OSError:
+                        pass
+                    self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+                    self.invalidate_summary_cache(identifier)
+            record = dict(live_rec)
             result = {k: v for k, v in record.items() if k not in ("pid", "lang")}
             if not full:
                 return result

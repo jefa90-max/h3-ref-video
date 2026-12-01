@@ -177,6 +177,41 @@ def normalize_slot(slot: str | None) -> str:
     return cleaned
 
 
+STATUS_LOG_SLOT_MAX_BYTES = 128 * 1024
+
+
+def _trim_logs_to_byte_budget(lines: list[str], max_bytes: int = STATUS_LOG_SLOT_MAX_BYTES) -> tuple[list[str], bool]:
+    """Keep the newest log lines within a hard worst-case JSON-escaped byte budget."""
+    if not lines or max_bytes <= 0:
+        return [], bool(lines)
+    kept: list[str] = []
+    used = 0
+    truncated = False
+    for raw_line in reversed(lines):
+        line = str(raw_line)
+        cost = len(json.dumps(line, ensure_ascii=True)) + 2
+        if used + cost <= max_bytes:
+            kept.append(line)
+            used += cost
+            continue
+        truncated = True
+        if not kept:
+            marker = "[...truncated...] "
+            avail = max(64, max_bytes - len(marker) - 4)
+            # Binary search longest suffix whose ASCII JSON encoding fits inside avail.
+            lo, hi = 0, len(line)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if len(json.dumps(line[-mid:], ensure_ascii=True)) <= avail:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            kept.append(marker + (line[-lo:] if lo > 0 else ""))
+        break
+    kept.reverse()
+    return kept, truncated
+
+
 def _max_slot_logs(environ=None) -> int:
     source = os.environ if environ is None else environ
     raw = str(source.get("H3_COLAB_MAX_LOGS", "") or "").strip()
@@ -1327,10 +1362,12 @@ class ColabRuntimeManager:
             s_slot = self._slots["secondary"]
             p_active = "stopping" if self._is_stopping(p_slot) else p_slot.active_state
             s_active = "stopping" if self._is_stopping(s_slot) else s_slot.active_state
-            p_auth_url, p_error, p_logs = p_slot.auth_url, p_slot.last_error, list(p_slot.logs)[-log_cap:]
-            s_auth_url, s_error, s_logs = s_slot.auth_url, s_slot.last_error, list(s_slot.logs)[-log_cap:]
-            p_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap)
-            s_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap)
+            p_auth_url, p_error, p_logs_raw = p_slot.auth_url, p_slot.last_error, list(p_slot.logs)[-log_cap:]
+            s_auth_url, s_error, s_logs_raw = s_slot.auth_url, s_slot.last_error, list(s_slot.logs)[-log_cap:]
+            p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(p_logs_raw, STATUS_LOG_SLOT_MAX_BYTES)
+            s_logs, s_byte_trimmed = _trim_logs_to_byte_budget(s_logs_raw, STATUS_LOG_SLOT_MAX_BYTES)
+            p_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap or p_byte_trimmed)
+            s_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap or s_byte_trimmed)
             p_alert_seq, p_alert_counts = p_slot.log_tracker.seq, p_slot.log_tracker.counts
             s_alert_seq, s_alert_counts = s_slot.log_tracker.seq, s_slot.log_tracker.counts
             cli_auth_id = self._cli_auth.auth_id

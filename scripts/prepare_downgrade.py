@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from h3ref import config, control  # noqa: E402
 from workbench.instance import single_instance  # noqa: E402
-from workbench.jobs import ACTIVE_STATUSES, _pid_reused, _posix_group_alive, _safe_read_json_dict, process_alive, worker_locked, write_json  # noqa: E402
+from workbench.jobs import ACTIVE_STATUSES, _pid_reused, _posix_group_alive, _safe_read_json_dict, _safe_read_state_json_dict, process_alive, worker_locked, write_json  # noqa: E402
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -34,7 +34,7 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
     if state_path is None:
         state, state_bad = None, True
     else:
-        state, state_bad = _safe_read_json_dict(state_path)
+        state, state_bad = _safe_read_state_json_dict(state_path)
     if state_bad:
         unreadable = True
     elif state is not None:
@@ -163,15 +163,40 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
                         )
                         continue
-                    if (
-                        not record.get("demo")
-                        and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
-                        and not (out_dir / "state.json").exists()
-                    ):
-                        blockers.append(
-                            f"job {jid}: output_dir exists ({out_dir}) without state.json while record flags unsettled or unreadable state; inspect before downgrading"
+                    if not record.get("demo"):
+                        safe_st = control.safe_output_child(out_dir, "state.json")
+                        safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
+                        safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
+                        legacy_untracked = (
+                            status != "succeeded"
+                            and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
                         )
-                        continue
+                        if (
+                            (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
+                            and (safe_st is None or not safe_st.exists())
+                        ):
+                            blockers.append(
+                                f"job {jid}: output_dir exists ({out_dir}) without state.json while record flags unsettled or unreadable state; inspect before downgrading"
+                            )
+                            continue
+                        if (
+                            record.get("has_unsettled_tasks")
+                            and record.get("operation") == "frame"
+                            and (safe_fe is None or not safe_fe.exists())
+                        ):
+                            blockers.append(
+                                f"job {jid}: output_dir exists ({out_dir}) without inputs/frame-edit.json while record flags unsettled frame task; inspect before downgrading"
+                            )
+                            continue
+                        if (
+                            record.get("has_unsettled_tasks")
+                            and record.get("operation") == "segment"
+                            and (safe_se is None or not safe_se.exists())
+                        ):
+                            blockers.append(
+                                f"job {jid}: output_dir exists ({out_dir}) without inputs/segment-edit.json while record flags unsettled segment task; inspect before downgrading"
+                            )
+                            continue
 
             if status in ("paused", "stopped"):
                 candidates.append((path, record))
