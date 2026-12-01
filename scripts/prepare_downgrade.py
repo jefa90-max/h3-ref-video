@@ -116,9 +116,16 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
 
             if record.get("kind") == "film":
                 if out_dir is None or not out_dir.is_dir():
-                    if status in ("paused", "stopped") or (
-                        status != "succeeded"
-                        and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                    missing_flags = (
+                        not record.get("demo")
+                        and status != "succeeded"
+                        and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+                    )
+                    if (
+                        status in ("paused", "stopped")
+                        or record.get("has_unsettled_tasks")
+                        or record.get("state_unreadable")
+                        or missing_flags
                     ):
                         blockers.append(
                             f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"

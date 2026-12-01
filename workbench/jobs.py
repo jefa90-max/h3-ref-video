@@ -87,14 +87,31 @@ class JobLogUnsafeError(InputError):
 
 
 class RunOutcome:
-    __slots__ = ("id", "status", "operation_id", "error", "cleanup_failed")
+    __slots__ = (
+        "id", "status", "operation_id", "error", "cleanup_failed",
+        "has_unsettled_tasks", "state_unreadable", "has_submission_unknown",
+    )
 
-    def __init__(self, identifier, status, operation_id, error=None, cleanup_failed=False):
+    def __init__(
+        self,
+        identifier,
+        status,
+        operation_id,
+        error=None,
+        cleanup_failed=False,
+        *,
+        has_unsettled_tasks=False,
+        state_unreadable=False,
+        has_submission_unknown=False,
+    ):
         self.id = identifier
         self.status = status
         self.operation_id = operation_id
         self.error = error
         self.cleanup_failed = bool(cleanup_failed)
+        self.has_unsettled_tasks = bool(has_unsettled_tasks)
+        self.state_unreadable = bool(state_unreadable)
+        self.has_submission_unknown = bool(has_submission_unknown)
 
     def to_payload(self):
         return {
@@ -103,6 +120,9 @@ class RunOutcome:
             "operation_id": self.operation_id,
             "error": self.error,
             "cleanup_failed": self.cleanup_failed,
+            "has_unsettled_tasks": self.has_unsettled_tasks,
+            "state_unreadable": self.state_unreadable,
+            "has_submission_unknown": self.has_submission_unknown,
         }
 
 
@@ -215,17 +235,30 @@ def worker_locked(output_dir):
         return False
     lock_path = Path(output_dir) / "inputs" / "worker.lock"
     import fcntl
+    import stat as stat_mod
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with lock_path.open("rb") as handle:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        fd = os.open(str(lock_path), flags)
     except FileNotFoundError:
         return False
     except OSError:
         return True
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return False
 
 
@@ -323,12 +356,18 @@ def _finalize_finite_sum(total: float, digits: int) -> tuple[float, bool]:
 
 
 def _safe_read_json_dict(path: Path) -> tuple[dict | None, bool]:
-    """Return (parsed_dict_or_None_if_missing, unreadable_flag)."""
-    if not path.exists():
-        return None, False
+    """Return (parsed_dict_or_None_if_missing, unreadable_flag); fail closed on EACCES/ELOOP/broken symlinks."""
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path.is_symlink():
+            return None, True
+        return None, False
+    except OSError:
+        return None, True
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
         return None, True
     if not isinstance(parsed, dict):
         return None, True
@@ -531,7 +570,7 @@ def _planned_totals(request: dict | None) -> tuple[int, int]:
             1 for seg in segs for p in film.refs(script, seg, mode) if p["kind"] == "frame"
         )
         return total_frames, len(segs)
-    except Exception:
+    except (Exception, SystemExit):
         return 0, 0
 
 
@@ -769,11 +808,12 @@ class Jobs:
         with self.lock:
             record = dict(self.find(identifier))
         status = record["status"]
+        early_reset = bool(offset > 0 or generation is not None)
         fd = self._open_safe_log_fd(identifier, for_append=False)
         if fd is None:
             return {
                 "status": status, "offset": 0, "next_offset": 0,
-                "chunk": "", "truncated": False, "reset": False, "generation": None,
+                "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
             }
 
         try:
@@ -782,7 +822,7 @@ class Jobs:
             if file_size == 0:
                 return {
                     "status": status, "offset": 0, "next_offset": 0,
-                    "chunk": "", "truncated": False, "reset": False, "generation": None,
+                    "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
                 }
             head_raw = os.pread(fd, min(512, file_size), 0) if hasattr(os, "pread") else self._fd_read_at(fd, 0, min(512, file_size))
             nl_idx = head_raw.find(b"\n")
@@ -790,7 +830,7 @@ class Jobs:
                 if status in ACTIVE_STATUSES and file_size < 512:
                     return {
                         "status": status, "offset": 0, "next_offset": 0,
-                        "chunk": "", "truncated": False, "reset": False, "generation": None,
+                        "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
                     }
                 first_line_bytes = head_raw
             else:
@@ -1203,6 +1243,7 @@ class Jobs:
         blocking_items, state_unreadable = unsettled_tasks(out, record["kind"]) if out.is_dir() else ([], False)
         json_corrupt = bool(state_unreadable or context.get("state_unreadable"))
         result["has_unsettled_tasks"] = bool(blocking_items)
+        result["has_submission_unknown"] = any(b.get("state") == "submission_unknown" for b in blocking_items)
         result["state_unreadable"] = json_corrupt
         result["output_dir_missing"] = not out.is_dir()
         result.update(
@@ -1627,7 +1668,11 @@ class Jobs:
             clips_done = int(persisted.get("clips", persisted.get("clips_done", 0)) or 0)
             cost_cny = float(record.get("cost_cny") or 0.0)
             has_unsettled = bool(record.get("has_unsettled_tasks", False))
-            state_unreadable = bool(record.get("state_unreadable", False))
+            missing_flags = (
+                not record.get("demo")
+                and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+            )
+            state_unreadable = bool(record.get("state_unreadable", False) or dir_bad or missing_flags)
 
         base.update(
             title=title,
@@ -1749,9 +1794,9 @@ class Jobs:
             return True, record.get("pid") or jid
         pid = record.get("pid")
         cleanup_failed = bool(record.get("cleanup_failed"))
-        may_have_orphan_lock = os.name != "nt" and record.get("status") in ("interrupted", "stopped", "paused")
+        may_have_posix_lock = os.name != "nt" and bool(record.get("output_dir"))
         uncleaned = self._uncleaned_children.get(jid) if jid else None
-        if not pid and not cleanup_failed and not may_have_orphan_lock and uncleaned is None:
+        if not pid and not cleanup_failed and not may_have_posix_lock and uncleaned is None:
             return False, None
         if os.name != "nt":
             out_dir = record.get("output_dir")
@@ -2011,8 +2056,9 @@ class Jobs:
                 raise InputError("frame_operation")
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
-                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
+                pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
                 if (seg_pending.get("publishing") or seg_pending.get("generated")
+                        or segments.staged_clip_ready(pend_seg, pending_staged)
                         or segments.task_unresolved(pending_staged)
                         or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
                     raise InputError("segment_locked", number=seg_pending.get("number"))
@@ -2106,10 +2152,11 @@ class Jobs:
                 raise InputError("continue_operation")
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
-                _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
+                pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
                 if seg_context.get("state_unreadable"):
                     raise InputError("continue_operation")
                 if (seg_pending.get("publishing") or seg_pending.get("generated")
+                        or segments.staged_clip_ready(pend_seg, pending_staged)
                         or segments.task_unresolved(pending_staged)
                         or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
                     raise InputError("segment_locked", number=seg_pending.get("number"))
@@ -2375,8 +2422,23 @@ class Jobs:
                 run_state.stop_started = True
 
         if should_spawn:
+            stop_out_dir = record.get("output_dir")
+            stop_kind = record.get("kind", "film")
+
             def _bg_stop():
                 try:
+                    # Brief bounded grace only if a remote submit is mid-flight (submission_unknown on disk)
+                    # so an already-received task_id can finish persisting before SIGTERM.
+                    if stop_out_dir:
+                        grace_deadline = time.monotonic() + 0.5
+                        while child.poll() is None and time.monotonic() < grace_deadline:
+                            try:
+                                items_now, _ = unsettled_tasks(stop_out_dir, stop_kind)
+                            except Exception:
+                                break
+                            if not any(b.get("state") == "submission_unknown" for b in items_now):
+                                break
+                            time.sleep(0.05)
                     stop_child(child)
                 except Exception as exc:
                     with self.lock:
@@ -2495,8 +2557,30 @@ class Jobs:
             ):
                 raise JobControlStateError("job_delete_active")
             out_dir = Path(record["output_dir"])
-            if out_dir.is_dir():
+            try:
+                out_is_dir = out_dir.is_dir()
+            except OSError:
+                out_is_dir = False
+            if out_is_dir:
                 blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
+                if (
+                    not blocking
+                    and not unreadable
+                    and not record.get("demo")
+                    and record.get("has_unsettled_tasks")
+                    and not (out_dir / "state.json").exists()
+                    and not (out_dir / "inputs" / "frame-edit.json").exists()
+                    and not (out_dir / "inputs" / "segment-edit.json").exists()
+                ):
+                    unreadable = True
+                    blocking.append({
+                        "kind": record["kind"],
+                        "key_or_number": identifier,
+                        "provider": "unknown",
+                        "state": "state_missing",
+                        "task_id": None,
+                        "file": str(out_dir / "state.json"),
+                    })
             else:
                 blocking = []
                 if record.get("demo"):
@@ -3007,12 +3091,24 @@ class Jobs:
             pass
         self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
         self.invalidate_summary_cache(identifier)
+        has_sub_unknown = False
+        if record.get("output_dir") and not record.get("demo"):
+            try:
+                out_p = Path(record["output_dir"])
+                if out_p.is_dir():
+                    blk_now, _ = unsettled_tasks(out_p, record.get("kind", "film"))
+                    has_sub_unknown = any(b.get("state") == "submission_unknown" for b in blk_now)
+            except OSError:
+                pass
         run_state.outcome = RunOutcome(
             identifier,
             record["status"],
             run_state.operation_id,
             error=record.get("error"),
             cleanup_failed=cleanup_failed,
+            has_unsettled_tasks=bool(record.get("has_unsettled_tasks")),
+            state_unreadable=bool(record.get("state_unreadable")),
+            has_submission_unknown=has_sub_unknown,
         )
         run_state.event.set()
         if self._run_states.get(identifier) is run_state:

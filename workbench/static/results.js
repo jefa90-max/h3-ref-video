@@ -350,9 +350,9 @@ function renderJob(job) {
   $("frames-count").textContent = job.progress?.frames ?? 0;
   $("clips-count").textContent = job.progress?.clips ?? 0;
   $("files-count").textContent = job.artifacts?.length ?? 0;
-  $("resume-job").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline;
+  $("resume-job").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline && job.recovery_action !== "retrieve_only";
   $("resume-job").textContent = t(job.recovery_action === "retrieve_only" ? "resumeRetrieveOnly" : job.can_resume_frames ? "resumeFrames" : "resumeJob");
-  $("resume-hint").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline;
+  $("resume-hint").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline && job.recovery_action !== "retrieve_only";
   const blockedSegment = ["pipeline", "segment", "rewrite_segment", "rewrite_prompts"].includes(job.operation)
     ? (job.segments || []).find((segment) => (!job.segment_number || segment.number === job.segment_number) && (segment.submission_unknown || (segment.terminal_failed && (job.operation !== "rewrite_segment" && job.operation !== "rewrite_prompts" || job.can_resume_pipeline))))
     : null;

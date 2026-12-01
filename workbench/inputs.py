@@ -28,7 +28,11 @@ def choice(value, field, options):
 
 
 def number(value, field, low, high):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        invalid(field, value, "number", low=low, high=high)
+    if isinstance(value, float) and not math.isfinite(value):
+        invalid(field, value, "number", low=low, high=high)
+    if not low <= value <= high:
         invalid(field, value, "number", low=low, high=high)
     return value
 
@@ -39,14 +43,15 @@ def array(value, field):
     return value
 
 
-def image_path(value, root, demo=False):
+def image_path(value, root, demo=False, *, verify=True):
     path = Path(text(value, "picture")).expanduser()
     path = (path if path.is_absolute() else root / path).resolve()
     if not path.is_file():
         if demo:
             return str(path)
         raise InputError("missing_image", path=str(path))
-    verify_image(path)
+    if verify:
+        verify_image(path)
     return str(path)
 
 
@@ -75,8 +80,9 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
         "operation",
         ("pipeline", "frames", "frame", "segment", "assemble", "rewrite_segment", "rewrite_prompts"),
     )
-    drain_skip = job.get("drain_only") if allow_missing_images is None else allow_missing_images
+    drain_skip = bool(job.get("drain_only") if allow_missing_images is None else allow_missing_images)
     skip_images = bool(job["demo"] or drain_skip)
+    verify_images = not drain_skip
     if job["kind"] == "one":
         choice(job["operation"], "operation", ("pipeline",))
         job["prompt"] = text(job.get("prompt"), "prompt")
@@ -87,7 +93,7 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
         job["aspect"] = choice(job.get("aspect", "9:16"), "aspect", config.SIZES)
         images = array(job.get("images", []), "images")
         number(len(images), "images.length", 0 if skip_images else 1, 9)
-        job["images"] = [image_path(p, root, skip_images) for p in images]
+        job["images"] = [image_path(p, root, skip_images, verify=verify_images) for p in images]
         if job.get("seed") is not None:
             number(job["seed"], "seed", 0, 2 ** 53 - 1)
             if not isinstance(job["seed"], int):
@@ -117,10 +123,10 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
             text(person.get("look") or "", f"cast[{index}].look", empty=True)
             for alias in array(person.get("aliases") or [], f"cast[{index}].aliases"):
                 text(alias, f"cast[{index}].aliases")
-            person["picture"] = image_path(person.get("picture"), base, skip_images)
+            person["picture"] = image_path(person.get("picture"), base, skip_images, verify=verify_images)
         script["cast"] = cast
         if script.get("board"):
-            script["board"] = image_path(script["board"], base, skip_images)
+            script["board"] = image_path(script["board"], base, skip_images, verify=verify_images)
         shots = array(script.get("shots"), "film.shots")
         limit_shots = config.max_shots()
         if len(shots) > max(2000, limit_shots * 2):

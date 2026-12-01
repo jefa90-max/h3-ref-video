@@ -1643,7 +1643,10 @@ def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False)
                 staged_rec = (staged_segs or {}).get(str(number - 1))
                 if staged_rec is not None and not isinstance(staged_rec, dict):
                     return pending_path
-                if _segment_task_unresolved(staged_rec or {}):
+                rec_dict = staged_rec or {}
+                if _segment_task_unresolved(rec_dict):
+                    return pending_path
+                if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or rec_dict.get("cny") is not None):
                     return pending_path
     frame_pending_path = job_dir / "inputs" / "frame-edit.json"
     if frame_pending_path.exists():

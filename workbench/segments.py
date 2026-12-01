@@ -823,7 +823,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         attempted = staged if pending else record
         unknown = bool(attempted.get('submission_unknown') and not attempted.get('task'))
         task_pending = task_unresolved(attempted)
-        publishing = bool(pending.get('publishing') or pending.get('generated'))
+        publishing = bool(staged_clip_ready(pending, staged))
         live_pending = bool(pending and (publishing or task_pending or unknown))
         rw_active = bool(rw_pending and not live_pending)
         error = (rw_pending.get('error') if rw_active else None) or pending.get('error') or rw_pending.get('error') or attempted.get('error') or unapplied.get('error')
@@ -995,14 +995,14 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
     if other and not other.get('applied') and other_num != number:
         if not _valid_segment_number(other_num):
             raise InputError('segment_changed', number=number)
-        _, other_record = attempt_record(request, context, other_num)
-        if other.get('publishing') or other.get('generated') or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
+        other_pending, other_record = attempt_record(request, context, other_num)
+        if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
             raise InputError('segment_locked', number=other_num)
     pending, staged = attempt_record(request, context, number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
-    if pending.get('generated') or pending.get('publishing'):
+    if staged_clip_ready(pending, staged):
         raise InputError('segment_publishing', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
@@ -1097,7 +1097,7 @@ def prepare_prompt(staged, request, pending, segment):
             if pending.get('reuse_h3'):
                 rec.update(h3=previous['h3'], h3_source=pending['prompt'])
         staged.put('segs', index, **rec)
-    if prompt_format == 'source' and not rec.get('h3') and not legacy:
+    if prompt_format == 'source' and not rec.get('h3') and not legacy and not (request.get('drain_only') and rec.get('task')):
         pictures = film.refs(request['film'], segment, request['frames'])
         if request['demo']:
             h3 = ''
@@ -1250,10 +1250,16 @@ def regenerate(request):
 
 
 def require_committed_publication(request):
-    pending = read_context(request)['pending']
-    if (pending.get('publishing') or pending.get('generated')) and not pending.get('applied'):
+    context = read_context(request)
+    pending = context['pending']
+    if pending and not pending.get('applied'):
         pnum = pending.get('number')
-        raise InputError('segment_publishing', number=pnum if _valid_segment_number(pnum) else (request.get('segment') or 1))
+        if pending.get('publishing') or pending.get('generated'):
+            raise InputError('segment_publishing', number=pnum if _valid_segment_number(pnum) else (request.get('segment') or 1))
+        if _valid_segment_number(pnum):
+            pend_seg, staged_rec = attempt_record(request, context, pnum)
+            if staged_clip_ready(pend_seg, staged_rec):
+                raise InputError('segment_publishing', number=pnum)
 
 
 def prepare_assembly(request, version):
@@ -1329,8 +1335,8 @@ def _ensure_no_locked_segments(request, context, *, target_number=None):
     if other and not other.get('applied') and (target_number is None or other_num != target_number):
         if not _valid_segment_number(other_num):
             raise InputError('segment_changed', number=target_number or 1)
-        _, other_record = attempt_record(request, context, other_num)
-        if other.get('publishing') or other.get('generated') or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
+        other_pending, other_record = attempt_record(request, context, other_num)
+        if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
             raise InputError('segment_locked', number=other_num)
 
 
@@ -1344,7 +1350,7 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
-    if pending.get('generated') or pending.get('publishing'):
+    if staged_clip_ready(pending, staged):
         raise InputError('segment_publishing', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
@@ -1429,7 +1435,7 @@ def prepare_rewrite_prompts(request, scope='missing'):
         attempted = staged if pending else rec
         if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
             raise InputError('segment_locked', number=number)
-        if pending.get('generated') or pending.get('publishing'):
+        if staged_clip_ready(pending, staged):
             raise InputError('segment_publishing', number=number)
     raw_pending = context['pending']
     pending_source_override = {}

@@ -119,18 +119,29 @@ def valid_revision(value) -> bool:
     return isinstance(value, str) and bool(REVISION_RE.fullmatch(value))
 
 
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a POSIX symlink or Windows NTFS junction/symlink."""
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    return bool(callable(is_junc) and is_junc())
+
+
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
-    """Resolve a direct child of <out_dir>/inputs without traversal or symlinks."""
+    """Resolve a direct child of <out_dir>/inputs without traversal, symlinks, or NTFS junctions."""
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
         return None
     root = Path(out_dir)
     inputs_dir = root / "inputs"
-    if root.is_symlink() or inputs_dir.is_symlink():
+    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         return None
     try:
+        root_resolved = root.resolve()
         inputs_resolved = inputs_dir.resolve()
+        if inputs_resolved != root_resolved / "inputs":
+            return None
         candidate = inputs_dir / name
-        if candidate.is_symlink():
+        if is_reparse_or_symlink(candidate):
             return None
         resolved = candidate.resolve()
         if resolved.parent != inputs_resolved:
@@ -148,13 +159,13 @@ def safe_staged_dir(out_dir: Path | str, revision) -> Path | None:
 
 
 def safe_staged_state_path(out_dir: Path | str, revision) -> Path | None:
-    """Resolve <out_dir>/inputs/segment-<revision>/state.json without traversal or symlinks."""
+    """Resolve <out_dir>/inputs/segment-<revision>/state.json without traversal, symlinks, or junctions."""
     staged_dir = safe_staged_dir(out_dir, revision)
     if staged_dir is None:
         return None
     state_path = staged_dir / "state.json"
     try:
-        if state_path.is_symlink():
+        if is_reparse_or_symlink(state_path):
             return None
         resolved = state_path.resolve()
         if resolved.parent != staged_dir:
@@ -166,20 +177,20 @@ def safe_staged_state_path(out_dir: Path | str, revision) -> Path | None:
 
 def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
     root = Path(job_dir)
-    if root.is_symlink():
+    if is_reparse_or_symlink(root):
         raise OSError(f"Refusing symlinked job directory: {root}")
     root_resolved = root.resolve()
     inputs_dir = root / "inputs"
-    if inputs_dir.is_symlink():
+    if is_reparse_or_symlink(inputs_dir):
         raise OSError(f"Refusing symlinked control directory: {inputs_dir}")
     inputs_dir.mkdir(parents=True, exist_ok=True)
-    if inputs_dir.is_symlink():
+    if is_reparse_or_symlink(inputs_dir):
         raise OSError(f"Refusing symlinked control directory: {inputs_dir}")
     inputs_resolved = inputs_dir.resolve()
     if inputs_resolved != root_resolved / "inputs":
         raise OSError(f"Control directory escapes job root: {inputs_dir}")
     ctrl_path = inputs_dir / "control.json"
-    if ctrl_path.is_symlink():
+    if is_reparse_or_symlink(ctrl_path):
         raise OSError(f"Refusing symlinked control file: {ctrl_path}")
     return inputs_dir, ctrl_path
 
@@ -194,7 +205,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
             handle.flush()
-        if ctrl_path.is_symlink():
+        if is_reparse_or_symlink(ctrl_path):
             raise OSError(f"Refusing symlinked control file: {ctrl_path}")
         config.atomic_replace(tmp_path, ctrl_path)
     except Exception:
@@ -209,10 +220,19 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
 def unlink_control_file(job_dir: Path | str) -> None:
     root = Path(job_dir)
     inputs_dir = root / "inputs"
-    if root.is_symlink() or inputs_dir.is_symlink():
+    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         return
-    ctrl_path = inputs_dir / "control.json"
-    if ctrl_path.is_symlink():
+    try:
+        root_resolved = root.resolve()
+        inputs_resolved = inputs_dir.resolve()
+        if inputs_resolved != root_resolved / "inputs":
+            return
+        ctrl_path = inputs_dir / "control.json"
+        if is_reparse_or_symlink(ctrl_path):
+            return
+        if ctrl_path.resolve().parent != inputs_resolved:
+            return
+    except OSError:
         return
     ctrl_path.unlink(missing_ok=True)
 

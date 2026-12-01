@@ -193,6 +193,7 @@ class _BoundedTextCollector:
     """Retain up to max_bytes split evenly between head and rolling tail."""
 
     def __init__(self, max_bytes: int = MAX_COLLECTED_BYTES):
+        self._lock = threading.Lock()
         self._head_cap = max(1024, max_bytes // 2)
         self._tail_cap = max(1024, max_bytes - self._head_cap)
         self._head: list[str] = []
@@ -205,31 +206,33 @@ class _BoundedTextCollector:
     def append(self, text: str) -> None:
         if not text:
             return
-        if _TUNNEL_READY_RE.search(text):
-            self._pinned.append(text if text.endswith("\n") else text + "\n")
-        size = len(text.encode("utf-8", errors="replace"))
-        if not self._dropped and self._head_bytes + size <= self._head_cap:
-            self._head.append(text)
-            self._head_bytes += size
-            return
-        self._dropped = True
-        if size > self._tail_cap:
-            # Keep trailing slice of an oversized chunk so tail markers survive.
-            encoded = text.encode("utf-8", errors="replace")[-self._tail_cap:]
-            text = encoded.decode("utf-8", errors="replace")
-            size = len(encoded)
-        self._tail.append((text, size))
-        self._tail_bytes += size
-        while self._tail and self._tail_bytes > self._tail_cap:
-            _, dropped_size = self._tail.popleft()
-            self._tail_bytes -= dropped_size
+        with self._lock:
+            if _TUNNEL_READY_RE.search(text):
+                self._pinned.append(text if text.endswith("\n") else text + "\n")
+            size = len(text.encode("utf-8", errors="replace"))
+            if not self._dropped and self._head_bytes + size <= self._head_cap:
+                self._head.append(text)
+                self._head_bytes += size
+                return
+            self._dropped = True
+            if size > self._tail_cap:
+                # Keep trailing slice of an oversized chunk so tail markers survive.
+                encoded = text.encode("utf-8", errors="replace")[-self._tail_cap:]
+                text = encoded.decode("utf-8", errors="replace")
+                size = len(encoded)
+            self._tail.append((text, size))
+            self._tail_bytes += size
+            while self._tail and self._tail_bytes > self._tail_cap:
+                _, dropped_size = self._tail.popleft()
+                self._tail_bytes -= dropped_size
 
     def text(self) -> str:
-        if not self._dropped:
-            return "".join(self._head)
-        tail_str = "".join(item for item, _ in self._tail)
-        pinned_str = "".join(m for m in self._pinned if m not in tail_str)
-        return "".join(self._head) + "\n...[output truncated]...\n" + pinned_str + tail_str
+        with self._lock:
+            if not self._dropped:
+                return "".join(self._head)
+            tail_str = "".join(item for item, _ in self._tail)
+            pinned_str = "".join(m for m in self._pinned if m not in tail_str)
+            return "".join(self._head) + "\n...[output truncated]...\n" + pinned_str + tail_str
 
 
 def secondary_session_name(primary_session: str) -> str:
@@ -733,6 +736,7 @@ class _SlotState:
         self.auth_required_error = False
         self.logs: deque[str] = deque()
         self.logs_truncated: bool = False
+        self.max_logs: int | None = None
         self.log_tracker = control.LogAlertTracker()
         self.drive_ack_event = threading.Event()
         self.cancel_event = threading.Event()
@@ -1066,8 +1070,12 @@ class ColabRuntimeManager:
 
     def _logs_tail(self, slot: str = "primary", environ=None) -> list[str]:
         st = self._slot(slot)
-        cap = _max_slot_logs(environ)
         with self._lock:
+            if environ is not None:
+                cap = _max_slot_logs(environ)
+                st.max_logs = cap
+            else:
+                cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
             return list(st.logs)[-cap:]
 
     def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
@@ -1077,8 +1085,12 @@ class ColabRuntimeManager:
         if len(cleaned) > MAX_READER_LINE_BYTES:
             cleaned = cleaned[:MAX_READER_LINE_BYTES] + " [truncated]"
         st = self._slot(slot)
-        cap = _max_slot_logs(environ)
         with self._lock:
+            if environ is not None:
+                cap = _max_slot_logs(environ)
+                st.max_logs = cap
+            else:
+                cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
             st.logs.append(cleaned)
             st.log_tracker.feed_line(cleaned)
             while len(st.logs) > cap:

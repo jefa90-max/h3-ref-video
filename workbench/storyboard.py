@@ -14,8 +14,10 @@ from .jobs import write_json
 
 def read_json(path, default):
     try:
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        if path.is_symlink():
+            raise
         return default
 
 

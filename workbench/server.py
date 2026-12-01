@@ -6,6 +6,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request, send_file, render_template
 from werkzeug.exceptions import HTTPException
 
-from h3ref import colab_runtime, config, film
+from h3ref import colab_runtime, config, control, film
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import array, invalid, needed_video_providers, resumable_comfyui_state, text, verify_image
@@ -211,6 +212,9 @@ def create_app(storage=None, env_path=None):
                 has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
                 reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
                 probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
+                probe_env = {**env_with_lang, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
+            elif job_request.get("drain_only") and saved_resume_urls:
+                probe_urls = list(dict.fromkeys([*saved_resume_urls, *vcfg["comfyui_urls"]]))
                 probe_env = {**env_with_lang, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
             else:
                 probe_env = env_with_lang
@@ -1050,8 +1054,8 @@ def create_app(storage=None, env_path=None):
             if (
                 isinstance(raw_wait, bool)
                 or not isinstance(raw_wait, (int, float))
-                or not math.isfinite(raw_wait)
-                or not (0 <= float(raw_wait) <= 15)
+                or (isinstance(raw_wait, float) and not math.isfinite(raw_wait))
+                or not (0 <= raw_wait <= 15)
             ):
                 invalid("wait_seconds", raw_wait, "number", low=0, high=15)
             wait_seconds = float(raw_wait)
@@ -1133,7 +1137,7 @@ def create_app(storage=None, env_path=None):
                 context={"path": raw_str},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        if raw_out.is_symlink():
+        if control.is_reparse_or_symlink(raw_out):
             return job_problem(
                 "open_folder_unsafe_target",
                 message("open_folder_unsafe_target", lang, path=raw_str),
@@ -1270,8 +1274,20 @@ def create_app(storage=None, env_path=None):
         lang = language()
         with jobs.lock:
             record = dict(jobs.find(identifier))
-        req_path = Path(record["output_dir"]) / "inputs" / "request.json"
-        if not req_path.is_file():
+        req_path = control.safe_inputs_child(record["output_dir"], "request.json")
+        if req_path is None:
+            return job_problem(
+                "job_prefill_corrupt",
+                message("job_prefill_corrupt", lang, detail="unsafe request.json path"),
+                400,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json"},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(req_path), flags)
+        except FileNotFoundError:
             return job_problem(
                 "job_prefill_missing",
                 message("job_prefill_missing", lang),
@@ -1280,8 +1296,49 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json"},
                 recovery={"action": "reconcile", "side_effects": "none"},
             )
+        except OSError as exc:
+            return job_problem(
+                "job_prefill_corrupt",
+                message("job_prefill_corrupt", lang, detail=str(exc)),
+                400,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json"},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        max_prefill_bytes = 10 * 1024 * 1024
         try:
-            saved = json.loads(req_path.read_text(encoding="utf-8"))
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return job_problem(
+                        "job_prefill_corrupt",
+                        message("job_prefill_corrupt", lang, detail="non-regular file"),
+                        400,
+                        fix=message("job_prefill_fix", lang),
+                        context={"job_id": identifier, "file": "inputs/request.json"},
+                        recovery={"action": "ask_human", "side_effects": "none"},
+                    )
+                if st.st_size > max_prefill_bytes:
+                    return job_problem(
+                        "job_prefill_corrupt",
+                        message("job_prefill_corrupt", lang, detail="file too large"),
+                        400,
+                        fix=message("job_prefill_fix", lang),
+                        context={"job_id": identifier, "file": "inputs/request.json"},
+                        recovery={"action": "ask_human", "side_effects": "none"},
+                    )
+                raw_bytes = handle.read(max_prefill_bytes + 1)
+                if len(raw_bytes) > max_prefill_bytes:
+                    return job_problem(
+                        "job_prefill_corrupt",
+                        message("job_prefill_corrupt", lang, detail="file too large"),
+                        400,
+                        fix=message("job_prefill_fix", lang),
+                        context={"job_id": identifier, "file": "inputs/request.json"},
+                        recovery={"action": "ask_human", "side_effects": "none"},
+                    )
+                saved = json.loads(raw_bytes.decode("utf-8"))
         except json.JSONDecodeError as exc:
             return job_problem(
                 "job_prefill_corrupt",
@@ -1300,6 +1357,12 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json"},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         return jsonify(project_prefill(saved, lang=lang))
 
     @app.get("/api/jobs/<identifier>/logs")
