@@ -4972,5 +4972,479 @@ class ShipReviewPass1FinalRegressionsTest(unittest.TestCase):
             self.assertIn("JOB_PAUSED", proc_demo.stderr)
 
 
+class ShipReviewPass2RegressionsTest(unittest.TestCase):
+    """Red-first regression suite for Pass 2 specialist-batched and red-team findings."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    # Value: protects=all segment/frame/assembly revision path joins and symlink checks across segments.py, storyboard.py, inputs.py, jobs.py, and h3ref/film.py; fails_when=crafted revision traversal or symlinked staged dir/state.json leaks external task data or mutates files outside out/inputs; why_new=Pass 1 only tested attempt_record without symlinks or downstream preview/continue/unsettled_tasks/storyboard/film._workbench_activity_locked; seam=none; no_claim=OS-level chroot isolation
+    def test_revision_traversal_and_symlinks_blocked_across_all_consumers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+            outside = root / "outside-victim"
+            outside.mkdir()
+            (outside / "state.json").write_text(
+                json.dumps({"segs": {"0": {"zh": "LEAKED-PROMPT", "task": "leaked-task-999", "provider": "runninghub"}}}),
+                encoding="utf-8",
+            )
+            outside_png = outside / "secret.png"
+            outside_png.write_bytes(b"SECRET-PNG-BYTES")
+
+            out = root / "job-sec-all"
+            (out / "inputs" / "segment-rev1").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec = {
+                "id": "secall1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-sa1",
+            }
+            runner.records["secall1"] = rec
+            runner.save(rec)
+
+            # 1. Traversal revision in segment-edit.json must not leak in preview_reconciled_segments or film._workbench_activity_locked.
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "rev1/../../../outside-victim", "applied": False}),
+                encoding="utf-8",
+            )
+            recs, _, _ = segments.preview_reconciled_segments(out)
+            self.assertNotIn("LEAKED-PROMPT", json.dumps(recs))
+            self.assertNotIn("leaked-task-999", json.dumps(recs))
+            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), out / "inputs" / "segment-edit.json")
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": True, "revision": "rev1", "applied": False}),
+                encoding="utf-8",
+            )
+            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), out / "inputs" / "segment-edit.json")
+
+            # 2. Symlinked staged state.json and symlinked staged dir must be rejected by attempt_record and unsettled_tasks (no leak in DELETE 400).
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "rev1", "applied": False}),
+                encoding="utf-8",
+            )
+            os.symlink(outside / "state.json", out / "inputs" / "segment-rev1" / "state.json")
+            ctx = segments.read_context({"output_dir": str(out)})
+            self.assertEqual(segments.attempt_record(req, ctx, 1), ({}, {}))
+            self.assertTrue(ctx.get("state_unreadable"))
+            r_del = client.delete("/api/jobs/secall1", headers=headers)
+            self.assertEqual(r_del.status_code, 400)
+            self.assertNotIn("leaked-task-999", r_del.get_data(as_text=True))
+
+            # Symlinked directory segment-revlink -> outside
+            os.symlink(outside, out / "inputs" / "segment-revlink")
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "revlink", "applied": False}),
+                encoding="utf-8",
+            )
+            from workbench.jobs import unsettled_tasks
+            items_u, unreadable_u = unsettled_tasks(out, "film")
+            self.assertTrue(unreadable_u)
+            self.assertNotIn("leaked-task-999", json.dumps(items_u))
+
+            # 3. Traversal revision in frame-edit.json must be rejected by storyboard.regenerate without touching outside_png.
+            (out / "inputs" / "frame-edit.json").write_text(
+                json.dumps({"key": "s1-1", "prompt": "p", "revision": "../outside-victim/secret", "downloaded": True, "applied": False, "previous": {}, "cny": 0}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception):
+                storyboard.regenerate({**req, "operation": "frame"})
+            self.assertTrue(outside_png.is_file())
+            self.assertEqual(outside_png.read_bytes(), b"SECRET-PNG-BYTES")
+
+    # Value: protects=inputs.validate, inputs.preflight, and Jobs._prepare_resume rejecting corrupt non-dict state.json/frames and state_unreadable jobs with HTTP 400 instead of 500; fails_when=corrupt state.json ([] or frames='corrupt' or frames['s1-1']=123) crashes POST /resume or POST /resume retrieve_only with HTTP 500; why_new=Pass 1 only tested GET /api/jobs/<id> on non-dict frame entries, never POST /resume or retrieve_only; seam=none; no_claim=repair of corrupted state.json
+    def test_corrupt_state_json_rejects_resume_and_retrieve_only_with_400(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+            out = root / "corrupt-resume"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "pipeline", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            rec = {
+                "id": "crres1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cr1",
+            }
+            runner.records["crres1"] = rec
+            runner.save(rec)
+
+            for bad in ([], {"frames": "corrupt", "segs": {}}, {"frames": {"s1-1": 123}, "segs": {"0": {"task": "rh-123"}}}):
+                (out / "state.json").write_text(json.dumps(bad), encoding="utf-8")
+                r1 = client.post("/api/jobs/crres1/resume", json={}, headers=headers)
+                self.assertEqual(r1.status_code, 400, (bad, r1.get_data(as_text=True)))
+                self.assertEqual(r1.get_json()["code"], "resume")
+                r2 = client.post("/api/jobs/crres1/resume", json={"intent": "retrieve_only"}, headers=headers)
+                self.assertEqual(r2.status_code, 400, (bad, r2.get_data(as_text=True)))
+                self.assertEqual(r2.get_json()["code"], "resume")
+
+    # Value: protects=corrupt inputs/film.json rejecting POST /resume, /assemble, and /segments/<n>/regenerate with HTTP 400 rather than TypeError HTTP 500 when _snapshot returns review=None; fails_when=endpoints subscript snapshot['review'] before checking state_unreadable; why_new=Pass 1 only tested GET /api/jobs/<id> on truncated film.json; seam=none; no_claim=repairing corrupt film.json
+    def test_corrupt_film_json_rejects_resume_and_video_ops_without_500(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+            out = root / "badfilm-ops"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text("{corrupt", encoding="utf-8")
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "operation": "segment", "segment": 1,
+                "frames": "shot", "output_dir": str(out), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            rec = {
+                "id": "bfops1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "segment", "operation_id": "op-bfo1",
+            }
+            runner.records["bfops1"] = rec
+            runner.save(rec)
+            for path, body in (
+                ("/api/jobs/bfops1/resume", {}),
+                ("/api/jobs/bfops1/assemble", {"version": "v1"}),
+                ("/api/jobs/bfops1/segments/1/regenerate", {"version": "v1"}),
+            ):
+                r = client.post(path, json=body, headers=headers)
+                self.assertEqual(r.status_code, 400, (path, r.get_data(as_text=True)))
+
+    # Value: protects=seg_edit_retrievable bypassing stale review.json, publishing staged file+cny without generated=True under drain_only with empty env, and excluding terminal_failed; fails_when=stale review returns 400 review_required, staged file+cny loops on JobPaused or fails preflight keys, or terminal_failed advertises retrieve_only; why_new=Pass 1 only tested matching confirmed_version and generated=True; seam=none; no_claim=live remote provider download
+    def test_seg_edit_retrieve_only_bypasses_stale_review_and_publishes_staged_file_cny(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+            out = root / "seg-stale-rev"
+            staged_dir = out / "inputs" / "segment-revstale"
+            staged_dir.mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            from PIL import Image
+            for key in ("s1-1", "s1-2"):
+                Image.new("RGB", (64, 64), "#224466").save(out / "frames" / f"{key}.png")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "segment", "segment": 1,
+                "segment_revision": "revstale", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({
+                "frames": {
+                    "s1-1": {"file": str(out / "frames" / "s1-1.png"), "prompt": "p1"},
+                    "s1-2": {"file": str(out / "frames" / "s1-2.png"), "prompt": "p2"},
+                },
+                "segs": {},
+            }), encoding="utf-8")
+            # Intentionally stale confirmed_version so review.complete is False.
+            (out / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": "stale-version", "dirty_segments": []}),
+                encoding="utf-8",
+            )
+            cand = staged_dir / "clips" / "seg1.mp4"
+            cand.parent.mkdir(parents=True)
+            cand.write_bytes(b"MP4-BYTES")
+            (staged_dir / "clips" / "seg1-last.jpg").write_bytes(b"JPG")
+            # 1. Crash window: generated=False, publishing=False, staged has file+cny, no task.
+            (staged_dir / "state.json").write_text(
+                json.dumps({"segs": {"0": {"file": str(cand), "cny": 0.05}}}),
+                encoding="utf-8",
+            )
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "revstale", "version": None, "generated": False, "publishing": False, "applied": False, "previous": {}}),
+                encoding="utf-8",
+            )
+            rec = {
+                "id": "segst1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "segment", "operation_id": "op-ss1",
+            }
+            runner.records["segst1"] = rec
+            runner.save(rec)
+
+            # Real unmocked preflight with EMPTY env must pass because candidate clip + cny are already staged!
+            segments.preflight({**req, "drain_only": True}, {})
+            snap = client.get("/api/jobs/segst1?include_logs=0", headers=headers).get_json()
+            self.assertEqual(snap["recovery_action"], "retrieve_only")
+            launched = []
+            with mock.patch.object(runner, "launch", side_effect=lambda r, rq, e: launched.append(dict(rq))):
+                r_res = client.post("/api/jobs/segst1/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(r_res.status_code, 200, r_res.get_data(as_text=True))
+            self.assertEqual(len(launched), 1)
+            self.assertTrue(launched[0].get("drain_only"))
+
+            # Worker segments.regenerate with drain_only=True must publish (NOT raise JobPaused)!
+            with mock.patch.object(media, "duration", return_value=4.0):
+                segments.regenerate({**req, "drain_only": True})
+            self.assertTrue((out / "clips" / "seg1.mp4").is_file())
+            self.assertTrue(json.loads((out / "inputs" / "segment-edit.json").read_text(encoding="utf-8"))["applied"])
+
+            # 2. Terminal failed staged record with file/cny must NOT advertise retrieve_only.
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "revstale", "generated": False, "publishing": False, "applied": False, "previous": {}}),
+                encoding="utf-8",
+            )
+            (staged_dir / "state.json").write_text(
+                json.dumps({"segs": {"0": {"file": str(cand), "cny": 0.05, "terminal_failed": True, "error": "boom"}}}),
+                encoding="utf-8",
+            )
+            rec["status"] = "stopped"
+            runner.save(rec)
+            snap_term = client.get("/api/jobs/segst1?include_logs=0", headers=headers).get_json()
+            self.assertNotEqual(snap_term["recovery_action"], "retrieve_only")
+
+    # Value: protects=state_unreadable enforcement across start_video_operation, edit_frame, continue_film, can_continue, kind=one bad_cny, and reset_applied=False corrupt redo; fails_when=mutating endpoints ignore state_unreadable and overwrite review.json or launch paid work; why_new=Pass 1 only checked _prepare_resume on reset_applied=True redo; seam=none; no_claim=live provider calls
+    def test_mutating_endpoints_enforce_state_unreadable_and_kind_one_bad_cny(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+
+            # 1. review.json with dirty_segments='corrupt' -> POST /assemble returns 400 and does NOT overwrite review.json.
+            out1 = root / "bad-dirty"
+            (out1 / "inputs").mkdir(parents=True)
+            (out1 / "frames").mkdir(parents=True)
+            from PIL import Image
+            for key in ("s1-1", "s1-2"):
+                Image.new("RGB", (64, 64), "#224466").save(out1 / "frames" / f"{key}.png")
+            (out1 / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req1 = {
+                "kind": "film", "demo": True, "operation": "pipeline", "frames": "shot",
+                "output_dir": str(out1), "film": script, "lang": "en",
+            }
+            (out1 / "inputs" / "request.json").write_text(json.dumps(req1), encoding="utf-8")
+            (out1 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            sb1 = storyboard.view(req1, runner.artifacts({"id": "bd1", "output_dir": str(out1)}, segments.read_context({"output_dir": str(out1)})), False, "bd1")
+            ver1 = storyboard.review_status(req1, sb1)["version"]
+            raw_rev = json.dumps({"confirmed_version": ver1, "dirty_segments": "corrupt"})
+            (out1 / "inputs" / "review.json").write_text(raw_rev, encoding="utf-8")
+            rec1 = {
+                "id": "bd1", "kind": "film", "demo": True, "output_dir": str(out1),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-bd1",
+            }
+            runner.records["bd1"] = rec1
+            runner.save(rec1)
+            r_asm = client.post("/api/jobs/bd1/assemble", json={"version": "any"}, headers=headers)
+            self.assertEqual(r_asm.status_code, 400, r_asm.get_data(as_text=True))
+            self.assertEqual((out1 / "inputs" / "review.json").read_text(encoding="utf-8"), raw_rev)
+
+            # 2. Truncated staged state.json -> POST /frames/s1-1 returns 400 (does not bypass segment_locked).
+            (out1 / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": ver1, "dirty_segments": []}), encoding="utf-8")
+            (out1 / "inputs" / "segment-revbad").mkdir(parents=True)
+            (out1 / "inputs" / "segment-revbad" / "state.json").write_text("{broken", encoding="utf-8")
+            (out1 / "inputs" / "segment-edit.json").write_text(json.dumps({"number": 1, "revision": "revbad", "applied": False}), encoding="utf-8")
+            r_fr = client.post("/api/jobs/bd1/frames/s1-1", json={"prompt": "new prompt"}, headers=headers)
+            self.assertEqual(r_fr.status_code, 400, r_fr.get_data(as_text=True))
+
+            # 3. state.json with segs='corrupt' -> GET can_continue is False and POST /continue returns 400 (never 500).
+            (out1 / "inputs" / "segment-edit.json").unlink()
+            (out1 / "state.json").write_text(json.dumps({"frames": {}, "segs": "corrupt"}), encoding="utf-8")
+            rec1["operation"] = "frames"
+            req1["operation"] = "frames"
+            (out1 / "inputs" / "request.json").write_text(json.dumps(req1), encoding="utf-8")
+            runner.save(rec1)
+            snap_c = client.get("/api/jobs/bd1?include_logs=0", headers=headers).get_json()
+            self.assertFalse(snap_c["can_continue"])
+            self.assertEqual(client.post("/api/jobs/bd1/continue", json={}, headers=headers).status_code, 400)
+
+            # 4. kind='one' with cny='NaN' -> state_unreadable=True and can_resume_video=False.
+            out_one = root / "one-nan"
+            (out_one / "inputs").mkdir(parents=True)
+            (out_one / "inputs" / "request.json").write_text(json.dumps({"kind": "one", "demo": False, "prompt": "p", "seconds": 5, "aspect": "9:16", "output_dir": str(out_one)}), encoding="utf-8")
+            (out_one / "state.json").write_text(json.dumps({"task": "rh-1", "cny": "NaN"}), encoding="utf-8")
+            rec_one = {
+                "id": "onenan1", "kind": "one", "demo": False, "output_dir": str(out_one),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-on1",
+            }
+            runner.records["onenan1"] = rec_one
+            runner.save(rec_one)
+            snap_one = client.get("/api/jobs/onenan1?include_logs=0", headers=headers).get_json()
+            self.assertTrue(snap_one["state_unreadable"])
+            self.assertFalse(snap_one["can_resume_video"])
+
+            # 5. Corrupt redo with reset_applied=False -> state_unreadable=True and POST /resume returns 400.
+            (out1 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req1.update(operation="pipeline", reset_applied=False, redo=123)
+            (out1 / "inputs" / "request.json").write_text(json.dumps(req1), encoding="utf-8")
+            rec1.update(status="paused", operation="pipeline")
+            runner.save(rec1)
+            snap_r = client.get("/api/jobs/bd1?include_logs=0", headers=headers).get_json()
+            self.assertTrue(snap_r["state_unreadable"])
+            self.assertEqual(client.post("/api/jobs/bd1/resume", json={}, headers=headers).status_code, 400)
+
+    # Value: protects=GET, POST /pause, and POST /stop surviving malformed nested segment/rewrite/files JSON without HTTP 500 AttributeError; fails_when=non-dict prompt_override/previous/files or absolute files key escapes _snapshot or _safe_control_snapshot/stop; why_new=Pass 1 only tested truncated text and non-list redo, never malformed nested segment dicts; seam=none; no_claim=auto-repair of corrupted files
+    def test_pause_stop_and_get_survive_malformed_nested_segment_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+            out = root / "nested-bad"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "pipeline", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(
+                json.dumps({"frames": {}, "segs": {"0": {"prompt_override": "corrupt", "unapplied_edit": "corrupt"}}}),
+                encoding="utf-8",
+            )
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "rev1", "previous": "corrupt", "files": {"/etc/passwd": "corrupt"}, "applied": False}),
+                encoding="utf-8",
+            )
+            (out / "inputs" / "prompt-rewrite.json").write_text(
+                json.dumps({"targets": ["corrupt"], "applied": False}),
+                encoding="utf-8",
+            )
+            rec = {
+                "id": "nest1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-nest1",
+            }
+            runner.records["nest1"] = rec
+            runner.save(rec)
+            r_get = client.get("/api/jobs/nest1?include_logs=0", headers=headers)
+            self.assertEqual(r_get.status_code, 200, r_get.get_data(as_text=True))
+            self.assertTrue(r_get.get_json()["state_unreadable"])
+            r_pause = client.post("/api/jobs/nest1/pause", json={"operation_id": "op-nest1"}, headers=headers)
+            self.assertEqual(r_pause.status_code, 200, r_pause.get_data(as_text=True))
+            r_stop = client.post("/api/jobs/nest1/stop", json={"operation_id": "op-nest1"}, headers=headers)
+            self.assertIn(r_stop.status_code, (200, 202), r_stop.get_data(as_text=True))
+
+    # Value: protects=valid POST /api/jobs stripping all internal keys before real unmocked preflight and downloaded frame-edit retrieve_only needing no APIMART_API_KEY in real preflight; fails_when=_reconciled_segs/_restore_operation leak into preflight/request.json or downloaded frame-edit fails preflight without APIMART_API_KEY; why_new=Pass 1 mocked preflight in both tests; seam=none; no_claim=live network API calls
+    def test_unmocked_preflight_strips_internal_keys_and_allows_downloaded_frame_retrieve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=2)
+
+            # 1. Valid POST /api/jobs (demo=True so real unmocked preflight runs) strips all internal keys from saved request.json.
+            out_valid = root / "valid-strip"
+            with mock.patch.object(runner, "launch"):
+                r_ok = client.post("/api/jobs", json={
+                    "kind": "film", "demo": True, "output_dir": str(out_valid),
+                    "drain_only": True, "drain_no_assemble": True, "redo": [1],
+                    "reset_applied": True, "resume_frame_tasks": True,
+                    "_restore_operation": "frame", "_reconciled_segs": "bad", "_segment_preparation": {"bad": 1},
+                    "film": script,
+                }, headers=headers)
+            self.assertEqual(r_ok.status_code, 201, r_ok.get_data(as_text=True))
+            saved_req = json.loads((out_valid / "inputs" / "request.json").read_text(encoding="utf-8"))
+            for key in ("drain_only", "drain_no_assemble", "redo", "reset_applied", "resume_frame_tasks",
+                        "_restore_operation", "_reconciled_segs", "_segment_preparation"):
+                self.assertNotIn(key, saved_req)
+            runner.records[r_ok.get_json()["id"]]["status"] = "succeeded"
+            runner.save(runner.records[r_ok.get_json()["id"]])
+
+            # 2. Downloaded frame-edit retrieve_only with EMPTY env and REAL unmocked preflight succeeds (zero APIMART_API_KEY needed).
+            out_fr = root / "fr-nokey"
+            (out_fr / "inputs").mkdir(parents=True)
+            (out_fr / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_fr / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "operation": "frame", "frames": "shot",
+                "output_dir": str(out_fr), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (out_fr / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_fr / "inputs" / "frame-edit.json").write_text(
+                json.dumps({"key": "s1-1", "prompt": "edited", "downloaded": True, "task": None, "applied": False}),
+                encoding="utf-8",
+            )
+            rec_fr = {
+                "id": "frnk1", "kind": "film", "demo": False, "output_dir": str(out_fr),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "frame", "operation_id": "op-frnk",
+            }
+            runner.records["frnk1"] = rec_fr
+            runner.save(rec_fr)
+            with mock.patch.object(runner, "launch"):
+                r_fr = client.post("/api/jobs/frnk1/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(r_fr.status_code, 200, r_fr.get_data(as_text=True))
+            runner.records["frnk1"]["status"] = "succeeded"
+            runner.save(runner.records["frnk1"])
+
+            # 3. edit_frame, continue_film, and start_video_operation all clear stale _restore_operation from request.json.
+            from PIL import Image
+            out_cl = root / "clear-restore"
+            (out_cl / "inputs").mkdir(parents=True)
+            (out_cl / "frames").mkdir(parents=True)
+            (out_cl / "clips").mkdir(parents=True)
+            for key in ("s1-1", "s1-2"):
+                Image.new("RGB", (64, 64), "#224466").save(out_cl / "frames" / f"{key}.png")
+            (out_cl / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_cl / "inputs" / "demo-film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_cl / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            base_req = {
+                "kind": "film", "demo": True, "operation": "frames", "frames": "shot",
+                "output_dir": str(out_cl), "film": script, "lang": "en", "_restore_operation": "frame",
+            }
+            (out_cl / "inputs" / "request.json").write_text(json.dumps(base_req), encoding="utf-8")
+            rec_cl = {
+                "id": "clrst1", "kind": "film", "demo": True, "output_dir": str(out_cl),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-cl1",
+            }
+            runner.records["clrst1"] = rec_cl
+            runner.save(rec_cl)
+            with mock.patch.object(runner, "launch"):
+                r_ef = client.post("/api/jobs/clrst1/frames/s1-1", json={"prompt": "fresh"}, headers=headers)
+            self.assertEqual(r_ef.status_code, 200, r_ef.get_data(as_text=True))
+            self.assertNotIn("_restore_operation", json.loads((out_cl / "inputs" / "request.json").read_text(encoding="utf-8")))
+
+            # Reset to succeeded frames with stale _restore_operation -> continue_film clears it.
+            (out_cl / "inputs" / "frame-edit.json").unlink(missing_ok=True)
+            (out_cl / "inputs" / "request.json").write_text(json.dumps(base_req), encoding="utf-8")
+            rec_cl.update(status="succeeded", operation="frames")
+            runner.save(rec_cl)
+            snap_cl = client.get("/api/jobs/clrst1?include_logs=0", headers=headers).get_json()
+            with mock.patch.object(runner, "launch"):
+                r_ct = client.post(
+                    "/api/jobs/clrst1/continue",
+                    json={"approved": True, "review_version": snap_cl["review"]["version"]},
+                    headers=headers,
+                )
+            self.assertEqual(r_ct.status_code, 200, r_ct.get_data(as_text=True))
+            self.assertNotIn("_restore_operation", json.loads((out_cl / "inputs" / "request.json").read_text(encoding="utf-8")))
+
+            # Confirmed review + stale _restore_operation -> start_video_operation (rewrite_prompts) clears it.
+            (out_cl / "inputs" / "request.json").write_text(
+                json.dumps({**base_req, "operation": "pipeline", "_restore_operation": "frame"}),
+                encoding="utf-8",
+            )
+            rec_cl.update(status="succeeded", operation="pipeline")
+            runner.save(rec_cl)
+            with mock.patch.object(runner, "launch"):
+                r_vo = client.post("/api/jobs/clrst1/segments/rewrite", json={"scope": "missing"}, headers=headers)
+            self.assertEqual(r_vo.status_code, 200, r_vo.get_data(as_text=True))
+            self.assertNotIn("_restore_operation", json.loads((out_cl / "inputs" / "request.json").read_text(encoding="utf-8")))
+
+
 if __name__ == "__main__":
     unittest.main()
