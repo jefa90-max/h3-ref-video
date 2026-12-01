@@ -7831,5 +7831,225 @@ class Step11Batch1SafetyRegressionsTest(unittest.TestCase):
             self.assertEqual(res, {"deleted": True, "id": "legmp1"})
 
 
+class Step11Batch2StateLockPrefillRegressionsTest(unittest.TestCase):
+    """Regressions for Step 11 P1 state.json size, resume lock race, and prefill ancestor symlink."""
+
+    # Value: protects=large valid >10 MiB film state.json remaining readable/resumable (including retrieve_only) and Jobs.create rejecting pathological films whose projected state.json exceeds SAFE_STATE_JSON_MAX_BYTES; fails_when=10 MiB SAFE_JSON_MAX_BYTES marks legitimate 11.5 MiB state.json state_unreadable and locks out paid retrieve_only; why_new=prior oversized tests only tested truncated >10 MiB junk files, never legitimate >10 MiB multi-shot state.json; seam=none; no_claim=live provider calls
+    def test_large_valid_state_json_over_10mib_readable_and_pathological_film_rejected_at_create(self):
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            out = root / "big_valid_film"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            script = _sample_film(root, shots=2)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out / "frames" / "s1-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (out / "frames" / "s1-2.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            req = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "pipeline", "film": script,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            # Build a valid ~11.2 MiB state.json (> 10 MiB SAFE_JSON_MAX_BYTES) with an in-flight paid segment task.
+            big_text = "风格描述" * (1_000_000)  # ~12 MB UTF-8
+            state_doc = {
+                "frames": {"s1-1": {"prompt": big_text[:4_000_000], "cny": 0.1}, "s1-2": {"prompt": big_text[:4_000_000], "cny": 0.1}},
+                "segs": {"0": {"zh": big_text[:3_600_000], "task": "rh-big-1", "provider": "runninghub", "submitted": 1700000000.0}},
+            }
+            state_bytes = json.dumps(state_doc, ensure_ascii=False).encode("utf-8")
+            self.assertGreater(len(state_bytes), control.SAFE_JSON_MAX_BYTES)
+            (out / "state.json").write_bytes(state_bytes)
+
+            rec = {
+                "id": "bigf1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-bigf1",
+            }
+            runner.records["bigf1"] = rec
+            runner.save(rec)
+
+            snap = runner.snapshot("bigf1", include_logs=False)
+            self.assertFalse(snap.get("state_unreadable"), "valid ~11.5 MiB state.json was marked state_unreadable")
+            self.assertTrue(snap.get("has_unsettled_tasks"))
+            self.assertEqual(snap.get("recovery_action"), "retrieve_only")
+
+            with mock.patch.object(jobs_mod, "preflight"), mock.patch.object(runner, "launch"):
+                resumed = runner.resume("bigf1", {"RUNNINGHUB_API_KEY": "test-key"}, intent="retrieve_only")
+            self.assertEqual(resumed["id"], "bigf1")
+
+            # Pathological film request whose projected state.json exceeds SAFE_STATE_JSON_MAX_BYTES is rejected at create.
+            huge_style = "A" * (600 * 1024)  # 600 KiB style * 40 shots * ~5x expansion > 64 MiB
+            pathological_shots = [
+                {"start": i * 6.0, "end": (i + 1) * 6.0, "action": f"shot {i}", "camera": "wide"}
+                for i in range(40)
+            ]
+            pathological_film = {
+                "title": "too-big-state", "aspect": "16:9", "style": huge_style,
+                "setting": "room", "cast": [], "shots": pathological_shots,
+            }
+            with mock.patch.object(jobs_mod, "preflight"), mock.patch.object(runner, "launch"):
+                with self.assertRaises(jobs_mod.InputError):
+                    runner.create(
+                        {"kind": "film", "demo": True, "output_dir": str(root / "huge_proj"), "frames": "shot", "film": pathological_film},
+                        {"H3_SKIP_PREFLIGHT": "1"},
+                        "en",
+                    )
+            self.assertFalse((root / "huge_proj").exists())
+
+    # Value: protects=POSIX worker.lock exclusivity across resume() state reconciliation AND Jobs.run() post-exit settlement; fails_when=resume reconciles state.json before holding worker.lock or Jobs.run drops lock before _sync_completed_outputs_on_zero_exit; why_new=prior worker.lock tests only checked lock while child subprocess was running, not during resume reconciliation or parent settlement; seam=none; no_claim=Windows locking semantics (POSIX-only)
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock test")
+    def test_resume_holds_posix_worker_lock_during_reconcile_and_settlement(self):
+        from h3ref import film
+        from workbench import jobs as jobs_mod, segments as seg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runner = jobs_mod.Jobs(root, root / "st")
+            self.addCleanup(runner.close)
+            out = root / "lock_resume_job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            script = _sample_film(root, shots=4)
+            for idx, sh in enumerate(script["shots"]):
+                sh["start"] = idx * 6.0
+                sh["end"] = (idx + 1) * 6.0
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            for s_obj in film.plan(script["shots"]):
+                for p_obj in film.refs(script, s_obj, "shot"):
+                    if p_obj["kind"] == "frame":
+                        (out / "frames" / f"s{s_obj['idx'] + 1}-{p_obj['shot'] + 1}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            clip1 = out / "clips" / "seg1.mp4"
+            clip1.write_bytes(b"fake-mp4")
+            (out / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {"0": {"file": str(clip1), "cny": 0.1}},
+            }), encoding="utf-8")
+            (out / "inputs" / "segment-rev1").mkdir()
+            (out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({"segs": {"0": {"terminal_failed": True, "error": "boom"}}}), encoding="utf-8")
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "rev1", "applied": False, "generated": False, "publishing": False, "version": None,
+            }), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                "frames": "shot", "operation": "segment", "segment": 1, "segment_revision": "rev1", "film": script,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            rec = {
+                "id": "lkr1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "failed", "error": "boom",
+                "lang": "en", "operation": "segment", "operation_id": "op-lkr1",
+            }
+            runner.records["lkr1"] = rec
+            runner.save(rec)
+            rev_ver = runner.snapshot("lkr1", include_logs=False)["review"]["version"]
+            (out / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": rev_ver, "dirty_segments": []}), encoding="utf-8")
+
+            observed = {"reconcile_lock": None, "cli_blocked_in_reconcile": False, "settle_lock": None}
+            orig_reconcile = seg_mod.reconcile_pending_segment
+
+            def _spy_reconcile(*a, **kw):
+                observed["reconcile_lock"] = jobs_mod.probe_worker_lock(out)
+                try:
+                    with film.hold_posix_worker_lock(out):
+                        pass
+                except RuntimeError:
+                    observed["cli_blocked_in_reconcile"] = True
+                return orig_reconcile(*a, **kw)
+
+            orig_sync = runner._sync_completed_outputs_on_zero_exit
+
+            def _spy_sync(*a, **kw):
+                observed["settle_lock"] = jobs_mod.probe_worker_lock(out)
+                return orig_sync(*a, **kw)
+
+            class _QuickChild:
+                def __init__(self, *a, **kw):
+                    self.pid = 54321
+                    self.stdout = iter([])
+                    self._rc = 0
+                def poll(self):
+                    return self._rc
+                def wait(self, timeout=None):
+                    return self._rc
+
+            with mock.patch.object(jobs_mod, "preflight"), \
+                 mock.patch.object(seg_mod, "reconcile_pending_segment", side_effect=_spy_reconcile), \
+                 mock.patch.object(runner, "_sync_completed_outputs_on_zero_exit", side_effect=_spy_sync), \
+                 mock.patch.object(jobs_mod.subprocess, "Popen", side_effect=_QuickChild), \
+                 mock.patch.object(jobs_mod, "stop_posix_descendants_on_exit"):
+                runner.resume("lkr1", {})
+                rs = runner._run_states.get("lkr1")
+                if rs is not None:
+                    self.assertTrue(rs.event.wait(timeout=5.0))
+                else:
+                    # Wait briefly if thread already settled and popped _run_states.
+                    deadline = time.monotonic() + 5.0
+                    while runner.records["lkr1"]["status"] in jobs_mod.ACTIVE_STATUSES and time.monotonic() < deadline:
+                        time.sleep(0.02)
+
+            self.assertEqual(observed["reconcile_lock"], "held", "worker.lock was not held during resume reconciliation")
+            self.assertTrue(observed["cli_blocked_in_reconcile"], "direct CLI could acquire worker.lock during resume reconciliation")
+            self.assertEqual(observed["settle_lock"], "held", "worker.lock was released before _sync_completed_outputs_on_zero_exit")
+            self.assertEqual(jobs_mod.probe_worker_lock(out), "unlocked", "worker.lock leaked after job settled")
+
+    # Value: protects=control.safe_inputs_child/safe_output_child and GET /api/jobs/<id>/prefill against symlinked ancestor directory redirection; fails_when=replacing a writable parent directory above output_dir with a symlink redirects /prefill to read another directory's request.json; why_new=prior symlink tests only replaced job dir, inputs/, or leaf files, never an ancestor directory above output_dir; seam=none; no_claim=Windows NTFS junctions (POSIX symlink test)
+    @unittest.skipIf(os.name == "nt", "POSIX ancestor symlink test")
+    def test_prefill_and_safe_inputs_child_reject_symlinked_ancestor_directory(self):
+        import shutil
+        from h3ref import control
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            st = root / "storage"
+            (st / "jobs").mkdir(parents=True)
+
+            # Original registered directory under shared_parent/job1
+            shared_parent = root / "shared_parent"
+            orig_job = shared_parent / "job1"
+            (orig_job / "inputs").mkdir(parents=True)
+            (orig_job / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": True, "prompt": "ORIGINAL_PROMPT", "seconds": 5, "aspect": "16:9", "images": []}),
+                encoding="utf-8",
+            )
+
+            # Victim directory outside registered output path
+            victim_parent = root / "victim_parent"
+            (victim_parent / "job1" / "inputs").mkdir(parents=True)
+            (victim_parent / "job1" / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": True, "prompt": "SECRET_OTHER_TENANT", "seconds": 5, "aspect": "16:9", "images": []}),
+                encoding="utf-8",
+            )
+            (victim_parent / "job1" / "state.json").write_text(json.dumps({"task": "secret"}), encoding="utf-8")
+
+            (st / "jobs" / "anc1.json").write_text(json.dumps({
+                "id": "anc1", "kind": "one", "demo": True, "output_dir": str(orig_job),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-anc1",
+            }), encoding="utf-8")
+
+            # Replace writable ancestor shared_parent with symlink -> victim_parent.
+            shutil.rmtree(shared_parent)
+            os.symlink(victim_parent, shared_parent)
+
+            self.assertIsNone(control.safe_inputs_child(orig_job, "request.json"))
+            self.assertIsNone(control.safe_output_child(orig_job, "state.json"))
+
+            app = create_app(storage=st, env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            resp = client.get("/api/jobs/anc1/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+            self.assertNotIn("SECRET_OTHER_TENANT", resp.get_data(as_text=True))
+            self.assertEqual(resp.get_json()["code"], "job_prefill_corrupt")
+
+
 if __name__ == "__main__":
     unittest.main()
