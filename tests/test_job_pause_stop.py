@@ -7389,5 +7389,246 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             self.assertNotIn("pid", r2.records["stp1"])
 
 
+class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
+    """Regressions for Pass 1 security, drain_only preflight, and HTTP errorhandler findings."""
+
+    # Value: protects=symlinked kind=one clip.mp4 and symlinked out/inputs fail closed across unsettled_tasks, recovery, resume, and summary; fails_when=is_file() or raw out/inputs/request.json bypasses symlink guards; why_new=existing symlink tests cover film artifacts and state.json but not kind=one clip.mp4 or _compute_disk_summary; seam=none; no_claim=POSIX symlink semantics only (skipped on platforms without symlink support)
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_symlinked_one_clip_and_inputs_fail_closed(self):
+        from workbench import jobs as jobs_mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            ext_clip = outside / "real.mp4"
+            ext_clip.write_bytes(b"FAKE_MP4")
+            ext_inputs = outside / "inputs"
+            ext_inputs.mkdir()
+            (ext_inputs / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "prompt": "EXTERNAL SECRET TITLE",
+                "seconds": 5, "aspect": "9:16", "operation": "pipeline",
+            }), encoding="utf-8")
+
+            # 1. Symlinked clip.mp4 with task + cny must still be treated as unsettled (not complete).
+            st = root / "st"
+            (st / "jobs").mkdir(parents=True)
+            out1 = root / "one_sym"
+            (out1 / "inputs").mkdir(parents=True)
+            (out1 / "state.json").write_text(json.dumps({"task": "rh-live-1", "cny": 0.15}), encoding="utf-8")
+            os.symlink(ext_clip, out1 / "clip.mp4")
+
+            blocking, unreadable = jobs_mod.unsettled_tasks(out1, "one")
+            self.assertTrue(bool(blocking) or unreadable, (blocking, unreadable))
+            self.assertTrue(any(b.get("state") == "task_pending" for b in blocking), blocking)
+
+            (st / "jobs" / "one1.json").write_text(json.dumps({
+                "id": "one1", "kind": "one", "demo": False, "status": "stopped",
+                "operation": "pipeline", "operation_id": "op-one1", "output_dir": str(out1),
+            }), encoding="utf-8")
+            (out1 / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "prompt": "legit clip", "seconds": 5,
+                "aspect": "9:16", "output_dir": str(out1), "operation": "pipeline",
+            }), encoding="utf-8")
+            jm = jobs_mod.Jobs(root, st)
+            self.addCleanup(jm.close)
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                jm.delete("one1", force=False)
+            snap = jm.snapshot("one1", include_logs=False)
+            self.assertTrue(snap["state_unreadable"])
+            self.assertFalse(snap["can_resume_video"])
+            self.assertEqual(
+                jm._compute_recovery_action(
+                    jm.records["one1"], {"can_resume_video": True}, None,
+                    {"state": {"task": "rh-live-1", "cny": 0.15}}, {},
+                ),
+                ("retrieve_only", None),
+            )
+
+            # 2. Symlinked out/inputs in _compute_disk_summary must not leak external request.json title.
+            out2 = root / "sym_inputs_out"
+            out2.mkdir()
+            os.symlink(ext_inputs, out2 / "inputs")
+            rec2 = {
+                "id": "one2", "kind": "one", "demo": False, "status": "paused",
+                "operation": "pipeline", "output_dir": str(out2),
+            }
+            summary = jm._compute_disk_summary(rec2)
+            self.assertNotIn("EXTERNAL SECRET TITLE", summary["title"])
+            self.assertTrue(summary["state_unreadable"])
+
+    # Value: protects=inputs.validate/needed_video_providers/resumable_comfyui_state reject symlinked or oversized state.json and segment-edit.json safely; fails_when=unbounded Path.read_text or direct out/inputs joins follow symlinks or exceed SAFE_JSON_MAX_BYTES; why_new=no prior test exercised inputs.validate on symlinked/oversized state.json or symlinked inputs in needed_video_providers; seam=none; no_claim=unit test with mocked/local filesystem paths only
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_inputs_validate_and_providers_guard_symlinks_and_oversized_state(self):
+        from h3ref import control
+        from workbench import inputs as wb_inputs
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            # Build an external state.json with >9 frame refs to prove symlinked state.json is ignored by validate().
+            many_refs = [str(outside / f"r{i}.png") for i in range(12)]
+            (outside / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"character_reference_paths": many_refs}},
+                "task": "ext-task-999",
+                "provider": "comfyui",
+                "comfyui_url": "http://127.0.0.1:8188",
+            }), encoding="utf-8")
+
+            out_dir = root / "job_out"
+            out_dir.mkdir()
+            os.symlink(outside / "state.json", out_dir / "state.json")
+
+            script = _sample_film(root, shots=1)
+            payload = {
+                "kind": "film", "demo": False, "frames": "shot",
+                "output_dir": str(out_dir), "film": script,
+            }
+            # Without safe_output_child, validate() reads symlinked state.json and raises too_many_references!
+            validated = wb_inputs.validate(payload, root)
+            self.assertEqual(validated["kind"], "film")
+
+            # needed_video_providers and resumable_comfyui_state must ignore symlinked state.json / inputs/.
+            one_job = {"kind": "one", "demo": False, "drain_only": True, "output_dir": str(out_dir), "operation": "pipeline"}
+            self.assertEqual(wb_inputs.needed_video_providers(one_job, {"VIDEO_PROVIDER": "runninghub"}), [])
+            self.assertEqual(wb_inputs.resumable_comfyui_state(one_job, {"VIDEO_PROVIDER": "runninghub"}), ([], False))
+
+            # Symlinked inputs dir for segment-edit.json in needed_video_providers / resumable_comfyui_state.
+            ext_in = outside / "seg_inputs"
+            ext_in.mkdir()
+            (ext_in / "segment-edit.json").write_text(json.dumps({"revision": "rev1", "applied": False}), encoding="utf-8")
+            (ext_in / "segment-rev1").mkdir()
+            (ext_in / "segment-rev1" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"task": "c-1", "provider": "comfyui", "comfyui_url": "http://127.0.0.1:8188"}}
+            }), encoding="utf-8")
+            seg_out = root / "seg_out"
+            seg_out.mkdir()
+            os.symlink(ext_in, seg_out / "inputs")
+            seg_job = {"kind": "film", "demo": False, "drain_only": True, "output_dir": str(seg_out), "operation": "segment", "segment": 1}
+            self.assertEqual(wb_inputs.needed_video_providers(seg_job, {"VIDEO_PROVIDER": "runninghub"}), [])
+            self.assertEqual(wb_inputs.resumable_comfyui_state(seg_job, {"VIDEO_PROVIDER": "runninghub"}), ([], False))
+
+            # Oversized regular state.json must not be read unboundedly by validate().
+            big_out = root / "big_out"
+            big_out.mkdir()
+            (big_out / "state.json").write_text(json.dumps({"frames": {"s1-1": {"character_reference_paths": many_refs}}}), encoding="utf-8")
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 32):
+                payload_big = {
+                    "kind": "film", "demo": False, "frames": "shot",
+                    "output_dir": str(big_out), "film": _sample_film(root, shots=1),
+                }
+                wb_inputs.validate(payload_big, root)
+
+    # Value: protects=drain_only preflight in segments.py and inputs.py tolerates invalid non-key COMFYUI vars and malformed env COMFYUI_URL when saved URLs exist; fails_when=segments.preflight skips drain_video_env or inputs.preflight rejects malformed env COMFYUI_URL during mixed drain_only; why_new=existing drain tests covered single-saved-url happy path but not empty/needs_pool segment drain or mixed-pool malformed COMFYUI_URL; seam=none; no_claim=offline preflight validation only
+    def test_drain_only_preflight_tolerates_invalid_comfy_preset_and_malformed_env_url(self):
+        from workbench import inputs as wb_inputs, segments as seg_mod
+        from workbench.i18n import InputError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = _sample_film(root, shots=2)
+
+            # 1. segments.preflight(drain_only=True) with in-flight ComfyUI task missing saved comfyui_url
+            #    and broken COMFYUI_PRESET must pass via drain_video_env when COMFYUI_URL is valid.
+            seg_out = root / "seg_drain"
+            (seg_out / "inputs" / "segment-rev1").mkdir(parents=True)
+            (seg_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (seg_out / "state.json").write_text(json.dumps({"segs": {"0": {}}}), encoding="utf-8")
+            (seg_out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "revision": "rev1", "segment": 1, "applied": False, "generated": False,
+                "prompt_format": "h3", "previous": {},
+            }), encoding="utf-8")
+            (seg_out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
+                "segs": {"0": {"task": "p-99", "provider": "comfyui"}}
+            }), encoding="utf-8")
+            seg_req = {
+                "kind": "film", "demo": False, "frames": "none", "lang": "en",
+                "output_dir": str(seg_out), "operation": "segment", "segment": 1,
+                "drain_only": True, "film": script,
+            }
+            bad_preset_env = {
+                "VIDEO_PROVIDER": "comfyui",
+                "COMFYUI_URL": "http://127.0.0.1:8188",
+                "COMFYUI_API_KEY": "test-key",
+                "COMFYUI_PRESET": "broken_preset_value",
+            }
+            seg_mod.preflight(seg_req, bad_preset_env)
+
+            # When COMFYUI_URL is malformed and no saved_url exists, drain_only reports missing COMFYUI_URL key (not invalid choice).
+            bad_url_env = {
+                "VIDEO_PROVIDER": "comfyui",
+                "COMFYUI_URL": "not-a-valid-url",
+                "COMFYUI_PRESET": "broken_preset_value",
+            }
+            with self.assertRaises(InputError) as cm:
+                seg_mod.preflight(seg_req, bad_url_env)
+            self.assertEqual(cm.exception.key, "keys")
+
+            # 2. inputs.preflight(drain_only=True) with mixed saved_urls + needs_pool=True and malformed env COMFYUI_URL
+            #    must fall back to drain_video_env(env, comfyui_urls=saved_urls) instead of raising invalid COMFYUI_URL.
+            mix_out = root / "mix_drain"
+            (mix_out / "inputs").mkdir(parents=True)
+            two_seg_script = _sample_film(root, shots=6)
+            (mix_out / "inputs" / "film.json").write_text(json.dumps(two_seg_script), encoding="utf-8")
+            (mix_out / "state.json").write_text(json.dumps({
+                "segs": {
+                    "0": {"task": "p-saved", "provider": "comfyui", "comfyui_url": "http://127.0.0.1:8188"},
+                    "1": {"task": "p-nosaved", "provider": "comfyui"},
+                }
+            }), encoding="utf-8")
+            mix_req = {
+                "kind": "film", "demo": False, "frames": "none", "lang": "en",
+                "output_dir": str(mix_out), "operation": "pipeline",
+                "drain_only": True, "film": two_seg_script,
+            }
+            wb_inputs.preflight(mix_req, bad_url_env)
+
+    # Value: protects=Flask @app.errorhandler routes for DeleteIOError and ControlWriteError return 500 RFC 9457 application/problem+json with side_effects and correlation instance; fails_when=error handlers regress status, media type, code, or side_effects propagation; why_new=existing tests called Jobs.delete/pause directly without Flask HTTP errorhandler round-trip; seam=none; no_claim=Flask test_client mock injection only
+    def test_http_delete_io_and_control_write_errors_return_rfc9457(self):
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+        from workbench.server import create_app
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = root / "st"
+            (st / "jobs").mkdir(parents=True)
+            out_dir = root / "out"
+            (out_dir / "inputs").mkdir(parents=True)
+            (st / "jobs" / "err1.json").write_text(json.dumps({
+                "id": "err1", "kind": "one", "demo": True, "status": "paused",
+                "operation": "pipeline", "operation_id": "op-err1", "output_dir": str(out_dir),
+            }), encoding="utf-8")
+            app = create_app(storage=st, env_path=root / ".env")
+            client = app.test_client()
+            hdr = {"X-Workbench": "1"}
+
+            # 1. DeleteIOError -> 500 application/problem+json with side_effects='none' and 'partial'
+            for se in ("none", "partial"):
+                with mock.patch.object(
+                    jobs_mod.Jobs, "delete",
+                    side_effect=jobs_mod.DeleteIOError(str(st / "jobs" / "err1.json"), "EACCES", side_effects=se),
+                ):
+                    resp = client.delete("/api/jobs/err1", headers=hdr)
+                self.assertEqual(resp.status_code, 500)
+                self.assertIn("application/problem+json", resp.content_type)
+                body = resp.get_json()
+                self.assertEqual(body["code"], "job_delete_io_error")
+                self.assertEqual(body["recovery"]["side_effects"], se)
+                self.assertTrue(body.get("instance"))
+
+            # 2. ControlWriteError on /pause and /stop -> 500 application/problem+json
+            for endpoint in ("/api/jobs/err1/pause", "/api/jobs/err1/stop"):
+                target_method = "pause" if endpoint.endswith("/pause") else "stop"
+                with mock.patch.object(
+                    jobs_mod.Jobs, target_method,
+                    side_effect=jobs_mod.ControlWriteError("disk full"),
+                ):
+                    resp = client.post(endpoint, headers=hdr, json={})
+                self.assertEqual(resp.status_code, 500)
+                self.assertIn("application/problem+json", resp.content_type)
+                body = resp.get_json()
+                self.assertEqual(body["code"], "job_control_write_failed")
+                self.assertEqual(body["recovery"]["side_effects"], "none")
+                self.assertTrue(body.get("instance"))
+
+
 if __name__ == "__main__":
     unittest.main()
