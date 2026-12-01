@@ -7245,7 +7245,7 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             bad_env = {
                 "VIDEO_PROVIDER": "comfyui",
                 "COMFYUI_URL": "http://127.0.0.1:8188",
-                "COMFYUI_API_KEY": "ck-1234567890",
+                "COMFYUI_API_KEY": "test-key",
                 "COMFYUI_PRESET": "broken_preset_value",
             }
             wb_inputs.preflight(cm_req, bad_env)
