@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
-from h3ref import config, film
+from h3ref import config, control, film
 from .i18n import InputError
 
 
@@ -169,14 +169,15 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
             if job["output_dir"]:
                 out_cand = Path(job["output_dir"]).expanduser()
                 out_cand = (out_cand if out_cand.is_absolute() else root / out_cand).resolve()
-                state_cand = out_cand / "state.json"
-                if state_cand.is_file():
-                    try:
-                        raw_state = json.loads(state_cand.read_text(encoding="utf-8"))
-                        raw_frames = raw_state.get("frames") if isinstance(raw_state, dict) else None
-                        saved_frames = raw_frames if isinstance(raw_frames, dict) else {}
-                    except (OSError, ValueError):
-                        saved_frames = {}
+                state_cand = control.safe_output_child(out_cand, "state.json")
+                if state_cand is not None:
+                    raw_state, _ = control.safe_read_json(
+                        state_cand,
+                        max_bytes=control.SAFE_JSON_MAX_BYTES,
+                        require_dict=True,
+                    )
+                    raw_frames = raw_state.get("frames") if isinstance(raw_state, dict) else None
+                    saved_frames = raw_frames if isinstance(raw_frames, dict) else {}
             for segment, pics in seg_pics:
                 seg_idx = segment["idx"]
                 for pic in pics:
@@ -229,7 +230,8 @@ def needed_video_providers(job, env):
         if "_segment_preparation" in job:
             pending = job.get("_segment_preparation") if isinstance(job.get("_segment_preparation"), dict) else {}
         else:
-            pending, _ = read_json_safe(out / "inputs" / "segment-edit.json", {}) if out else ({}, False)
+            seg_edit_path = control.safe_inputs_child(out, "segment-edit.json") if out else None
+            pending, _ = read_json_safe(seg_edit_path, {}) if seg_edit_path is not None else ({}, bool(out))
         if pending and (pending.get("applied") or pending.get("generated")):
             return []
         staged, staged_bad = (
@@ -245,8 +247,8 @@ def needed_video_providers(job, env):
     if operation != "pipeline":
         return []
     from .storyboard import read_json_safe
-    state_file = out / "state.json" if out else None
-    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
+    state_file = control.safe_output_child(out, "state.json") if out else None
+    state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed"):
             return [state.get("provider") or "runninghub"]
@@ -357,7 +359,8 @@ def resumable_comfyui_state(job, env):
         if "_segment_preparation" in job:
             pending = job.get("_segment_preparation") if isinstance(job.get("_segment_preparation"), dict) else {}
         else:
-            pending, _ = read_json_safe(out / "inputs" / "segment-edit.json", {}) if out else ({}, False)
+            seg_edit_path = control.safe_inputs_child(out, "segment-edit.json") if out else None
+            pending, _ = read_json_safe(seg_edit_path, {}) if seg_edit_path is not None else ({}, bool(out))
         if pending and (pending.get("applied") or pending.get("generated")):
             return [], False
         staged, staged_bad = (
@@ -377,8 +380,8 @@ def resumable_comfyui_state(job, env):
     if operation != "pipeline":
         return [], False
     from .storyboard import read_json_safe
-    state_file = out / "state.json" if out else None
-    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
+    state_file = control.safe_output_child(out, "state.json") if out else None
+    state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed"):
             if (state.get("provider") or "runninghub") != "comfyui":
@@ -462,8 +465,8 @@ def preflight(job, env):
     required = []
     from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
-    state_file = out / "state.json" if out else None
-    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
+    state_file = control.safe_output_child(out, "state.json") if out else None
+    state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     operation = job.get("operation", "pipeline")
     needs_rewrite, needs_frames, needs_vision, needs_composition = False, False, False, False
     video_providers = needed_video_providers(job, env)
@@ -530,7 +533,6 @@ def preflight(job, env):
         if operation == "frame":
             frame_downloaded = False
             if drain_only and out is not None:
-                from h3ref import control
                 fe_path = control.safe_inputs_child(out, "frame-edit.json")
                 fe_doc, fe_bad = read_json_safe(fe_path, {}) if fe_path is not None else ({}, True)
                 frame_downloaded = bool(
@@ -555,13 +557,17 @@ def preflight(job, env):
                     try:
                         parsed_urls = config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL")
                     except ValueError:
-                        invalid("COMFYUI_URL", "[URL]", "choice")
-                    merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
-                    check_env = (
-                        config.drain_video_env(env, comfyui_urls=merged_urls)
-                        if drain_only
-                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
-                    )
+                        if drain_only:
+                            check_env = config.drain_video_env(env, comfyui_urls=saved_urls)
+                        else:
+                            invalid("COMFYUI_URL", "[URL]", "choice")
+                    else:
+                        merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
+                        check_env = (
+                            config.drain_video_env(env, comfyui_urls=merged_urls)
+                            if drain_only
+                            else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
+                        )
                 elif drain_only:
                     check_env = config.drain_video_env(env)
             elif drain_only:

@@ -1128,9 +1128,12 @@ def preflight(request, env):
     if staged.get('submission_unknown') and not staged.get('task'):
         raise InputError('segment_locked', number=request['segment'])
     from .inputs import invalid, resumable_comfyui_state, video_provider_missing_keys
+    drain_only = bool(request.get('drain_only'))
     if staged.get('task'):
         seg_provider = staged.get('provider') or 'runninghub'
     else:
+        if drain_only:
+            return
         try:
             seg_provider = config.video_settings(env)['provider']
         except ValueError:
@@ -1141,9 +1144,11 @@ def preflight(request, env):
         if saved_urls and not needs_pool:
             check_env = (
                 config.drain_video_env(env, comfyui_urls=saved_urls)
-                if request.get('drain_only')
+                if drain_only
                 else {**env, 'COMFYUI_URL': config.format_endpoint_urls(saved_urls)}
             )
+        elif drain_only:
+            check_env = config.drain_video_env(env, comfyui_urls=saved_urls or None)
     missing_video = video_provider_missing_keys(seg_provider, check_env)
     if missing_video:
         raise InputError('keys', names=', '.join(missing_video))

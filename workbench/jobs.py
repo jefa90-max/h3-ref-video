@@ -488,6 +488,17 @@ def _safe_read_json_dict(path: Path) -> tuple[dict | None, bool]:
     return control.safe_read_json(path, require_dict=True)
 
 
+def _has_safe_one_clip(out: Path) -> bool:
+    from . import segments as seg_mod
+    safe_clip = seg_mod.is_safe_output_artifact_path(out, "clip.mp4")
+    if safe_clip is None:
+        return False
+    try:
+        return safe_clip.is_file()
+    except OSError:
+        return False
+
+
 def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
     """Authoritative unsettled-task scan across root state, frames, segments, frame-edit, and staged segment-edit."""
     from h3ref import frames
@@ -511,6 +522,8 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
     state = state or {}
 
     if kind == "one":
+        if control.is_reparse_or_symlink(out / "clip.mp4"):
+            unreadable = True
         if state.get("submission_unknown") and not state.get("task"):
             blocking.append({
                 "kind": "clip", "key_or_number": 1,
@@ -520,7 +533,7 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
         elif (
             state.get("task")
             and not state.get("terminal_failed")
-            and not ((out / "clip.mp4").is_file() and state.get("cny") is not None)
+            and not (_has_safe_one_clip(out) and state.get("cny") is not None)
         ):
             blocking.append({
                 "kind": "clip", "key_or_number": 1,
@@ -1374,7 +1387,7 @@ class Jobs:
             if (one_state.get("submission_unknown") and not one_state.get("task")) or one_state.get("terminal_failed"):
                 return "jump_blocker", {"kind": "clip", "key_or_number": 1}
             if record["status"] in RESUMABLE_STATUSES and result.get("can_resume_video") is not False:
-                if one_state.get("task") and not (Path(record["output_dir"]) / "clip.mp4").is_file():
+                if one_state.get("task") and not _has_safe_one_clip(Path(record["output_dir"])):
                     return "retrieve_only", None
                 return "resume_pipeline", None
             return None, None
@@ -1937,7 +1950,8 @@ class Jobs:
     def _compute_disk_summary(self, record: dict) -> dict:
         out = Path(record["output_dir"])
         base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary")}
-        req, _ = _safe_read_json_dict(out / "inputs" / "request.json")
+        req_path = control.safe_inputs_child(out, "request.json")
+        req, _ = _safe_read_json_dict(req_path) if req_path is not None else (None, True)
         title = record.get("title") or _extract_job_title(req, out)
         frames_total, clips_total = _planned_totals(req)
         if record["kind"] == "one":
@@ -1950,28 +1964,49 @@ class Jobs:
         frames_done = 0
         clips_done = 0
         cost_cny = 0.0
-        dir_bad = False
-        try:
-            out_exists = out.is_dir()
-        except OSError:
+        dir_bad = req_path is None
+        if control.is_reparse_or_symlink(out):
             out_exists = False
             dir_bad = True
+        else:
+            try:
+                out_exists = out.is_dir()
+            except OSError:
+                out_exists = False
+                dir_bad = True
         if out_exists:
             frames_dir = out / "frames"
             try:
-                if frames_dir.is_dir():
-                    frames_done = sum(1 for p in frames_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() in ARTIFACT_TYPES)
+                if control.is_reparse_or_symlink(frames_dir):
+                    dir_bad = True
+                elif frames_dir.is_dir():
+                    frames_done = sum(
+                        1 for p in frames_dir.iterdir()
+                        if not p.name.startswith(".")
+                        and p.suffix.lower() in ARTIFACT_TYPES
+                        and not control.is_reparse_or_symlink(p)
+                    )
             except OSError:
                 dir_bad = True
             clips_dir = out / "clips"
             try:
-                if clips_dir.is_dir():
-                    clips_done = sum(1 for p in clips_dir.iterdir() if not p.name.startswith(".") and p.suffix.lower() == ".mp4")
+                if control.is_reparse_or_symlink(clips_dir):
+                    dir_bad = True
+                elif clips_dir.is_dir():
+                    clips_done = sum(
+                        1 for p in clips_dir.iterdir()
+                        if not p.name.startswith(".")
+                        and p.suffix.lower() == ".mp4"
+                        and not control.is_reparse_or_symlink(p)
+                    )
             except OSError:
                 dir_bad = True
             try:
-                if record["kind"] == "one" and (out / "clip.mp4").is_file():
-                    clips_done = 1
+                if record["kind"] == "one":
+                    if control.is_reparse_or_symlink(out / "clip.mp4"):
+                        dir_bad = True
+                    elif _has_safe_one_clip(out):
+                        clips_done = 1
             except OSError:
                 dir_bad = True
             state_p = control.safe_output_child(out, "state.json")
@@ -3108,15 +3143,17 @@ class Jobs:
                 has_retrievable_frame = any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
                 has_retrievable_seg = any(c.get("task_pending") for c in (snapshot.get("segments") or []))
                 one_retrievable = False
-                if request.get("kind") == "one" and (out_dir / "state.json").is_file():
-                    one_st, _ = _safe_read_json_dict(out_dir / "state.json")
+                if request.get("kind") == "one":
+                    one_state_path = control.safe_output_child(out_dir, "state.json")
+                    one_st, _ = _safe_read_json_dict(one_state_path) if one_state_path is not None else (None, True)
                     one_retrievable = bool(
                         one_st and one_st.get("task") and not one_st.get("terminal_failed")
-                        and not ((out_dir / "clip.mp4").is_file() and one_st.get("cny") is not None)
+                        and not (_has_safe_one_clip(out_dir) and one_st.get("cny") is not None)
                     )
                 if request.get("operation") == "frame":
                     from .storyboard import frame_edit_task_pending
-                    fe, fe_bad_ret = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+                    fe_ret_path = control.safe_inputs_child(out_dir, "frame-edit.json")
+                    fe, fe_bad_ret = _safe_read_json_dict(fe_ret_path) if fe_ret_path is not None else (None, True)
                     frame_edit_retrievable = bool(
                         not fe_bad_ret
                         and fe
