@@ -324,6 +324,7 @@ class DocSmokeTest(unittest.TestCase):
                 ex_resp = client.get("/api/film/example", headers={"Accept-Language": lang})
                 self.assertEqual(ex_resp.status_code, 200)
                 example_film = json.loads(ex_resp.get_data(as_text=True))
+                demo_out = root / "jobs" / f"smoke-{lang}"
                 create_resp = client.post(
                     "/api/jobs",
                     json={
@@ -331,6 +332,7 @@ class DocSmokeTest(unittest.TestCase):
                         "demo": True,
                         "demo_placeholders": True,
                         "frames": "shot",
+                        "output_dir": str(demo_out),
                         "film": example_film,
                         "reference_bindings": {},
                     },

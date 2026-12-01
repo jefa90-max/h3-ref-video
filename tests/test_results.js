@@ -496,5 +496,21 @@ test("PR 1 legacy-UI compatibility adapter handles pausing/stopping/paused/stopp
   assert.equal(select("resume-hint").textContent, enMessages.resumeHint);
   await select("resume-job").events.click();
   assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-ret", intent: "retrieve_only" } });
+
+  // 5. Succeeded job with recovery_action==="retrieve_only" (and both can_resume_* false) keeps #resume-job and #resume-hint visible.
+  const succeededRetrieve = {
+    id: "j-compat", kind: "film", status: "succeeded", demo: false, operation: "frame", operation_id: "op-sr",
+    created_at: 2, output_dir: "/tmp/o2", logs: "", report: "", artifacts: [], progress: { frames: 2, clips: 0 },
+    can_resume_frames: false, can_resume_pipeline: false, can_resume_video: false, recovery_action: "retrieve_only",
+    pending_video: true, review: { kind: "frames", complete: false, ready: true, total: 2 }, segments: [],
+  };
+  state.selectedJob = succeededRetrieve;
+  context.renderJob(succeededRetrieve);
+  assert.equal(select("resume-job").hidden, false);
+  assert.equal(select("resume-job").disabled, false);
+  assert.equal(select("resume-job").textContent, enMessages.resumeRetrieveOnly);
+  assert.equal(select("resume-hint").hidden, false);
+  await select("resume-job").events.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-sr", intent: "retrieve_only" } });
 });
 

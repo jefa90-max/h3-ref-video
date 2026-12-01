@@ -1991,12 +1991,14 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             self.assertEqual(pf_data["film"]["shots"][1]["start"], 0)
             self.assertEqual(pf_data["film"]["shots"][1]["end"], 0.5)
             # Round-trip prefill -> POST /api/jobs succeeds with 201!
+            rt_out = root / "jobs" / "prefill-roundtrip"
             create_payload = {
                 "kind": pf_data["kind"],
                 "demo": True,
                 "demo_placeholders": True,
                 "frames": pf_data["frames"],
                 "optimize_storyboard": pf_data["optimize_storyboard"],
+                "output_dir": str(rt_out),
                 "film": pf_data["film"],
                 "reference_bindings": {},
             }
@@ -5444,6 +5446,450 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
                 r_vo = client.post("/api/jobs/clrst1/segments/rewrite", json={"scope": "missing"}, headers=headers)
             self.assertEqual(r_vo.status_code, 200, r_vo.get_data(as_text=True))
             self.assertNotIn("_restore_operation", json.loads((out_cl / "inputs" / "request.json").read_text(encoding="utf-8")))
+
+
+class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
+    """Red-first regression tests for Pass 3 + Step 11 multi-model adversarial & gate findings."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    @unittest.skipIf(os.name == "nt", "POSIX flock and FIFO semantics")
+    def test_posix_worker_lock_blocks_succeeded_failed_and_fifo_does_not_hang(self):
+        import fcntl
+        from workbench import jobs as jobs_mod
+        from workbench.i18n import InputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "cli-locked-job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec = {
+                "id": "clilk1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cl1",
+            }
+            runner.records["clilk1"] = rec
+            runner.save(rec)
+            lock_path = out / "inputs" / "worker.lock"
+            with lock_path.open("a+b") as h:
+                fcntl.flock(h.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    for st in ("succeeded", "failed"):
+                        rec["status"] = st
+                        runner.save(rec)
+                        self.assertTrue(runner._record_owns_live_process(rec, mutate_stale=False)[0], st)
+                        with self.assertRaises(InputError):
+                            runner.available()
+                        r_del = client.delete("/api/jobs/clilk1", headers=headers)
+                        self.assertEqual(r_del.status_code, 400, (st, r_del.get_data(as_text=True)))
+                        self.assertEqual(r_del.get_json()["code"], "job_delete_active")
+                        self.assertTrue(runner.has_active_work(), st)
+                        self.assertTrue(runner.has_active_video_work(), st)
+                finally:
+                    fcntl.flock(h.fileno(), fcntl.LOCK_UN)
+
+            # FIFO at worker.lock must fail closed immediately without hanging!
+            fifo_dir = root / "fifo-job"
+            (fifo_dir / "inputs").mkdir(parents=True)
+            os.mkfifo(fifo_dir / "inputs" / "worker.lock")
+            t0 = time.monotonic()
+            self.assertTrue(jobs_mod.worker_locked(str(fifo_dir)))
+            # gstack-timing-ok: verifies O_NONBLOCK FIFO check does not block indefinitely
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_staged_clip_ready_blocks_all_mutation_guards_and_cli_lock(self):
+        from PIL import Image
+        from workbench.i18n import InputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=4)
+            for idx, s in enumerate(script["shots"]):
+                s["start"] = idx * 6.0
+                s["end"] = (idx + 1) * 6.0
+            out = root / "staged-lock"
+            staged_dir = out / "inputs" / "segment-revpaid1"
+            (staged_dir / "clips").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            for s_obj in film.plan(script["shots"]):
+                for p_obj in film.refs(script, s_obj, "shot"):
+                    if p_obj["kind"] == "frame":
+                        Image.new("RGB", (64, 64), "#224466").save(out / "frames" / f"s{s_obj['idx'] + 1}-{p_obj['shot'] + 1}.png")
+            (out / "clips" / "seg1.mp4").write_bytes(b"OLD1")
+            (out / "clips" / "seg2.mp4").write_bytes(b"OLD2")
+            cand = staged_dir / "clips" / "seg1.mp4"
+            cand.write_bytes(b"NEW-PAID-1")
+            (staged_dir / "clips" / "seg1-last.jpg").write_bytes(b"JPG")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (staged_dir / "state.json").write_text(
+                json.dumps({"segs": {"0": {"file": str(cand), "cny": 0.42}}}),
+                encoding="utf-8",
+            )
+            (out / "inputs" / "segment-edit.json").write_text(
+                json.dumps({
+                    "number": 1, "revision": "revpaid1", "version": segments.clip_version(out / "clips" / "seg1.mp4", out),
+                    "generated": False, "publishing": False, "applied": False, "previous": {},
+                }),
+                encoding="utf-8",
+            )
+            rec = {
+                "id": "stglk1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-sl1",
+            }
+            runner.records["stglk1"] = rec
+            runner.save(rec)
+
+            ctx = segments.read_context(req)
+            cards = segments.view(req, [], True, context=ctx)
+            self.assertTrue(cards[0]["publishing"])
+            self.assertFalse(cards[0]["can_regenerate"])
+            self.assertFalse(cards[0]["can_rewrite"])
+
+            v1 = segments.clip_version(out / "clips" / "seg1.mp4", out)
+            v2 = segments.clip_version(out / "clips" / "seg2.mp4", out)
+            with self.assertRaises(InputError):
+                segments.regeneration_plan(req, 1, v1, prompt="overwrite", prompt_format="source", prompt_version=cards[0]["prompt_version"])
+            with self.assertRaises(InputError):
+                segments.regeneration_plan(req, 2, v2, prompt="other", prompt_format="source", prompt_version=cards[1]["prompt_version"])
+            with self.assertRaises(InputError):
+                segments.require_committed_publication(req)
+            with self.assertRaises(InputError):
+                segments.prepare_rewrite_segment(req, 1, prompt="rw", prompt_format="source", prompt_version=cards[0]["prompt_version"])
+            with self.assertRaises(InputError):
+                segments.prepare_rewrite_prompts(req, scope="all")
+            self.assertIsNotNone(film._workbench_activity_locked(out, skip_worker_lock=True))
+
+            # edit_frame and continue_film must also reject while paid staged clip is unpublished.
+            r_ef = client.post("/api/jobs/stglk1/frames/s1-1", json={"prompt": "edited"}, headers=headers)
+            self.assertEqual(r_ef.status_code, 400, r_ef.get_data(as_text=True))
+            snap = client.get("/api/jobs/stglk1?include_logs=0", headers=headers).get_json()
+            r_ct = client.post(
+                "/api/jobs/stglk1/continue",
+                json={"approved": True, "review_version": snap["review"]["version"]},
+                headers=headers,
+            )
+            self.assertEqual(r_ct.status_code, 400, r_ct.get_data(as_text=True))
+
+    def test_offline_settlement_empty_dir_eacces_and_downgrade_fail_closed(self):
+        from scripts.prepare_downgrade import prepare_downgrade
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Active non-demo job with missing output_dir recovered on Jobs.__init__ -> state_unreadable=True & DELETE blocked!
+            store = root / ".wb-off"
+            (store / "jobs").mkdir(parents=True)
+            missing_dir = root / "unmounted-drive"
+            (store / "jobs" / "off1.json").write_text(json.dumps({
+                "id": "off1", "kind": "film", "demo": False, "output_dir": str(missing_dir),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-off1",
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                from workbench.server import create_app
+                app = create_app(store, root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            runner = app.extensions["jobs"]
+            headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+            self.assertTrue(runner.records["off1"].get("state_unreadable"))
+            r_del_off = client.delete("/api/jobs/off1", headers=headers)
+            self.assertEqual(r_del_off.status_code, 400, r_del_off.get_data(as_text=True))
+
+            # 2. Empty mountpoint directory (out_dir exists, state.json absent) with persisted has_unsettled_tasks=True blocks DELETE.
+            empty_dir = root / "empty-mount"
+            empty_dir.mkdir()
+            rec_em = {
+                "id": "empty1", "kind": "film", "demo": False, "output_dir": str(empty_dir),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-em1",
+                "has_unsettled_tasks": True, "state_unreadable": False,
+            }
+            runner.records["empty1"] = rec_em
+            runner.save(rec_em)
+            r_del_em = client.delete("/api/jobs/empty1", headers=headers)
+            self.assertEqual(r_del_em.status_code, 400, r_del_em.get_data(as_text=True))
+
+            # 3. Broken symlink and EACCES (POSIX non-root) fail closed in _safe_read_json_dict & storyboard.read_json_safe.
+            brk = root / "broken-state.json"
+            os.symlink(root / "does-not-exist.json", brk)
+            self.assertEqual(jobs_mod._safe_read_json_dict(brk), (None, True))
+            self.assertEqual(storyboard.read_json_safe(brk, {}), ({}, True))
+            if os.name != "nt" and os.geteuid() != 0:
+                locked_dir = root / "eacces-job"
+                (locked_dir / "inputs").mkdir(parents=True)
+                (locked_dir / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "task": "t1"}), encoding="utf-8")
+                os.chmod(locked_dir / "inputs", 0o000)
+                try:
+                    self.assertEqual(jobs_mod._safe_read_json_dict(locked_dir / "inputs" / "frame-edit.json"), (None, True))
+                    _, unreadable = jobs_mod.unsettled_tasks(locked_dir, "film")
+                    self.assertTrue(unreadable)
+                finally:
+                    os.chmod(locked_dir / "inputs", 0o700)
+
+            # 4. prepare_downgrade blocks offline interrupted film missing flags AND offline succeeded film with has_unsettled_tasks=True.
+            dg_store = root / ".wb-dg"
+            (dg_store / "jobs").mkdir(parents=True)
+            (dg_store / "jobs" / "dg1.json").write_text(json.dumps({
+                "id": "dg1", "kind": "film", "demo": False, "status": "interrupted",
+                "output_dir": str(root / "missing-dg1"),
+            }), encoding="utf-8")
+            (dg_store / "jobs" / "dg2.json").write_text(json.dumps({
+                "id": "dg2", "kind": "film", "demo": False, "status": "succeeded",
+                "output_dir": str(root / "missing-dg2"), "has_unsettled_tasks": True, "state_unreadable": False,
+            }), encoding="utf-8")
+            cnt, _, blockers = prepare_downgrade(dg_store, dry_run=True)
+            self.assertEqual(cnt, 0)
+            joined = "\n".join(blockers)
+            self.assertIn("dg1", joined)
+            self.assertIn("dg2", joined)
+
+    def test_windows_ntfs_junction_blocked_in_control_and_open_folder(self):
+        from h3ref import control
+        from workbench import server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "junc-job"
+            (out / "inputs").mkdir(parents=True)
+            ctrl = out / "inputs" / "control.json"
+            ctrl.write_text(json.dumps({"action": "pause"}), encoding="utf-8")
+            rec = {
+                "id": "junc1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-j1",
+            }
+            runner.records["junc1"] = rec
+            runner.save(rec)
+
+            # Junction on inputs blocks safe_inputs_child, safe_staged_state_path, write_control_file, and unlink_control_file.
+            with mock.patch.object(Path, "is_junction", lambda p: p.name == "inputs", create=True):
+                self.assertIsNone(control.safe_inputs_child(out, "segment-r1"))
+                self.assertIsNone(control.safe_staged_state_path(out, "r1"))
+                with self.assertRaises(OSError):
+                    control.write_control_file(out, {"action": "pause"})
+                control.unlink_control_file(out)
+            self.assertTrue(ctrl.exists())
+
+            # Junction on output_dir blocks POST /open-folder BEFORE exists().
+            with mock.patch.object(server_mod, "_is_windows", return_value=True), \
+                 mock.patch.object(Path, "is_junction", return_value=True, create=True), \
+                 mock.patch.object(Path, "exists", side_effect=AssertionError("must reject junction before exists()")):
+                r_of = client.post("/api/jobs/junc1/open-folder", headers=headers)
+            self.assertEqual(r_of.status_code, 400, r_of.get_data(as_text=True))
+            self.assertEqual(r_of.get_json()["code"], "open_folder_unsafe_target")
+
+    def test_planned_totals_survives_lowered_max_segments_and_comfy_drain_probes_saved_url(self):
+        from h3ref import colab_runtime, comfy
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            script = _sample_film(root, shots=4)
+            for idx, s in enumerate(script["shots"]):
+                s["start"] = idx * 6.0
+                s["end"] = (idx + 1) * 6.0
+            req = {
+                "kind": "film", "demo": False, "operation": "pipeline", "frames": "shot",
+                "output_dir": str(root / "maxseg"), "film": script, "lang": "en",
+            }
+            with mock.patch.dict(os.environ, {"H3_MAX_SEGMENTS": "1"}):
+                self.assertEqual(jobs_mod._planned_totals(req), (0, 0))
+
+            # ComfyUI drain_only: seg 0 has saved URL (online), seg 1 has no saved URL (needs_pool_url=True, pool offline).
+            out_c = root / "comfy-mix"
+            (out_c / "inputs").mkdir(parents=True)
+            (out_c / "frames").mkdir(parents=True)
+            (out_c / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req_c = {**req, "output_dir": str(out_c)}
+            (out_c / "inputs" / "request.json").write_text(json.dumps(req_c), encoding="utf-8")
+            (out_c / "state.json").write_text(json.dumps({
+                "frames": {},
+                "segs": {
+                    "0": {
+                        "task": "c-t1",
+                        "provider": "comfyui",
+                        "comfyui_url": "https://saved-online.example",
+                        "comfyui_key_fp": comfy.key_fingerprint("demo-aaaaaaaaaaaa"),
+                    },
+                    "1": {"task": "c-t2", "provider": "comfyui"},
+                },
+            }), encoding="utf-8")
+            rec_c = {
+                "id": "cmix1", "kind": "film", "demo": False, "output_dir": str(out_c),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cm1",
+            }
+            runner.records["cmix1"] = rec_c
+            runner.save(rec_c)
+            probed = []
+
+            def fake_probe(env_arg):
+                url_str = env_arg.get("COMFYUI_URL", "")
+                probed.append(url_str)
+                return {"online": "https://saved-online.example" in url_str}
+
+            runner.env_provider = lambda: {
+                "VIDEO_PROVIDER": "comfyui",
+                "COMFYUI_URL": "https://pool-offline.example",
+                "COMFYUI_API_KEY": "demo-aaaaaaaaaaaa",
+            }
+            with mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe), \
+                 mock.patch.object(runner, "launch"):
+                r_ret = client.post("/api/jobs/cmix1/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(r_ret.status_code, 200, (probed, r_ret.get_data(as_text=True)))
+            self.assertTrue(any("https://saved-online.example" in u and "https://pool-offline.example" in u for u in probed), probed)
+
+    def test_stop_rejects_huge_wait_seconds_and_exposes_submission_unknown(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "stop-subunk"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "prompt": "p", "seconds": 5, "aspect": "16:9",
+                "output_dir": str(out), "lang": "en",
+            }), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"submission_unknown": True, "provider": "runninghub"}), encoding="utf-8")
+            rec = {
+                "id": "stpu1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-su1",
+            }
+            runner.records["stpu1"] = rec
+            runner.save(rec)
+            # Huge integer wait_seconds must return 400, not 500 OverflowError.
+            r_big = client.post("/api/jobs/stpu1/stop", data='{"wait_seconds": ' + ("9" * 400) + '}', content_type="application/json", headers=headers)
+            self.assertEqual(r_big.status_code, 400, r_big.get_data(as_text=True))
+
+            # Snapshot & RunOutcome expose has_submission_unknown=True when submission_unknown is present.
+            snap = client.get("/api/jobs/stpu1?include_logs=0", headers=headers).get_json()
+            self.assertTrue(snap.get("has_submission_unknown"))
+            self.assertTrue(snap.get("has_unsettled_tasks"))
+            outcome = jobs_mod.RunOutcome("stpu1", "stopped", "op-su1", has_unsettled_tasks=True, has_submission_unknown=True)
+            self.assertTrue(outcome.to_payload()["has_submission_unknown"])
+            self.assertTrue(outcome.to_payload()["has_unsettled_tasks"])
+
+    def test_high_value_low_risk_fixes_logs_reset_drain_prompt_colab_prefill_and_validate(self):
+        from h3ref import colab_runtime, rewrite
+        from workbench import inputs as inputs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "lowrisk-job"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "lrisk1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-lr1",
+            }
+            runner.records["lrisk1"] = rec
+            runner.save(rec)
+
+            # 1. read_log_chunk returns reset=True when log truncated to 0 or missing while caller has offset > 0.
+            log_path = runner.storage / "jobs" / "lrisk1.log"
+            log_path.write_text("", encoding="utf-8")
+            chunk_empty = runner.read_log_chunk("lrisk1", offset=42, generation="1:abcd")
+            self.assertTrue(chunk_empty["reset"])
+            log_path.unlink()
+            chunk_missing = runner.read_log_chunk("lrisk1", offset=42, generation="1:abcd")
+            self.assertTrue(chunk_missing["reset"])
+
+            # 2. segments.prepare_prompt skips paid rewrite when drain_only=True and staged task exists without h3.
+            script = _sample_film(root, shots=2)
+            seg_out = root / "drain-prompt"
+            staged_job = film.Job(seg_out / "inputs" / "segment-revdp")
+            staged_job.put("segs", "0", task="accepted-task-1", provider="runninghub")
+            seg_req = {
+                "kind": "film", "demo": False, "operation": "segment", "segment": 1,
+                "frames": "shot", "output_dir": str(seg_out), "film": script, "lang": "en", "drain_only": True,
+            }
+            pending = {
+                "number": 1, "revision": "revdp", "prompt": "new zh", "prompt_format": "source",
+                "previous": {}, "source_version": "sv1", "reference_version": "rv1",
+            }
+            with mock.patch.object(rewrite, "rewrite", side_effect=AssertionError("must not call LLM rewrite during drain_only")):
+                segments.prepare_prompt(staged_job, seg_req, pending, film.plan(script["shots"])[0])
+
+            # 3. ColabRuntimeManager preserves H3_COLAB_MAX_LOGS=500 across subsequent environ=None logs & _BoundedTextCollector is thread-safe.
+            mgr = colab_runtime.ColabRuntimeManager(root / ".colab-st")
+            for i in range(300):
+                mgr._append_log(f"line-{i}", slot="primary", environ={"H3_COLAB_MAX_LOGS": "500"})
+            mgr._append_log("status-line-no-env", slot="primary")
+            self.assertEqual(len(mgr._slot("primary").logs), 301)
+
+            collector = colab_runtime._BoundedTextCollector(max_bytes=2048)
+            errors = []
+            stop_ev = threading.Event()
+
+            def writer():
+                for i in range(400):
+                    collector.append(f"chunk-{i}-" + ("x" * 64) + "\n")
+                stop_ev.set()
+
+            def reader():
+                while not stop_ev.is_set():
+                    try:
+                        _ = collector.text()
+                    except Exception as exc:
+                        errors.append(exc)
+
+            tw = threading.Thread(target=writer)
+            tr = threading.Thread(target=reader)
+            tw.start(); tr.start()
+            tw.join(5); tr.join(5)
+            self.assertEqual(errors, [])
+
+            # 4. GET /api/jobs/<id>/prefill rejects symlinked inputs/request.json with 400 job_prefill_corrupt.
+            secret_req = root / "outside-req.json"
+            secret_req.write_text(json.dumps({"kind": "one", "prompt": "SECRET"}), encoding="utf-8")
+            os.symlink(secret_req, out / "inputs" / "request.json")
+            r_pf = client.get("/api/jobs/lrisk1/prefill", headers=headers)
+            self.assertEqual(r_pf.status_code, 400, r_pf.get_data(as_text=True))
+            self.assertEqual(r_pf.get_json()["code"], "job_prefill_corrupt")
+
+            # 5. inputs.validate with drain_only=True accepts corrupt existing reference image, while normal validate rejects it.
+            bad_img = root / "corrupt-ref.png"
+            bad_img.write_bytes(b"NOT-A-VALID-PNG")
+            payload = {
+                "kind": "one", "demo": False, "prompt": "a wave", "seconds": 5,
+                "aspect": "16:9", "images": [str(bad_img)],
+            }
+            validated = inputs_mod.validate({**payload, "drain_only": True}, root)
+            self.assertEqual(validated["images"], [str(bad_img.resolve())])
+            from workbench.i18n import InputError
+            with self.assertRaises(InputError):
+                inputs_mod.validate(payload, root)
 
 
 if __name__ == "__main__":
