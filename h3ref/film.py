@@ -1618,26 +1618,40 @@ def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False)
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return pending_path
+        if not isinstance(pending, dict):
+            return pending_path
         if pending and not pending.get("applied"):
             if pending.get("publishing") or pending.get("generated"):
                 return pending_path
-            revision = str(pending.get("revision") or "").strip()
+            revision = pending.get("revision")
             number = pending.get("number")
-            if revision and isinstance(number, int) and number >= 1:
-                staged_file = job_dir / "inputs" / f"segment-{revision}" / "state.json"
-                if staged_file.is_file():
-                    try:
-                        staged = json.loads(staged_file.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        return pending_path
-                    staged_rec = (staged.get("segs") or {}).get(str(number - 1)) or {}
-                    if _segment_task_unresolved(staged_rec):
-                        return pending_path
+            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+                return pending_path
+            staged_file = control.safe_staged_state_path(job_dir, revision)
+            if staged_file is None:
+                return pending_path
+            if staged_file.is_file():
+                try:
+                    staged = json.loads(staged_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return pending_path
+                if not isinstance(staged, dict):
+                    return pending_path
+                staged_segs = staged.get("segs")
+                if staged_segs is not None and not isinstance(staged_segs, dict):
+                    return pending_path
+                staged_rec = (staged_segs or {}).get(str(number - 1))
+                if staged_rec is not None and not isinstance(staged_rec, dict):
+                    return pending_path
+                if _segment_task_unresolved(staged_rec or {}):
+                    return pending_path
     frame_pending_path = job_dir / "inputs" / "frame-edit.json"
     if frame_pending_path.exists():
         try:
             frame_pending = json.loads(frame_pending_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return frame_pending_path
+        if not isinstance(frame_pending, dict):
             return frame_pending_path
         if frame_pending and not frame_pending.get("applied"):
             if (frame_pending.get("downloaded")

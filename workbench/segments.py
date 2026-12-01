@@ -1,7 +1,6 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
 import json
-import re
 import shutil
 import sys
 import threading
@@ -15,7 +14,7 @@ from .i18n import InputError, message
 from .jobs import write_json
 from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
 
-_REVISION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_REVISION_RE = control.REVISION_RE
 
 
 def _valid_segment_number(value):
@@ -23,11 +22,47 @@ def _valid_segment_number(value):
 
 
 def _valid_revision(value):
-    return isinstance(value, str) and bool(_REVISION_RE.fullmatch(value))
+    return control.valid_revision(value)
 
 
 def _read_json_safe(path, default):
     return _storyboard_read_json_safe(path, default, reader=read_json)
+
+
+def _read_staged_segment(out, pending, index, context=None):
+    """Safely read staged segment record from inputs/segment-<rev>/state.json; returns (record_dict, bad)."""
+    if not isinstance(pending, dict) or not pending:
+        return {}, False
+    revision = pending.get('revision')
+    state_path = control.safe_staged_state_path(out, revision)
+    if state_path is None:
+        if context is not None:
+            context['state_unreadable'] = True
+        return {}, True
+    staged_doc, staged_bad = _read_json_safe(state_path, {})
+    raw_segs = staged_doc.get('segs') if isinstance(staged_doc, dict) else None
+    if staged_bad or (raw_segs is not None and not isinstance(raw_segs, dict)):
+        if context is not None:
+            context['state_unreadable'] = True
+        return {}, True
+    staged_segs = raw_segs or {}
+    raw_rec = staged_segs.get(index)
+    if raw_rec is not None and not isinstance(raw_rec, dict):
+        if context is not None:
+            context['state_unreadable'] = True
+        return {}, True
+    return raw_rec or {}, False
+
+
+def staged_clip_ready(pending, staged):
+    """Return True when an unapplied staged segment already has a publishable generated clip."""
+    if not isinstance(pending, dict) or not pending or pending.get('applied'):
+        return False
+    if pending.get('generated') or pending.get('publishing'):
+        return True
+    if not isinstance(staged, dict) or staged.get('terminal_failed'):
+        return False
+    return bool(staged.get('file') and staged.get('cny') is not None)
 
 
 def clip_version(path, out):
@@ -63,7 +98,10 @@ def read_context(request):
     raw_prompt_rw, rw_bad = _read_json_safe(out / 'inputs' / 'prompt-rewrite.json', {})
     prompt_rewrite = raw_prompt_rw if isinstance(raw_prompt_rw, dict) else {}
     unreadable = unreadable or bool(rw_bad)
-    records = {k: v for k, v in (state.get('segs') or {}).items() if isinstance(v, dict)}
+    raw_segs_map = state.get('segs') or {}
+    records = {k: v for k, v in raw_segs_map.items() if isinstance(v, dict)}
+    if len(records) != len(raw_segs_map):
+        unreadable = True
     pending_num = pending.get('number') if _valid_segment_number(pending.get('number')) else 0
     if pending and not pending.get('applied'):
         if not pending_num or not _valid_revision(pending.get('revision')):
@@ -103,9 +141,12 @@ def artifact_context(out):
 
 
 def pending_superseded(active, pending, staged):
-    if not pending or pending.get('applied') or pending.get('publishing') or pending.get('generated'):
+    if not isinstance(pending, dict) or not pending or pending.get('applied') or pending.get('publishing') or pending.get('generated'):
         return False
-    prev = pending.get('previous') or {}
+    active = active if isinstance(active, dict) else {}
+    staged = staged if isinstance(staged, dict) else {}
+    raw_prev = pending.get('previous')
+    prev = raw_prev if isinstance(raw_prev, dict) else {}
     if active.get('revision') != prev.get('revision'):
         return True
     has_snapshot = not prev or set(prev.keys()) != {'revision'}
@@ -132,7 +173,8 @@ def pending_superseded(active, pending, staged):
         if ('prompt_override' not in staged and pending.get('explicit_prompt') and pending.get('prompt_format') in ('source', 'h3'))
         else prev.get('zh')
     )
-    active_source = '' if (active.get('prompt_override') or {}).get('format') == 'h3' else active.get('zh')
+    active_override = active.get('prompt_override')
+    active_source = '' if (isinstance(active_override, dict) and active_override.get('format') == 'h3') else active.get('zh')
     if active_source and 'zh' in prev and active_source != prev.get('zh') and not (reconciled_terminal and active_source == expected_zh):
         return True
     expected_h3 = (
@@ -153,17 +195,25 @@ def pending_superseded(active, pending, staged):
 def preview_reconciled_segments(out, records=None, *, keep_pending=False, supersede=False, drain_siblings=False):
     out = Path(out)
     pending_path = out / 'inputs' / 'segment-edit.json'
-    pending = read_json(pending_path, {})
-    base_records = dict(read_json(out / 'state.json', {'segs': {}}).get('segs', {}) if records is None else records)
-    if not pending or pending.get('applied'):
+    pending, pending_bad = _read_json_safe(pending_path, {})
+    if records is None:
+        raw_state, _ = _read_json_safe(out / 'state.json', {'segs': {}})
+        raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
+        base_records = {k: v for k, v in (raw_segs or {}).items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
+    else:
+        base_records = dict(records)
+    if pending_bad or not pending or pending.get('applied'):
         return base_records, False, False
     number = pending.get('number')
-    if not isinstance(number, int) or number < 1:
+    if not _valid_segment_number(number):
         return base_records, False, not keep_pending
     index = str(number - 1)
-    staged = read_json(out / 'inputs' / f"segment-{pending.get('revision', '')}" / 'state.json', {}).get('segs', {}).get(index, {})
+    staged, staged_bad = _read_staged_segment(out, pending, index)
+    if staged_bad:
+        return base_records, False, False
     has_clip = (out / 'clips' / f'seg{number}.mp4').is_file()
-    rec = dict(base_records.get(index, {}))
+    raw_rec = base_records.get(index)
+    rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
     changed = False
     should_unlink = not keep_pending
     if pending_superseded(rec, pending, staged):
@@ -481,11 +531,24 @@ def file_version(path, out, context):
 
 def visible_file(out, name, context, version=None):
     target = out / name
-    entry = context['pending'].get('files', {}).get(name)
     pending = context['pending']
+    raw_files = pending.get('files') if isinstance(pending, dict) else None
+    if raw_files is not None and not isinstance(raw_files, dict):
+        context['state_unreadable'] = True
+        entry = None
+    else:
+        raw_entry = (raw_files or {}).get(name)
+        if raw_entry is not None and not isinstance(raw_entry, dict):
+            context['state_unreadable'] = True
+            entry = None
+        else:
+            entry = raw_entry
     source = target
     if entry and pending.get('publishing') and context['publication_current']:
         selected = entry.get('next') if pending.get('applied') else entry.get('previous')
+        if selected is not None and not isinstance(selected, str):
+            context['state_unreadable'] = True
+            selected = None
         source = Path(selected) if selected else target
     if entry and pending.get('publishing') and not pending.get('applied') and not entry.get('previous'):
         return None
@@ -501,8 +564,9 @@ def visible_file(out, name, context, version=None):
         return source
     if version is not None and entry:
         for saved in ('previous', 'next'):
-            if entry.get(saved) and matches(Path(entry[saved])):
-                return Path(entry[saved])
+            saved_val = entry.get(saved)
+            if isinstance(saved_val, str) and saved_val and matches(Path(saved_val)):
+                return Path(saved_val)
     return None
 
 
@@ -544,7 +608,12 @@ def prompt_pair(record, out, number, context):
     def saved(suffix):
         path = visible_file(out, f'prompts/seg{number}.{suffix}.txt', context)
         return path.read_text(encoding='utf-8') if path else ''
-    override = record.get('prompt_override') or {}
+    raw_override = record.get('prompt_override')
+    if raw_override is not None and not isinstance(raw_override, dict):
+        context['state_unreadable'] = True
+        override = {}
+    else:
+        override = raw_override or {}
     disk_zh = saved('zh') if ('zh' not in record or 'h3' not in record) else ''
     source = (record.get('zh') or '') if 'zh' in record else disk_zh
     if 'h3' in record:
@@ -553,23 +622,46 @@ def prompt_pair(record, out, number, context):
         raw_disk_h3 = saved('h3')
         h3 = raw_disk_h3 if (override.get('format') == 'h3' or not source or disk_zh == source) else ''
     if override.get('format') == 'h3':
-        return {'source': '', 'h3': h3 or override['text'], 'paired': False}
+        return {'source': '', 'h3': h3 or (override.get('text') or ''), 'paired': False}
     paired = bool(source and h3 and record.get('h3_source', source) == source)
     return {'source': source, 'h3': h3, 'paired': paired}
 
 
 def pending_rewrite_for_segment(context: dict, number: int) -> dict:
     plan_data = context.get('prompt_rewrite') or {}
-    if not plan_data or plan_data.get('applied'):
+    if not isinstance(plan_data, dict) or not plan_data or plan_data.get('applied'):
         return {}
     indexed = context.get('_prompt_rewrite_by_number')
     if indexed is None:
-        completed = {int(x) for x in (plan_data.get('completed') or [])}
+        raw_completed = plan_data.get('completed')
+        if raw_completed is not None and not isinstance(raw_completed, list):
+            context['state_unreadable'] = True
+            context['_prompt_rewrite_by_number'] = {}
+            return {}
+        completed = set()
+        for x in (raw_completed or []):
+            if not _valid_segment_number(x):
+                context['state_unreadable'] = True
+                context['_prompt_rewrite_by_number'] = {}
+                return {}
+            completed.add(int(x))
+        raw_targets = plan_data.get('targets')
+        if raw_targets is not None and not isinstance(raw_targets, list):
+            context['state_unreadable'] = True
+            context['_prompt_rewrite_by_number'] = {}
+            return {}
         records = context.get('records') or {}
         indexed = {}
-        for item in (plan_data.get('targets') or []):
-            num = int(item.get('number', 0))
-            if num <= 0 or num in completed:
+        for item in (raw_targets or []):
+            if not isinstance(item, dict):
+                context['state_unreadable'] = True
+                continue
+            raw_num = item.get('number')
+            if not _valid_segment_number(raw_num):
+                context['state_unreadable'] = True
+                continue
+            num = int(raw_num)
+            if num in completed:
                 continue
             if _rewrite_target_superseded(records.get(str(num - 1), {}), item, plan_data.get('revision')):
                 continue
@@ -578,11 +670,17 @@ def pending_rewrite_for_segment(context: dict, number: int) -> dict:
     target = indexed.get(number)
     if not target:
         return {}
+    raw_errors = plan_data.get('errors')
+    if raw_errors is not None and not isinstance(raw_errors, dict):
+        context['state_unreadable'] = True
+        errors = {}
+    else:
+        errors = raw_errors or {}
     return {
         'revision': plan_data.get('revision'),
         'mode': plan_data.get('mode'),
         'prompt': target.get('prompt'),
-        'error': (plan_data.get('errors') or {}).get(str(number)),
+        'error': errors.get(str(number)),
     }
 
 
@@ -607,7 +705,8 @@ def source_rewrite_required(record, pair, reference_version, *, n_pictures=None)
 def segment_needs_h3_rewrite(record, pair, automatic, *, has_clip: bool = False, rewrite_required: bool | None = None) -> bool:
     if not pair['h3']:
         return True
-    if (record.get('prompt_override') or {}).get('format') == 'h3':
+    raw_override = record.get('prompt_override')
+    if isinstance(raw_override, dict) and raw_override.get('format') == 'h3':
         return bool(film.rewrite.problems(pair['h3'], len(automatic['pictures'])))
     if not has_clip:
         expected_source = film.segment_prompt_text(record, automatic['source'])
@@ -682,36 +781,13 @@ def attempt_record(request, context, number):
         if pending and not pending.get('applied') and not _valid_segment_number(pending_num):
             context['state_unreadable'] = True
         return {}, {}
-    revision = pending.get('revision')
-    if not _valid_revision(revision):
-        context['state_unreadable'] = True
-        return {}, {}
-    inputs_dir = (Path(request['output_dir']) / 'inputs').resolve()
-    staged_dir = inputs_dir / f"segment-{revision}"
-    try:
-        resolved_staged = staged_dir.resolve()
-        if resolved_staged.parent != inputs_dir or staged_dir.is_symlink():
-            context['state_unreadable'] = True
-            return {}, {}
-    except OSError:
-        context['state_unreadable'] = True
-        return {}, {}
     active = context['records'].get(str(number - 1), {})
     if 'staged' not in context:
-        path = resolved_staged / 'state.json'
-        staged_doc, staged_bad = _read_json_safe(path, {})
-        raw_segs = staged_doc.get('segs') if isinstance(staged_doc, dict) else None
-        if staged_bad or (raw_segs is not None and not isinstance(raw_segs, dict)):
-            context['state_unreadable'] = True
-            staged_segs = {}
-        else:
-            staged_segs = raw_segs or {}
-        raw_rec = staged_segs.get(str(number - 1))
-        if raw_rec is not None and not isinstance(raw_rec, dict):
-            context['state_unreadable'] = True
-            context['staged'] = {}
-        else:
-            context['staged'] = raw_rec or {}
+        staged_rec, staged_bad = _read_staged_segment(Path(request['output_dir']), pending, str(number - 1), context)
+        context['staged'] = staged_rec
+        context['staged_bad'] = staged_bad
+    if context.get('staged_bad'):
+        return {}, {}
     if pending_superseded(active, pending, context['staged']):
         return {}, {}
     return pending, context['staged']
@@ -738,7 +814,12 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         pair = prompt_pair(record, out, number, context)
         pending, staged = attempt_record(request, context, number)
         rw_pending = pending_rewrite_for_segment(context, number)
-        unapplied = (record.get('unapplied_edit') or {}) if not pending else {}
+        raw_unapplied = record.get('unapplied_edit')
+        if raw_unapplied is not None and not isinstance(raw_unapplied, dict):
+            context['state_unreadable'] = True
+            unapplied = {}
+        else:
+            unapplied = (raw_unapplied or {}) if not pending else {}
         attempted = staged if pending else record
         unknown = bool(attempted.get('submission_unknown') and not attempted.get('task'))
         task_pending = task_unresolved(attempted)
@@ -751,7 +832,12 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         automatic = automatic_inputs(request, number, context)
         single_rw = rw_pending if (rw_active and rw_pending.get('mode') == 'single') else {}
         fmt = ('source' if single_rw else None) or pending.get('prompt_format') or unapplied.get('prompt_format') or ('source' if (pair['source'] or not pair['h3']) else 'h3')
-        override = record.get('prompt_override') or {}
+        raw_override = record.get('prompt_override')
+        if raw_override is not None and not isinstance(raw_override, dict):
+            context['state_unreadable'] = True
+            override = {}
+        else:
+            override = raw_override or {}
         default_prompt = (pair['source'] or automatic['source']) if fmt == 'source' else pair['h3']
         prompt = single_rw.get('prompt') if single_rw.get('prompt') is not None else (pending.get('prompt') if pending else (unapplied.get('prompt') if unapplied.get('prompt') is not None else default_prompt))
         recoverable = bool(prompt or pair['h3'] or automatic['source'])
@@ -847,13 +933,22 @@ def preflight(request, env):
     if '_segment_preparation' in request:
         pending = request['_segment_preparation'] or {}
     else:
-        pending = read_json(out / 'inputs' / 'segment-edit.json', {})
+        pending, pend_bad = _read_json_safe(out / 'inputs' / 'segment-edit.json', {})
+        if pend_bad:
+            raise InputError('segment_changed', number=request['segment'])
     if pending.get('applied') or pending.get('generated'):
         return
-    staged = read_json(out / 'inputs' / f"segment-{pending.get('revision', '')}" / 'state.json', {}).get('segs', {}).get(str(segment['idx']), {})
-    active_rec = read_json(out / 'state.json', {}).get('segs', {}).get(str(segment['idx']), {})
+    staged, staged_bad = _read_staged_segment(out, pending, str(segment['idx']))
+    if staged_bad:
+        raise InputError('segment_changed', number=request['segment'])
+    raw_state, _ = _read_json_safe(out / 'state.json', {})
+    raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
+    raw_active = raw_segs.get(str(segment['idx'])) if isinstance(raw_segs, dict) else {}
+    active_rec = raw_active if isinstance(raw_active, dict) else {}
     if '_segment_preparation' not in request and pending_superseded(active_rec, pending, staged):
         raise InputError('segment_changed', number=request['segment'])
+    if staged_clip_ready(pending, staged):
+        return
     if staged.get('terminal_failed'):
         raise InputError('segment_terminal', number=request['segment'])
     if staged.get('submission_unknown') and not staged.get('task'):
@@ -896,10 +991,13 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
     context = read_context(request)
     previous = context['records'].get(str(number - 1), {})
     other = context['pending']
-    if other and not other.get('applied') and other.get('number') != number:
-        _, other_record = attempt_record(request, context, other['number'])
+    other_num = other.get('number') if isinstance(other, dict) else None
+    if other and not other.get('applied') and other_num != number:
+        if not _valid_segment_number(other_num):
+            raise InputError('segment_changed', number=number)
+        _, other_record = attempt_record(request, context, other_num)
         if other.get('publishing') or other.get('generated') or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
-            raise InputError('segment_locked', number=other['number'])
+            raise InputError('segment_locked', number=other_num)
     pending, staged = attempt_record(request, context, number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
@@ -1049,8 +1147,14 @@ def _regenerate(request):
     tail = target.with_name(f"seg{number}-last.jpg")
     if not pending.get("publishing") and clip_version(target, out) != pending["version"]:
         raise InputError("segment_changed", number=number)
-    staged = film.Job(out / "inputs" / f"segment-{pending['revision']}")
-    active_rec = read_json(out / "state.json", {}).get("segs", {}).get(index, {})
+    staged_dir = control.safe_staged_dir(out, pending.get("revision"))
+    if staged_dir is None or control.safe_staged_state_path(out, pending.get("revision")) is None:
+        raise InputError("segment_changed", number=number)
+    staged = film.Job(staged_dir)
+    raw_active_state, _ = _read_json_safe(out / "state.json", {})
+    raw_active_segs = raw_active_state.get("segs") if isinstance(raw_active_state, dict) else {}
+    raw_active_rec = raw_active_segs.get(index) if isinstance(raw_active_segs, dict) else {}
+    active_rec = raw_active_rec if isinstance(raw_active_rec, dict) else {}
     if pending_superseded(active_rec, pending, staged.state["segs"].get(index, {})):
         raise InputError("segment_changed", number=number)
     (staged.dir / "clips").mkdir(exist_ok=True)
@@ -1058,36 +1162,42 @@ def _regenerate(request):
     candidate_tail = candidate.with_name(tail.name)
     if not pending.get("generated"):
         staged_rec = staged.state["segs"].get(index, {})
-        has_accepted_task = bool(staged_rec.get("task"))
-        if not has_accepted_task:
-            if request.get("drain_only"):
-                raise control.JobPaused(control_path=control.control_file(out))
-            control.check_pause(out)
-        pending.update(phase="rewrite", error=None)
-        write_json(pending_path, pending)
-        prepare_prompt(staged, request, pending, segment)
-        if not staged.state["segs"].get(index, {}).get("task"):
-            if request.get("drain_only"):
-                raise control.JobPaused(control_path=control.control_file(out))
-            control.check_pause(out)
-        pending["phase"] = "generation"
-        write_json(pending_path, pending)
-        if request["demo"]:
-            from .demo import render_clip
-            render_clip(candidate, segment["seconds"], request["film"]["aspect"], f"seg{number} / {pending['revision'][:6]}")
-            media.last_frame(candidate, candidate_tail)
-            staged.put("segs", index, file=str(candidate), cny=0, run_s=0)
+        if staged_clip_ready(pending, staged_rec) and candidate.is_file():
+            if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
+                raise InputError("segment_media", path=str(candidate))
+            pending.update(generated=True, phase="publish")
+            write_json(pending_path, pending)
         else:
-            pics = film.refs(request["film"], segment, request["frames"])
-            paths = film.picture_paths(out, segment, pics)
-            if not staged.state['segs'][index].get('task'):
-                staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
-            film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
-            film.stage_check(staged, request["film"], [segment])
-        if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
-            raise InputError("segment_media", path=str(candidate))
-        pending.update(generated=True, phase="publish")
-        write_json(pending_path, pending)
+            has_accepted_task = bool(staged_rec.get("task"))
+            if not has_accepted_task:
+                if request.get("drain_only"):
+                    raise control.JobPaused(control_path=control.control_file(out))
+                control.check_pause(out)
+            pending.update(phase="rewrite", error=None)
+            write_json(pending_path, pending)
+            prepare_prompt(staged, request, pending, segment)
+            if not staged.state["segs"].get(index, {}).get("task"):
+                if request.get("drain_only"):
+                    raise control.JobPaused(control_path=control.control_file(out))
+                control.check_pause(out)
+            pending["phase"] = "generation"
+            write_json(pending_path, pending)
+            if request["demo"]:
+                from .demo import render_clip
+                render_clip(candidate, segment["seconds"], request["film"]["aspect"], f"seg{number} / {pending['revision'][:6]}")
+                media.last_frame(candidate, candidate_tail)
+                staged.put("segs", index, file=str(candidate), cny=0, run_s=0)
+            else:
+                pics = film.refs(request["film"], segment, request["frames"])
+                paths = film.picture_paths(out, segment, pics)
+                if not staged.state['segs'][index].get('task'):
+                    staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
+                film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
+                film.stage_check(staged, request["film"], [segment])
+            if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
+                raise InputError("segment_media", path=str(candidate))
+            pending.update(generated=True, phase="publish")
+            write_json(pending_path, pending)
     group = [(candidate, target), (candidate_tail, tail)]
     for suffix in ('zh', 'h3'):
         prompt = staged.dir / 'prompts' / f'seg{number}.{suffix}.txt'
@@ -1123,9 +1233,10 @@ def regenerate(request):
     except (Exception, SystemExit):
         out = Path(request['output_dir'])
         path = out / 'inputs' / 'segment-edit.json'
-        pending = read_json(path, {})
-        if pending.get('revision') == request.get('segment_revision') and not pending.get('applied'):
-            staged = read_json(out / 'inputs' / f"segment-{pending['revision']}" / 'state.json', {}).get('segs', {}).get(str(pending['number'] - 1), {})
+        pending, pending_bad = _read_json_safe(path, {})
+        if (not pending_bad and pending.get('revision') == request.get('segment_revision')
+                and not pending.get('applied') and _valid_segment_number(pending.get('number'))):
+            staged, _ = _read_staged_segment(out, pending, str(pending['number'] - 1))
             unknown = bool(staged.get('submission_unknown') and not staged.get('task'))
             action = 'manual_check' if unknown else 'new_revision' if staged.get('terminal_failed') else 'resume' if staged.get('task') or pending.get('generated') else 'edit_prompt'
             phase = staged.get('phase') if pending.get('phase') == 'generation' else pending.get('phase', 'prepare')
@@ -1141,7 +1252,8 @@ def regenerate(request):
 def require_committed_publication(request):
     pending = read_context(request)['pending']
     if (pending.get('publishing') or pending.get('generated')) and not pending.get('applied'):
-        raise InputError('segment_publishing', number=pending['number'])
+        pnum = pending.get('number')
+        raise InputError('segment_publishing', number=pnum if _valid_segment_number(pnum) else (request.get('segment') or 1))
 
 
 def prepare_assembly(request, version):
@@ -1167,7 +1279,13 @@ def assemble(request):
     summary = assembly_status(request)
     if not summary["ready"] or summary["version"] != pending.get("version"):
         raise InputError("assembly_changed")
-    candidate = out / "inputs" / f"assembled-{pending['revision']}.mp4"
+    revision = pending.get("revision")
+    if not _valid_revision(revision):
+        raise InputError("assembly_changed")
+    candidate = control.safe_inputs_child(out, f"assembled-{revision}.mp4")
+    backup = control.safe_inputs_child(out, f"previous-film-{revision}.mp4")
+    if candidate is None or backup is None:
+        raise InputError("assembly_changed")
     if not pending.get("generated"):
         if request.get("drain_only"):
             raise control.JobPaused(control_path=control.control_file(out))
@@ -1178,7 +1296,6 @@ def assemble(request):
         pending["generated"] = True
         write_json(pending_path, pending)
     final = out / "film.mp4"
-    backup = out / "inputs" / f"previous-film-{pending['revision']}.mp4"
     if final.is_file() and not backup.exists():
         publish_file(final, backup)
     publish_file(candidate, final)
@@ -1208,10 +1325,13 @@ def _write_text_atomic(path: Path, content: str):
 
 def _ensure_no_locked_segments(request, context, *, target_number=None):
     other = context['pending']
-    if other and not other.get('applied') and (target_number is None or other.get('number') != target_number):
-        _, other_record = attempt_record(request, context, other['number'])
+    other_num = other.get('number') if isinstance(other, dict) else None
+    if other and not other.get('applied') and (target_number is None or other_num != target_number):
+        if not _valid_segment_number(other_num):
+            raise InputError('segment_changed', number=target_number or 1)
+        _, other_record = attempt_record(request, context, other_num)
         if other.get('publishing') or other.get('generated') or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
-            raise InputError('segment_locked', number=other['number'])
+            raise InputError('segment_locked', number=other_num)
 
 
 def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None, prompt_version=None, edited=None):
@@ -1259,8 +1379,9 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
         else:
             if not current:
                 idx_str = str(number - 1)
-                staged_path = out / 'inputs' / f"segment-{existing_seg.get('revision', '')}" / 'state.json'
-                staged_rec = read_json(staged_path, {}).get('segs', {}).get(idx_str, {})
+                staged_rec, staged_bad = _read_staged_segment(out, existing_seg, idx_str)
+                if staged_bad:
+                    raise InputError('segment_changed', number=number)
                 if staged_rec.get('terminal_failed') and not pending_superseded(previous, existing_seg, staged_rec):
                     fjob = film.Job(out)
                     cur_rec = dict(fjob.state['segs'].get(idx_str) or {})
@@ -1428,9 +1549,8 @@ def _execute_rewrite_targets(request):
             existing_seg_edit = read_json(out / 'inputs' / 'segment-edit.json', {})
             unlink_seg_edit = bool(existing_seg_edit and not existing_seg_edit.get('applied') and existing_seg_edit.get('number') == number)
             if unlink_seg_edit and not has_clip:
-                staged_path = out / 'inputs' / f"segment-{existing_seg_edit.get('revision', '')}" / 'state.json'
-                staged_rec = read_json(staged_path, {}).get('segs', {}).get(index, {})
-                if not pending_superseded(prev_rec, existing_seg_edit, staged_rec):
+                staged_rec, staged_bad = _read_staged_segment(out, existing_seg_edit, index)
+                if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec):
                     if staged_rec.get('terminal_failed'):
                         rec.update(terminal_failed=True, task=staged_rec.get('task'),
                                    error=staged_rec.get('error') or existing_seg_edit.get('error'))

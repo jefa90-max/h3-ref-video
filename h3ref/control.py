@@ -112,6 +112,58 @@ def control_file(job_dir: Path | str) -> Path:
     return Path(job_dir) / "inputs" / "control.json"
 
 
+REVISION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_revision(value) -> bool:
+    return isinstance(value, str) and bool(REVISION_RE.fullmatch(value))
+
+
+def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
+    """Resolve a direct child of <out_dir>/inputs without traversal or symlinks."""
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    root = Path(out_dir)
+    inputs_dir = root / "inputs"
+    if root.is_symlink() or inputs_dir.is_symlink():
+        return None
+    try:
+        inputs_resolved = inputs_dir.resolve()
+        candidate = inputs_dir / name
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        if resolved.parent != inputs_resolved:
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def safe_staged_dir(out_dir: Path | str, revision) -> Path | None:
+    """Resolve <out_dir>/inputs/segment-<revision> safely."""
+    if not valid_revision(revision):
+        return None
+    return safe_inputs_child(out_dir, f"segment-{revision}")
+
+
+def safe_staged_state_path(out_dir: Path | str, revision) -> Path | None:
+    """Resolve <out_dir>/inputs/segment-<revision>/state.json without traversal or symlinks."""
+    staged_dir = safe_staged_dir(out_dir, revision)
+    if staged_dir is None:
+        return None
+    state_path = staged_dir / "state.json"
+    try:
+        if state_path.is_symlink():
+            return None
+        resolved = state_path.resolve()
+        if resolved.parent != staged_dir:
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
 def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
     root = Path(job_dir)
     if root.is_symlink():

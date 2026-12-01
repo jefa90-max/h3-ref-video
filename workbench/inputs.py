@@ -166,7 +166,9 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
                 state_cand = out_cand / "state.json"
                 if state_cand.is_file():
                     try:
-                        saved_frames = json.loads(state_cand.read_text(encoding="utf-8")).get("frames") or {}
+                        raw_state = json.loads(state_cand.read_text(encoding="utf-8"))
+                        raw_frames = raw_state.get("frames") if isinstance(raw_state, dict) else None
+                        saved_frames = raw_frames if isinstance(raw_frames, dict) else {}
                     except (OSError, ValueError):
                         saved_frames = {}
             for segment, pics in seg_pics:
@@ -177,7 +179,8 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
                     shot_idx = pic["shot"]
                     shot = segment["shots"][shot_idx]
                     fkey = f"s{seg_idx + 1}-{shot_idx + 1}"
-                    frame_refs = film.frame_reference_paths(loaded, shot, saved_frames.get(fkey, {}))
+                    raw_frame_entry = saved_frames.get(fkey)
+                    frame_refs = film.frame_reference_paths(loaded, shot, raw_frame_entry if isinstance(raw_frame_entry, dict) else {})
                     if len(frame_refs) > config.MAX_IMAGES:
                         raise InputError("too_many_references", count=len(frame_refs), limit=config.MAX_IMAGES)
     return job
@@ -212,29 +215,32 @@ def needed_video_providers(job, env):
     operation = job.get("operation", "pipeline")
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     if operation == "segment":
-        from .storyboard import read_json
+        from . import segments as seg_mod
+        from .storyboard import read_json_safe
         segment_num = job.get("segment")
-        if not isinstance(segment_num, int) or segment_num < 1:
+        if isinstance(segment_num, bool) or not isinstance(segment_num, int) or segment_num < 1:
             return [] if drain_only else [default_provider]
-        pending = job.get("_segment_preparation") if "_segment_preparation" in job else (
-            read_json(out / "inputs" / "segment-edit.json", {}) if out else {}
-        )
+        if "_segment_preparation" in job:
+            pending = job.get("_segment_preparation") if isinstance(job.get("_segment_preparation"), dict) else {}
+        else:
+            pending, _ = read_json_safe(out / "inputs" / "segment-edit.json", {}) if out else ({}, False)
         if pending and (pending.get("applied") or pending.get("generated")):
             return []
-        staged = (
-            read_json(out / "inputs" / f"segment-{pending.get('revision', '')}" / "state.json", {})
-            .get("segs", {})
-            .get(str(segment_num - 1), {})
+        staged, staged_bad = (
+            seg_mod._read_staged_segment(out, pending, str(segment_num - 1))
             if out and pending
-            else {}
+            else ({}, False)
         )
-        if staged.get("task") and not staged.get("terminal_failed"):
+        if not staged_bad and seg_mod.staged_clip_ready(pending, staged):
+            return []
+        if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             return [staged.get("provider") or "runninghub"]
         return [] if drain_only else [default_provider]
     if operation != "pipeline":
         return []
+    from .storyboard import read_json_safe
     state_file = out / "state.json" if out else None
-    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file and state_file.exists() else {}
+    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed"):
             return [state.get("provider") or "runninghub"]
@@ -248,7 +254,9 @@ def needed_video_providers(job, env):
     inflight_providers = []
     with use_lang(job.get("lang")):
         segments = film.plan(job["film"]["shots"])
-        base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
+        raw_segs = state.get("segs")
+        safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
+        base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
         records = dict(base_records)
         invalidated = set()
         if not drain_only and not job.get("reset_applied"):
@@ -335,23 +343,25 @@ def resumable_comfyui_state(job, env):
         return cleaned
 
     if operation == "segment":
-        from .storyboard import read_json
+        from . import segments as seg_mod
+        from .storyboard import read_json_safe
         segment_num = job.get("segment")
-        if not isinstance(segment_num, int) or segment_num < 1:
+        if isinstance(segment_num, bool) or not isinstance(segment_num, int) or segment_num < 1:
             return [], (False if drain_only else default_provider == "comfyui")
-        pending = job.get("_segment_preparation") if "_segment_preparation" in job else (
-            read_json(out / "inputs" / "segment-edit.json", {}) if out else {}
-        )
+        if "_segment_preparation" in job:
+            pending = job.get("_segment_preparation") if isinstance(job.get("_segment_preparation"), dict) else {}
+        else:
+            pending, _ = read_json_safe(out / "inputs" / "segment-edit.json", {}) if out else ({}, False)
         if pending and (pending.get("applied") or pending.get("generated")):
             return [], False
-        staged = (
-            read_json(out / "inputs" / f"segment-{pending.get('revision', '')}" / "state.json", {})
-            .get("segs", {})
-            .get(str(segment_num - 1), {})
+        staged, staged_bad = (
+            seg_mod._read_staged_segment(out, pending, str(segment_num - 1))
             if out and pending
-            else {}
+            else ({}, False)
         )
-        if staged.get("task") and not staged.get("terminal_failed"):
+        if not staged_bad and seg_mod.staged_clip_ready(pending, staged):
+            return [], False
+        if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             if (staged.get("provider") or "runninghub") != "comfyui":
                 return [], False
             url = _valid_saved_url(staged)
@@ -360,8 +370,9 @@ def resumable_comfyui_state(job, env):
 
     if operation != "pipeline":
         return [], False
+    from .storyboard import read_json_safe
     state_file = out / "state.json" if out else None
-    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file and state_file.exists() else {}
+    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed"):
             if (state.get("provider") or "runninghub") != "comfyui":
@@ -379,7 +390,9 @@ def resumable_comfyui_state(job, env):
     needs_pool = False
     with use_lang(job.get("lang")):
         segments = film.plan(job["film"]["shots"])
-        base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
+        raw_segs = state.get("segs")
+        safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
+        base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
         records = dict(base_records)
         invalidated = set()
         if not drain_only and not job.get("reset_applied"):
@@ -441,9 +454,10 @@ def preflight(job, env):
     from h3ref.rewrite import is_rewritten, strip_h3_wrappers
     drain_only = bool(job.get("drain_only"))
     required = []
+    from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = out / "state.json" if out else None
-    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file and state_file.exists() else {}
+    state, _ = read_json_safe(state_file, {}) if state_file and state_file.exists() else ({}, False)
     operation = job.get("operation", "pipeline")
     needs_rewrite, needs_frames, needs_vision, needs_composition = False, False, False, False
     video_providers = needed_video_providers(job, env)
@@ -454,10 +468,14 @@ def preflight(job, env):
     else:
         from h3ref import frames
         from h3ref.i18n import use_lang
+        raw_frames = state.get("frames")
+        safe_frames = {k: v for k, v in raw_frames.items() if isinstance(v, dict)} if isinstance(raw_frames, dict) else {}
+        raw_segs = state.get("segs")
+        safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         with use_lang(job.get("lang")):
             segments = film.plan(job["film"]["shots"])
-            compositions = film.saved_compositions(state.get("frames", {}), reference_versions=film.frame_reference_versions(job["film"], segments, state.get("frames", {})))
-            records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(state.get("segs", {}))
+            compositions = film.saved_compositions(safe_frames, reference_versions=film.frame_reference_versions(job["film"], segments, safe_frames))
+            records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
             invalidated = set()
             if operation == "pipeline" and not drain_only and not job.get("reset_applied"):
                 invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
@@ -478,7 +496,7 @@ def preflight(job, env):
                 for p in pics:
                     if p["kind"] == "frame":
                         fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
-                        fcached = state.get("frames", {}).get(fkey) or {}
+                        fcached = safe_frames.get(fkey) or {}
                         if drain_only:
                             needs_frames |= frames.task_pending(fcached)
                         else:
@@ -488,19 +506,30 @@ def preflight(job, env):
                         if picture["kind"] != "frame":
                             continue
                         key = f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
-                        cached = state.get("frames", {}).get(key) or {}
+                        cached = safe_frames.get(key) or {}
                         needs_composition |= (not out or not (out / "frames" / f"{key}.png").exists()) and not any(
                             cached.get(field) for field in ("prompt", "composition", "task", "error", "moderation_error", "submission_unknown"))
                 if not drain_only and operation == "pipeline":
                     rec = records.get(str(segment["idx"]), {})
-                    if not has_blocker and not film.frozen_segment(rec) and (rec.get("prompt_override") or {}).get("format") != "h3":
+                    if not isinstance(rec, dict):
+                        rec = {}
+                    raw_override = rec.get("prompt_override")
+                    override_fmt = raw_override.get("format") if isinstance(raw_override, dict) else None
+                    if not has_blocker and not film.frozen_segment(rec) and override_fmt != "h3":
                         paths = film.picture_paths(out, segment, pics) if out is not None else []
                         tail_invalidated = any(p["kind"] == "prev" and (segment["idx"] - 1) in invalidated for p in pics)
                         reference = film.reference_version(paths) if (out is not None and not tail_invalidated and all(p.is_file() for p in paths)) else None
                         _, cached = film.segment_resume_prompt(rec, job["film"], segment, pics, len(segments), compositions, reference)
                         needs_rewrite |= not cached
         if operation == "frame":
-            needs_frames = True
+            frame_downloaded = False
+            if drain_only and out is not None:
+                fe_doc, fe_bad = read_json_safe(out / "inputs" / "frame-edit.json", {})
+                frame_downloaded = bool(
+                    not fe_bad and fe_doc and not fe_doc.get("applied") and fe_doc.get("downloaded")
+                )
+            if not frame_downloaded:
+                needs_frames = True
         # film.stage_check catches missing vision configuration and records it,
         # so the UI must not turn that optional check into a blocking key requirement.
     for provider in video_providers:

@@ -444,13 +444,13 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
     elif seg_edit and not seg_edit.get("applied"):
         revision = seg_edit.get("revision")
         number = seg_edit.get("number")
-        valid_rev = isinstance(revision, str) and bool(JOB_ID_RE.fullmatch(revision))
+        staged_path = control.safe_staged_state_path(out, revision)
         valid_num = isinstance(number, int) and not isinstance(number, bool) and number >= 1
-        if not valid_rev or not valid_num:
+        if staged_path is None or not valid_num:
             unreadable = True
         else:
             staged_rel = f"inputs/segment-{revision}/state.json"
-            staged_state, staged_bad = _safe_read_json_dict(out / staged_rel)
+            staged_state, staged_bad = _safe_read_json_dict(staged_path)
             if staged_bad:
                 unreadable = True
             raw_staged_segs = staged_state.get("segs") if staged_state is not None else None
@@ -487,7 +487,7 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
                         "provider": staged_rec.get("provider") or "runninghub",
                         "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
                     })
-                elif staged_rec.get("file") or staged_rec.get("cny") is not None:
+                elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or staged_rec.get("cny") is not None):
                     blocking.append({
                         "kind": "segment_edit", "key_or_number": number,
                         "provider": staged_rec.get("provider") or "runninghub",
@@ -914,7 +914,25 @@ class Jobs:
             folder_path = out / folder
             if folder_path.is_dir():
                 files.extend(sorted(p for p in folder_path.glob("*") if not p.name.startswith(".")))
-        files.extend(out / name for name in context["pending"].get("files", {}) if out / name not in files)
+        raw_pending_files = context["pending"].get("files") if isinstance(context.get("pending"), dict) else None
+        if isinstance(raw_pending_files, dict):
+            out_resolved = out.resolve()
+            for name in raw_pending_files:
+                if not isinstance(name, str) or not name:
+                    context["state_unreadable"] = True
+                    continue
+                cand = out / name
+                try:
+                    if not cand.resolve().is_relative_to(out_resolved):
+                        context["state_unreadable"] = True
+                        continue
+                except OSError:
+                    context["state_unreadable"] = True
+                    continue
+                if cand not in files:
+                    files.append(cand)
+        elif raw_pending_files is not None:
+            context["state_unreadable"] = True
         for path in files:
             if path.name.startswith("."):
                 continue
@@ -1099,10 +1117,7 @@ class Jobs:
                         and not (p_staged.get("submission_unknown") and not p_staged.get("task"))
                         and (
                             seg_mod.task_unresolved(p_staged)
-                            or p_seg.get("publishing")
-                            or p_seg.get("generated")
-                            or p_staged.get("file")
-                            or p_staged.get("cny") is not None
+                            or seg_mod.staged_clip_ready(p_seg, p_staged)
                         )
                     )
         if (
@@ -1209,6 +1224,11 @@ class Jobs:
             elif req_bad:
                 json_corrupt = True
                 result["state_unreadable"] = True
+            raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
+            raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
+            if bad_cny or bad_run_s:
+                json_corrupt = True
+                result["state_unreadable"] = True
             result["can_resume_video"] = (
                 out.is_dir()
                 and saved is not None
@@ -1218,10 +1238,6 @@ class Jobs:
                     or one_state.get("terminal_failed")
                 )
             )
-            raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
-            raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
-            if bad_cny or bad_run_s:
-                result["state_unreadable"] = True
             video_cny = round(raw_cny, 4)
             gpu_s = round(raw_run_s, 2)
             result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
@@ -1241,7 +1257,7 @@ class Jobs:
             ):
                 saved = {**saved, "operation": "frame"}
             result["title"] = record.get("title") or _extract_job_title(saved, out)
-            if saved.get("operation") == "pipeline" and saved.get("reset_applied"):
+            if saved.get("operation") == "pipeline":
                 raw_redo = saved.get("redo")
                 if raw_redo is not None and (
                     not isinstance(raw_redo, list)
@@ -1269,9 +1285,10 @@ class Jobs:
                     if frame.get("error"):
                         frame["error"] = self.redact(str(frame["error"]))
                 result["review"] = review_status(saved, result["storyboard"])
-            except (InputError, OSError, ValueError, TypeError, KeyError):
+            except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 result["state_unreadable"] = True
                 result["can_resume_video"] = False
+                result["can_continue"] = False
                 return result
             result["progress"]["frames_total"] = int(result["review"]["total"])
             result["frame_failures"] = sum(bool(frame.get("error")) for frame in result["storyboard"])
@@ -1287,7 +1304,14 @@ class Jobs:
                 json_corrupt = True
                 result["state_unreadable"] = True
             result["pending_video"] = bool(review_state(out)["dirty_segments"])
-            result["can_continue"] = record["status"] == "succeeded" and result["review"]["ready"] and (saved.get("operation") == "frames" or result["pending_video"])
+            result["can_continue"] = (
+                record["status"] == "succeeded"
+                and result["review"]["ready"]
+                and (saved.get("operation") == "frames" or result["pending_video"])
+                and not json_corrupt
+                and not result["state_unreadable"]
+                and not context.get("state_unreadable")
+            )
             raw_frame_pending, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json") if saved.get("operation") == "frame" else ({}, False)
             if fe_bad:
                 json_corrupt = True
@@ -1335,7 +1359,12 @@ class Jobs:
             affected_dirty = _dirty_affected_segments(saved, out, total_segs) if result["pending_video"] else set()
             editable_numbers = ({n for n in range(1, total_segs + 1) if n not in affected_dirty} if result["pending_video"] else None)
             editable = editable_base and not result["pending_video"]
-            result["segments"] = segments.view(saved, artifacts, editable_base, context=context, editable_numbers=editable_numbers)
+            try:
+                result["segments"] = segments.view(saved, artifacts, editable_base, context=context, editable_numbers=editable_numbers)
+            except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                json_corrupt = True
+                result["state_unreadable"] = True
+                result["segments"] = []
             for card in result["segments"]:
                 if card.get("error"):
                     card["error"] = self.redact(str(card["error"]))
@@ -1477,13 +1506,21 @@ class Jobs:
                         and has_inflight
                     )
                 )
-            result["assembly"] = segments.assembly_status(saved, context=context)
-            result["pending_assembly"] = result["assembly"]["pending"]
+            try:
+                result["assembly"] = segments.assembly_status(saved, context=context)
+                result["pending_assembly"] = result["assembly"]["pending"]
+            except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                json_corrupt = True
+                result["state_unreadable"] = True
+                result["assembly"] = {"version": None, "ready": False, "pending": False}
+                result["pending_assembly"] = False
             if context.get("state_unreadable"):
                 json_corrupt = True
                 result["state_unreadable"] = True
             if json_corrupt or result.get("state_unreadable"):
                 result["can_resume_video"] = False
+                result["can_continue"] = False
+                result["review_needed"] = False
             has_locked_segment = any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
                 for card in result["segments"]
@@ -1607,8 +1644,10 @@ class Jobs:
         out = Path(record["output_dir"])
         seg_edit, _ = _safe_read_json_dict(out / "inputs" / "segment-edit.json")
         staged_stamp = None
-        if isinstance(seg_edit, dict) and isinstance(seg_edit.get("revision"), str) and JOB_ID_RE.fullmatch(seg_edit["revision"]):
-            staged_stamp = self._path_stamp(out / "inputs" / f"segment-{seg_edit['revision']}" / "state.json")
+        if isinstance(seg_edit, dict):
+            staged_path = control.safe_staged_state_path(out, seg_edit.get("revision"))
+            if staged_path is not None:
+                staged_stamp = self._path_stamp(staged_path)
         return (
             record.get("status"),
             record.get("operation"),
@@ -1928,8 +1967,13 @@ class Jobs:
             record = self.find(identifier)
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("frame_operation")
+            snapshot = self.snapshot(identifier, include_logs=False)
+            if snapshot.get("state_unreadable"):
+                raise InputError("frame_operation")
             out = Path(record["output_dir"])
-            request = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            if req_bad or request is None:
+                raise InputError("frame_operation")
             if not can_edit_frames(request, record["status"]):
                 raise InputError("frame_operation")
             try:
@@ -1937,13 +1981,17 @@ class Jobs:
                 description = next((item for item in descriptions if item["key"] == key), None)
             except (SystemExit, FilmValidationError) as exc:
                 raise InputError("film_invalid", detail=str(exc)) from exc
-            pending_frame = read_json(out / "inputs" / "frame-edit.json", {})
+            pending_frame, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json")
+            if fe_bad:
+                raise InputError("frame_operation")
             active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
             if active_pending.get("submission_unknown") and not active_pending.get("task"):
                 raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
             if frame_edit_task_pending(active_pending):
                 raise InputError("frame_task_pending", task=active_pending["task"])
             previous = frame_records(request).get(key, {})
+            if not isinstance(previous, dict):
+                raise InputError("frame_operation")
             if previous.get("submission_unknown") and not previous.get("task"):
                 raise InputError("frame_submission_unknown", path=str(out / "state.json"))
             if frames.task_pending(previous):
@@ -1959,6 +2007,8 @@ class Jobs:
             if not description or not (Path(description["path"]).is_file() or has_frame_failure):
                 raise InputError("not_found", value=key)
             seg_context = segments.read_context({"output_dir": str(out)})
+            if seg_context.get("state_unreadable"):
+                raise InputError("frame_operation")
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
                 _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
@@ -2037,20 +2087,28 @@ class Jobs:
             self.available(_allow_probing=allow_probing)
             record = self.find(identifier)
             snapshot = self.snapshot(identifier)
-            if not snapshot["can_continue"]:
+            if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict) or not snapshot["can_continue"]:
                 raise InputError("continue_operation")
             out = Path(record["output_dir"])
-            request = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
-            pending_frame = read_json(out / "inputs" / "frame-edit.json", {})
+            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            if req_bad or request is None:
+                raise InputError("continue_operation")
+            pending_frame, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json")
+            if fe_bad:
+                raise InputError("continue_operation")
             active_frame = pending_frame if pending_frame and not pending_frame.get("applied") else {}
             if active_frame.get("submission_unknown") and not active_frame.get("task"):
                 raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
             if frame_edit_task_pending(active_frame):
                 raise InputError("frame_task_pending", task=active_frame["task"])
             seg_context = segments.read_context({"output_dir": str(out)})
+            if seg_context.get("state_unreadable"):
+                raise InputError("continue_operation")
             seg_pending = seg_context["pending"]
             if seg_pending and not seg_pending.get("applied"):
                 _, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
+                if seg_context.get("state_unreadable"):
+                    raise InputError("continue_operation")
                 if (seg_pending.get("publishing") or seg_pending.get("generated")
                         or segments.task_unresolved(pending_staged)
                         or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
@@ -2165,8 +2223,12 @@ class Jobs:
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("segment_operation")
             snapshot = self.snapshot(identifier)
+            if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict):
+                raise InputError("segment_operation")
             out = Path(record["output_dir"])
-            request = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            if req_bad or request is None:
+                raise InputError("segment_operation")
             total_segs = len(snapshot["review"]["plan"]["segments"])
             affected_dirty = _dirty_affected_segments(request, out, total_segs) if snapshot["pending_video"] else set()
             if not snapshot["review"]["complete"]:
@@ -2233,10 +2295,10 @@ class Jobs:
     def _safe_control_snapshot(self, identifier, fallback_record):
         try:
             return self.snapshot(identifier)
-        except (JobLogUnsafeError, InputError, OSError, ValueError, TypeError, KeyError):
+        except (JobLogUnsafeError, InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
             try:
                 return self.snapshot(identifier, include_logs=False)
-            except (InputError, OSError, ValueError, TypeError, KeyError):
+            except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 fallback = {k: v for k, v in fallback_record.items() if k not in ("pid", "lang")}
                 fallback["logs"] = None
                 fallback["state_unreadable"] = True
@@ -2361,9 +2423,9 @@ class Jobs:
                 except JobLogUnsafeError:
                     try:
                         payload = self.snapshot(identifier, include_logs=False)
-                    except (InputError, OSError, ValueError, TypeError, KeyError):
+                    except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
                         payload = outcome.to_payload()
-                except (InputError, OSError, ValueError, TypeError, KeyError):
+                except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
                     payload = outcome.to_payload()
                 if payload.get("operation_id") != outcome.operation_id:
                     payload = outcome.to_payload()
@@ -2381,9 +2443,9 @@ class Jobs:
         except JobLogUnsafeError:
             try:
                 payload = self.snapshot(identifier, include_logs=False)
-            except (InputError, OSError, ValueError, TypeError, KeyError):
+            except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
                 payload = None
-        except (InputError, OSError, ValueError, TypeError, KeyError):
+        except (InputError, OSError, ValueError, TypeError, KeyError, AttributeError):
             payload = None
         if payload is None:
             with self.lock:
@@ -2486,6 +2548,7 @@ class Jobs:
             remaining_pipeline = bool(snapshot.get('can_resume_pipeline'))
             has_settled_retrieve = (
                 intent == "retrieve_only"
+                and not snapshot.get("state_unreadable")
                 and record["status"] in SETTLED_STATUSES
                 and (
                     any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
@@ -2504,6 +2567,10 @@ class Jobs:
                 raise InputError("job_prefill_corrupt", detail="invalid JSON")
             if request is None:
                 raise InputError("job_prefill_missing")
+            if snapshot.get("state_unreadable"):
+                raise InputError("resume")
+            if request.get("kind") == "film" and not isinstance(snapshot.get("review"), dict):
+                raise InputError("resume")
             if (
                 intent != "retrieve_only"
                 and request.get("_restore_operation") == "frame"
@@ -2548,9 +2615,7 @@ class Jobs:
                             and not (staged_rec_ret.get("submission_unknown") and not staged_rec_ret.get("task"))
                             and (
                                 seg_mod.task_unresolved(staged_rec_ret)
-                                or bool(pend_seg_ret.get("publishing") or pend_seg_ret.get("generated"))
-                                or bool(staged_rec_ret.get("file"))
-                                or staged_rec_ret.get("cny") is not None
+                                or seg_mod.staged_clip_ready(pend_seg_ret, staged_rec_ret)
                             )
                         )
                 if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable or seg_edit_retrievable):
@@ -2664,7 +2729,10 @@ class Jobs:
             if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline:
                 total_segs = len(snapshot["review"]["plan"]["segments"])
                 affected_dirty = _dirty_affected_segments(request, out_dir, total_segs) if snapshot["pending_video"] else set()
-                allow_drain_bypass = bool(intent == "retrieve_only" and has_retrievable_seg and remaining_pipeline)
+                allow_drain_bypass = bool(
+                    intent == "retrieve_only"
+                    and ((has_retrievable_seg and remaining_pipeline) or seg_edit_retrievable)
+                )
                 if not snapshot["review"]["complete"] and not allow_drain_bypass:
                     raise InputError("review_required")
                 if snapshot["pending_video"] and not allow_drain_bypass and (
@@ -2748,16 +2816,17 @@ class Jobs:
                             and not (staged_rec.get("submission_unknown") and not staged_rec.get("task"))
                             and (
                                 seg_mod.task_unresolved(staged_rec)
-                                or bool(pend_seg.get("publishing") or pend_seg.get("generated"))
-                                or bool(staged_rec.get("file"))
-                                or staged_rec.get("cny") is not None
+                                or seg_mod.staged_clip_ready(pend_seg, staged_rec)
                             )
                         )
                 if not retrieve_op_ok:
                     raise InputError("resume" if snapshot.get("can_resume_video") is False else "resume_retrieve_none")
             can_drain_pipeline = (
-                (remaining_pipeline and not any(c["submission_unknown"] for c in snapshot["segments"]) and any(c["task_pending"] for c in snapshot["segments"]))
-                or (intent == "retrieve_only" and retrieve_op_ok)
+                not snapshot.get("state_unreadable")
+                and (
+                    (remaining_pipeline and not any(c["submission_unknown"] for c in snapshot["segments"]) and any(c["task_pending"] for c in snapshot["segments"]))
+                    or (intent == "retrieve_only" and retrieve_op_ok)
+                )
             )
             if (
                 request["kind"] == "film"

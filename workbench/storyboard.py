@@ -225,6 +225,8 @@ def regenerate(request):
     out = Path(request["output_dir"])
     pending_path = out / "inputs" / "frame-edit.json"
     pending = read_json(pending_path, {})
+    if not isinstance(pending, dict):
+        raise InputError("frame_operation")
     if pending.get("applied"):
         return
     if pending.get("moderation_error"):
@@ -237,12 +239,18 @@ def regenerate(request):
         error = pending.get("error") or message("frame_task_failed", request["lang"], task=pending.get("task"), reason="")
         save_frame_failure(request, pending, error, None)
         raise RuntimeError(error)
+    revision = pending.get("revision")
+    if not control.valid_revision(revision):
+        raise InputError("frame_operation")
+    temporary = control.safe_inputs_child(out, f"frame-{revision}.png")
+    backup = control.safe_inputs_child(out, f"previous-frame-{revision}.png")
+    if temporary is None or backup is None:
+        raise InputError("frame_operation")
     script, _, _, descriptions = plan(request, check_images=False)
     description = next((item for item in descriptions if item["key"] == pending.get("key")), None)
     if not description:
         raise InputError("not_found", value=pending.get("key"))
     target = Path(description["path"])
-    temporary = out / "inputs" / f"frame-{pending['revision']}.png"
 
     def record(**values):
         pending.update(values)
@@ -297,9 +305,10 @@ def regenerate(request):
     review["dirty_segments"] = sorted(set(review["dirty_segments"]) | {description["segment"]})
     review.pop("confirmed_version", None)
     write_json(out / "inputs" / "review.json", review)
-    backup = out / "inputs" / f"previous-frame-{pending['revision']}.png"
     if target.exists() and temporary.exists():
-        backup_temporary = backup.with_suffix(".tmp")
+        backup_temporary = control.safe_inputs_child(out, f"previous-frame-{revision}.tmp")
+        if backup_temporary is None:
+            raise InputError("frame_operation")
         shutil.copy2(target, backup_temporary)
         config.atomic_replace(backup_temporary, backup)
     if temporary.exists():
