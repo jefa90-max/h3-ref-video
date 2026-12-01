@@ -247,6 +247,43 @@ class WindowsJobOwnership(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs["close_fds"])
         self.assertEqual(popen.call_args.args[0][-2:], ["h3ref.py", "one"])
 
+    # Value: protects=workbench/processes.py WindowsJob.has_active_processes fail-closed behavior, idempotent close_handle, and wait_for_exit exception suppression; fails_when=QueryInformationJobObject failure returns False (unlocking Windows mutex while descendants live), double close_handle invokes Win32 CloseHandle twice, or wait_for_exit propagates cleanup exceptions; why_new=existing WindowsJobOwnership tests never call has_active_processes or repeated close_handle, and test_job_pause_stop.py only mocks fake_wjob; seam=none; no_claim=real Win32 kernel32 execution (tested via WindowsJobOwnership mocked kernel32 boundary)
+    def test_has_active_processes_fail_closed_idempotent_close_and_wait_for_exit_guard(self):
+        owned = processes.WindowsJob()
+
+        # 1. ActiveProcesses > 0 -> True; ActiveProcesses == 0 -> False.
+        self.kernel.QueryInformationJobObject.side_effect = lambda h, k, acc, sz, wr: (
+            setattr(acc._obj, "ActiveProcesses", 3) or 1
+        )
+        self.assertTrue(owned.has_active_processes())
+        self.kernel.QueryInformationJobObject.side_effect = lambda h, k, acc, sz, wr: (
+            setattr(acc._obj, "ActiveProcesses", 0) or 1
+        )
+        self.assertFalse(owned.has_active_processes())
+
+        # 2. QueryInformationJobObject returning 0 or raising OSError must fail closed (True).
+        self.kernel.QueryInformationJobObject.side_effect = None
+        self.kernel.QueryInformationJobObject.return_value = 0
+        self.assertTrue(owned.has_active_processes())
+        self.kernel.QueryInformationJobObject.side_effect = OSError("access denied")
+        self.assertTrue(owned.has_active_processes())
+
+        # 3. close_handle() is idempotent and has_active_processes() returns False once handle is None.
+        owned.close_handle()
+        owned.close_handle()
+        self.kernel.CloseHandle.assert_called_once_with(0x123456789)
+        self.assertIsNone(owned.handle)
+        self.assertFalse(owned.has_active_processes())
+
+        # 4. wait_for_exit swallows cleanup exceptions instead of crashing the daemon watcher thread.
+        owned2 = processes.WindowsJob()
+        child = Mock()
+        child.wait.return_value = 0
+        with patch.object(owned2, "stop", side_effect=OSError("cleanup error")):
+            owned2.wait_for_exit(child)
+        child.wait.assert_called_once()
+
+
 
 @unittest.skipIf(os.name == "nt", "requires POSIX process groups")
 class PosixProcessTreeIntegration(unittest.TestCase):

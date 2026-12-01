@@ -5892,5 +5892,596 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
                 inputs_mod.validate(payload, root)
 
 
+class ShipStep7CoverageGapsTest(unittest.TestCase):
+    """Targeted coverage for untested changed branches identified by Step 7 audit."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    # Value: protects=workbench/jobs.py _bg_stop bounded submission_unknown grace window before stop_child; fails_when=stop() kills child before in-flight submit persists its task_id or hangs indefinitely when submission_unknown never clears; why_new=no existing stop() test exercises _bg_stop with submission_unknown on disk; seam=none; no_claim=real OS SIGTERM timing beyond mocked stop_child
+    def test_bg_stop_submission_unknown_grace_waits_for_task_id_and_bounds_stuck_submit(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            # 1. When submission_unknown is on disk, _bg_stop waits until task_id lands before calling stop_child().
+            out1 = root / "grace-clear"
+            (out1 / "inputs").mkdir(parents=True)
+            state1 = out1 / "state.json"
+            state1.write_text(json.dumps({"submission_unknown": True, "provider": "runninghub"}), encoding="utf-8")
+            rec1 = {
+                "id": "grc1", "kind": "one", "demo": False, "output_dir": str(out1),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-grc1", "pid": 31337,
+            }
+            runner.records["grc1"] = rec1
+            runner.save(rec1)
+            rs1 = jobs_mod.RunState("op-grc1")
+            runner._run_states["grc1"] = rs1
+            child1 = mock.Mock(pid=31337)
+            child1.poll.return_value = None
+            runner.children["grc1"] = child1
+
+            events = []
+            real_unsettled = jobs_mod.unsettled_tasks
+            polls = {"n": 0}
+
+            def _clearing_unsettled(job_dir, kind):
+                polls["n"] += 1
+                items, unreadable = real_unsettled(job_dir, kind)
+                if polls["n"] == 1:
+                    events.append("saw_submission_unknown")
+                    # Simulate worker persisting accepted task_id during the grace window.
+                    state1.write_text(
+                        json.dumps({"task": "rh-accepted-99", "submission_unknown": False, "provider": "runninghub"}),
+                        encoding="utf-8",
+                    )
+                return items, unreadable
+
+            def _stop_child_1(_ch):
+                events.append("stop_child_called")
+                saved = json.loads(state1.read_text(encoding="utf-8"))
+                self.assertEqual(saved.get("task"), "rh-accepted-99")
+                self.assertFalse(saved.get("submission_unknown"))
+                with runner.lock:
+                    rec1.update(status="stopped", error=None)
+                    runner.children.pop("grc1", None)
+                    rs1.outcome = jobs_mod.RunOutcome("grc1", "stopped", "op-grc1")
+                    rs1.event.set()
+
+            with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=_clearing_unsettled), \
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_1):
+                code1, payload1 = runner.stop("grc1", operation_id="op-grc1", wait_seconds=3.0)
+            self.assertEqual(code1, 200)
+            self.assertEqual(payload1["status"], "stopped")
+            self.assertEqual(events, ["saw_submission_unknown", "stop_child_called"])
+            self.assertGreaterEqual(polls["n"], 2)
+
+            # 2. When submission_unknown never clears, _bg_stop still calls stop_child() once the 0.5s cap elapses.
+            out2 = root / "grace-stuck"
+            (out2 / "inputs").mkdir(parents=True)
+            (out2 / "state.json").write_text(
+                json.dumps({"submission_unknown": True, "provider": "runninghub"}), encoding="utf-8"
+            )
+            rec2 = {
+                "id": "grc2", "kind": "one", "demo": False, "output_dir": str(out2),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "running", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-grc2", "pid": 31338,
+            }
+            runner.records["grc2"] = rec2
+            runner.save(rec2)
+            rs2 = jobs_mod.RunState("op-grc2")
+            runner._run_states["grc2"] = rs2
+            child2 = mock.Mock(pid=31338)
+            child2.poll.return_value = None
+            runner.children["grc2"] = child2
+            stopped2 = threading.Event()
+
+            def _stop_child_2(_ch):
+                stopped2.set()
+                with runner.lock:
+                    rec2.update(status="stopped", error=None)
+                    runner.children.pop("grc2", None)
+                    rs2.outcome = jobs_mod.RunOutcome("grc2", "stopped", "op-grc2", has_unsettled_tasks=True, has_submission_unknown=True)
+                    rs2.event.set()
+
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_2):
+                code2, payload2 = runner.stop("grc2", operation_id="op-grc2", wait_seconds=3.0)
+            self.assertEqual(code2, 200)
+            self.assertEqual(payload2["status"], "stopped")
+            self.assertTrue(stopped2.is_set())
+
+    # Value: protects=workbench/jobs.py summaries() active-job _active_stamp cache reuse and disk-mutation invalidation (state.json and staged segment state); fails_when=repeated active polls recompute disk summaries redundantly or fail to invalidate when state.json or staged segment-<rev>/state.json mutates; why_new=existing summary cache tests only cover settled records and never exercise the active _active_stamp branch; seam=none; no_claim=filesystem mtime granularity finer than OS resolution (writes change file size)
+    def test_summaries_active_stamp_cache_hits_and_invalidates_on_disk_mutations(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "active-film"
+            script = _sample_film(root, shots=2)
+            with mock.patch.object(jobs_mod, "preflight"), mock.patch.object(runner, "launch"):
+                created = runner.create(
+                    {"kind": "film", "demo": False, "output_dir": str(out), "frames": "shot", "film": script},
+                    {},
+                    "en",
+                )
+            jid = created["id"]
+            (out / "frames").mkdir(exist_ok=True)
+            (out / "clips").mkdir(exist_ok=True)
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec = runner.records[jid]
+            rec["status"] = "running"
+            rec["operation"] = "pipeline"
+            runner.save(rec)
+            runner.invalidate_summary_cache(jid)
+
+            with mock.patch.object(runner, "_compute_disk_summary", wraps=runner._compute_disk_summary) as spy:
+                # 1. Two consecutive polls with identical disk state hit _active_stamp cache (1 compute total).
+                first = runner.summaries()
+                second = runner.summaries()
+                self.assertEqual(spy.call_count, 1)
+                self.assertEqual(first[0]["cost_cny"], 0.0)
+                self.assertFalse(first[0]["has_unsettled_tasks"])
+                self.assertEqual(second[0]["cost_cny"], 0.0)
+
+                # 2. Mutating state.json & adding a frame changes _active_stamp -> recomputes & reflects new cost/unsettled.
+                (out / "frames" / "s1-1.png").write_bytes(b"PNGDATA")
+                (out / "state.json").write_text(json.dumps({
+                    "frames": {"s1-1": {"file": str(out / "frames" / "s1-1.png"), "cny": 0.17}},
+                    "segs": {"0": {"task": "rh-live-1", "provider": "runninghub"}},
+                }), encoding="utf-8")
+                third = runner.summaries()
+                self.assertEqual(spy.call_count, 2)
+                self.assertEqual(third[0]["progress"]["frames"], 1)
+                self.assertEqual(third[0]["cost_cny"], 0.17)
+                self.assertTrue(third[0]["has_unsettled_tasks"])
+
+                # 3. Mutating staged inputs/segment-<rev>/state.json invalidates _active_stamp cache.
+                (out / "state.json").write_text(json.dumps({
+                    "frames": {"s1-1": {"file": str(out / "frames" / "s1-1.png"), "cny": 0.17}},
+                    "segs": {},
+                }), encoding="utf-8")
+                staged_dir = out / "inputs" / "segment-revact1"
+                staged_dir.mkdir(parents=True)
+                (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                    "number": 1, "revision": "revact1", "applied": False, "previous": {},
+                }), encoding="utf-8")
+                (staged_dir / "state.json").write_text(json.dumps({"segs": {}}), encoding="utf-8")
+                fourth = runner.summaries()
+                self.assertEqual(spy.call_count, 3)
+                self.assertFalse(fourth[0]["has_unsettled_tasks"])
+
+                (staged_dir / "state.json").write_text(
+                    json.dumps({"segs": {"0": {"task": "staged-t1", "provider": "runninghub", "submitted": 1.0}}}),
+                    encoding="utf-8",
+                )
+                fifth = runner.summaries()
+                self.assertEqual(spy.call_count, 4)
+                self.assertTrue(fifth[0]["has_unsettled_tasks"])
+
+    # Value: protects=workbench/references.py project_prefill kind=one path stripping/seed sanitization, workbench/server.py job_prefill size-cap & FIFO non-regular guards, and job_logs upper limit (262144) validation; fails_when=kind=one prefill leaks local image paths or accepts bool seed, oversized/FIFO request.json OOMs or blocks Flask, or /logs accepts limit > 262144; why_new=existing prefill HTTP tests only cover kind=film and symlink/corrupt JSON, and /logs tests only check limit=1 lower bound; seam=none; no_claim=Windows named pipes (FIFO subtest POSIX-only)
+    def test_prefill_one_path_stripping_fifo_oversized_and_logs_upper_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            runner = app.extensions["jobs"]
+            out = root / "one-prefill"
+            (out / "inputs").mkdir(parents=True)
+            rec = {
+                "id": "pfone1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-pf1",
+            }
+            runner.records["pfone1"] = rec
+            runner.save(rec)
+
+            # 1. kind="one" prefill strips local image paths, unknown keys, and rejects boolean seed while preserving int seed.
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": False, "prompt": "Ocean waves at dusk",
+                "seconds": 8, "aspect": "16:9", "seed": True, "check": True,
+                "images": ["/Users/alice/private/a.png", "/Users/alice/private/b.png"],
+                "output_dir": "/Users/alice/secret-dir", "internal_secret": "leak",
+            }), encoding="utf-8")
+            r1 = client.get("/api/jobs/pfone1/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(r1.status_code, 200, r1.get_data(as_text=True))
+            body1 = r1.get_json()
+            self.assertEqual(body1["kind"], "one")
+            self.assertEqual(body1["prompt"], "Ocean waves at dusk")
+            self.assertEqual(body1["seconds"], 8)
+            self.assertEqual(body1["aspect"], "16:9")
+            self.assertIsNone(body1["seed"])
+            self.assertTrue(body1["check"])
+            self.assertEqual(body1["images"], [])
+            self.assertTrue(body1["references_omitted"])
+            self.assertEqual(body1["omitted_reference_count"], 2)
+            self.assertNotIn("output_dir", body1)
+            self.assertNotIn("internal_secret", body1)
+            self.assertNotIn("/Users/alice", r1.get_data(as_text=True))
+
+            # Integer seed is preserved.
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": True, "prompt": "Keep seed", "seconds": 5,
+                "aspect": "9:16", "seed": 424242, "images": [],
+            }), encoding="utf-8")
+            r2 = client.get("/api/jobs/pfone1/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.get_json()["seed"], 424242)
+            self.assertFalse(r2.get_json()["references_omitted"])
+
+            # 2. Oversized (>10 MiB) request.json returns 400 RFC 9457 job_prefill_corrupt without reading it into memory.
+            req_file = out / "inputs" / "request.json"
+            with req_file.open("wb") as fh:
+                fh.truncate(10 * 1024 * 1024 + 1)
+            r_big = client.get("/api/jobs/pfone1/prefill", headers={"Accept-Language": "en"})
+            self.assertEqual(r_big.status_code, 400)
+            self.assertEqual(r_big.mimetype, "application/problem+json")
+            self.assertEqual(r_big.get_json()["code"], "job_prefill_corrupt")
+
+            # 3. Non-regular FIFO at inputs/request.json returns 400 job_prefill_corrupt immediately without blocking.
+            if os.name != "nt":
+                req_file.unlink()
+                os.mkfifo(req_file)
+                t0 = time.monotonic()
+                r_fifo = client.get("/api/jobs/pfone1/prefill", headers={"Accept-Language": "en"})
+                # gstack-timing-ok: verifies O_NONBLOCK FIFO guard returns immediately
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertEqual(r_fifo.status_code, 400)
+                self.assertEqual(r_fifo.mimetype, "application/problem+json")
+                self.assertEqual(r_fifo.get_json()["code"], "job_prefill_corrupt")
+
+            # 4. GET /api/jobs/<id>/logs rejects limit > 262144 and non-numeric limit with RFC 9457 400.
+            for query in ("limit=262145", "limit=abc", "offset=" + ("9" * 19)):
+                r_lim = client.get(f"/api/jobs/pfone1/logs?{query}", headers={"Accept-Language": "en"})
+                self.assertEqual(r_lim.status_code, 400, query)
+                self.assertEqual(r_lim.mimetype, "application/problem+json")
+                self.assertEqual(r_lim.get_json()["code"], "invalid_log_offset")
+
+
+class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
+    """Regressions for Step 9 Pass 1 specialist + red-team security and crash findings."""
+
+    def _make_app(self, root: Path):
+        from workbench.server import create_app
+
+        st = root / ".workbench"
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+            app = create_app(st, root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+        return app, app.test_client(), headers
+
+    # Value: protects=h3ref/control.py is_reparse_or_symlink Python 3.10-3.11 Windows NTFS junction fallback via os.lstat; fails_when=Path.is_junction is absent on Python 3.10-3.11 and NTFS junctions bypass control/open-folder guards; why_new=existing test_windows_ntfs_junction_blocked_in_control_and_open_folder mocks Path.is_junction with create=True and never exercises lstat fallback; seam=none; no_claim=real Win32 kernel NTFS reparse attributes
+    def test_is_reparse_or_symlink_detects_ntfs_junction_without_path_is_junction(self):
+        from types import SimpleNamespace
+        from h3ref import control
+
+        mount_st = SimpleNamespace(st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        symlink_st = SimpleNamespace(st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+        regular_st = SimpleNamespace(st_file_attributes=0x10, st_reparse_tag=0)
+        with mock.patch.object(Path, "is_symlink", return_value=False), \
+             mock.patch.object(Path, "is_junction", None, create=True):
+            with mock.patch("h3ref.control.os.lstat", return_value=mount_st):
+                self.assertTrue(control.is_reparse_or_symlink(Path("C:/tmp/junc")))
+            with mock.patch("h3ref.control.os.lstat", return_value=symlink_st):
+                self.assertTrue(control.is_reparse_or_symlink(Path("C:/tmp/sym")))
+            with mock.patch("h3ref.control.os.lstat", return_value=regular_st):
+                self.assertFalse(control.is_reparse_or_symlink(Path("C:/tmp/plain")))
+            with mock.patch("h3ref.control.os.lstat", side_effect=FileNotFoundError):
+                self.assertFalse(control.is_reparse_or_symlink(Path("C:/tmp/missing")))
+
+    # Value: protects=h3ref/film.py _posix_worker_lock_path/hold_posix_worker_lock and workbench/jobs.py worker_locked/Jobs.run against symlinked inputs/worker.lock and FIFOs; fails_when=dangling symlink creates external file, symlinked inputs bypasses worker_locked, or FIFO blocks lock probe; why_new=no existing test covers film.py worker.lock symlink/FIFO safety or symlinked inputs dir in worker_locked/Jobs.run; seam=none; no_claim=Windows locking semantics (POSIX-only)
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_posix_worker_lock_blocks_symlinks_parent_symlinks_and_fifos(self):
+        from h3ref import film
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Dangling symlink at inputs/worker.lock must NOT create external victim file.
+            job1 = root / "job1"
+            (job1 / "inputs").mkdir(parents=True)
+            victim = root / "external_victim.lock"
+            os.symlink(victim, job1 / "inputs" / "worker.lock")
+            with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
+                self.assertEqual(film._posix_worker_lock_path(job1), job1 / "inputs" / "worker.lock")
+                with self.assertRaises(RuntimeError):
+                    with film.hold_posix_worker_lock(job1):
+                        pass
+            self.assertFalse(victim.exists())
+
+            # 2. Symlinked inputs/ directory must fail closed in worker_locked(), hold_posix_worker_lock(), and Jobs.run().
+            ext_dir = root / "ext_inputs"
+            ext_dir.mkdir()
+            job2 = root / "job2"
+            job2.mkdir()
+            os.symlink(ext_dir, job2 / "inputs")
+            self.assertTrue(jobs_mod.worker_locked(str(job2)))
+            with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
+                self.assertEqual(film._posix_worker_lock_path(job2), job2 / "inputs" / "worker.lock")
+                with self.assertRaises(RuntimeError):
+                    with film.hold_posix_worker_lock(job2):
+                        pass
+            self.assertFalse((ext_dir / "worker.lock").exists())
+
+            runner = jobs_mod.Jobs(root, root / ".wb")
+            self.addCleanup(runner.close)
+            rec = {
+                "id": "lk1", "kind": "one", "demo": True, "output_dir": str(job2),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-lk1",
+            }
+            runner.records["lk1"] = rec
+            runner.save(rec)
+            runner.run(rec, {"kind": "one", "demo": True, "output_dir": str(job2), "operation": "pipeline"}, {})
+            self.assertEqual(rec["status"], "failed")
+            self.assertFalse((ext_dir / "worker.lock").exists())
+
+            # 3. FIFO at inputs/worker.lock fails closed without hanging in _posix_worker_lock_path().
+            job3 = root / "job3"
+            (job3 / "inputs").mkdir(parents=True)
+            fifo = job3 / "inputs" / "worker.lock"
+            os.mkfifo(fifo)
+            done = threading.Event()
+            result = {}
+
+            def _probe():
+                with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
+                    result["val"] = film._posix_worker_lock_path(job3)
+                done.set()
+
+            th = threading.Thread(target=_probe, daemon=True)
+            th.start()
+            finished = done.wait(timeout=2.0)
+            if not finished:
+                # Unblock pre-fix hanging reader before failing the assertion.
+                try:
+                    wfd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(wfd)
+                except OSError:
+                    pass
+            self.assertTrue(finished, "_posix_worker_lock_path hung on FIFO")
+            self.assertEqual(result.get("val"), fifo)
+
+    # Value: protects=workbench/jobs.py _safe_read_json_dict and _finalize_run_locked against invalid UTF-8, oversized JSON, FIFOs, and stranded /stop waiters; fails_when=invalid UTF-8 raises unhandled UnicodeDecodeError crashing GET/DELETE/finalize or skipping run_state.event.set(); why_new=existing corrupt-state tests only use invalid ASCII JSON and never invalid UTF-8 bytes or non-regular files; seam=none; no_claim=filesystem hardware I/O hangs
+    def test_safe_read_json_dict_and_finalize_survive_invalid_utf8_and_oversized_state(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+            out = root / "badutf8"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_bytes(b"\xff\xfe\xfdinvalid-utf8")
+            rec = {
+                "id": "utf1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-utf1",
+            }
+            jobs.records["utf1"] = rec
+            jobs.save(rec)
+
+            parsed, bad = jobs_mod._safe_read_json_dict(out / "state.json")
+            self.assertIsNone(parsed)
+            self.assertTrue(bad)
+
+            # GET /api/jobs/<id> degrades cleanly with state_unreadable=True instead of HTTP 500.
+            r_get = client.get("/api/jobs/utf1", headers=headers)
+            self.assertEqual(r_get.status_code, 200)
+            self.assertTrue(r_get.get_json()["state_unreadable"])
+
+            # _finalize_run_locked ALWAYS sets run_state.event even if unsettled_tasks raises unexpectedly.
+            rs = jobs_mod.RunState("op-utf1")
+            jobs._run_states["utf1"] = rs
+            with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=RuntimeError("boom")):
+                with jobs.lock:
+                    jobs._finalize_run_locked("utf1", rec, {"operation": "pipeline"}, rs, None, False)
+            self.assertTrue(rs.event.is_set())
+            self.assertIsNotNone(rs.outcome)
+            self.assertNotIn("utf1", jobs._run_states)
+
+            # DELETE ?force=1 with strict ack succeeds even with invalid UTF-8 state.json.
+            r_del = client.delete(
+                "/api/jobs/utf1?force=1",
+                headers=headers,
+                json={"acknowledge_unsettled": True},
+            )
+            self.assertEqual(r_del.status_code, 200)
+            self.assertTrue(r_del.get_json()["deleted"])
+
+            # Oversized (>10 MiB) state.json degrades cleanly without reading entire file.
+            big_path = out / "big_state.json"
+            with big_path.open("wb") as fh:
+                fh.truncate(10 * 1024 * 1024 + 1)
+            parsed_big, bad_big = jobs_mod._safe_read_json_dict(big_path)
+            self.assertIsNone(parsed_big)
+            self.assertTrue(bad_big)
+
+    # Value: protects=h3ref/control.py should_pause against invalid UTF-8, symlinks, oversized control.json, and POSIX FIFOs; fails_when=invalid UTF-8 crashes active worker with UnicodeDecodeError or FIFO/symlink freezes/escapes; why_new=existing control tests only check invalid ASCII JSON and write_control_file symlinks; seam=none; no_claim=Windows named pipes
+    def test_control_should_pause_handles_invalid_utf8_symlink_oversized_and_fifo(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "job"
+            (job / "inputs").mkdir(parents=True)
+            ctrl = job / "inputs" / "control.json"
+            env = {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-1"}
+
+            # 1. Invalid UTF-8 degrades to False with [WARN] instead of crashing worker.
+            ctrl.write_bytes(b"\xff\xfe\xfd")
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertFalse(control.should_pause(job))
+
+            # 2. Oversized (>64 KiB) control.json degrades to False.
+            with ctrl.open("wb") as fh:
+                fh.truncate(64 * 1024 + 1)
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertFalse(control.should_pause(job))
+
+            if os.name != "nt":
+                # 3. Symlink control.json pointing to valid pause JSON outside job dir is ignored.
+                outside = root / "outside_ctrl.json"
+                outside.write_text(json.dumps({"action": "pause", "operation_id": "op-1"}), encoding="utf-8")
+                ctrl.unlink()
+                os.symlink(outside, ctrl)
+                with mock.patch.dict(os.environ, env, clear=False):
+                    self.assertFalse(control.should_pause(job))
+
+                # 4. FIFO at inputs/control.json does not hang should_pause().
+                ctrl.unlink()
+                os.mkfifo(ctrl)
+                done = threading.Event()
+                res = {}
+
+                def _call():
+                    with mock.patch.dict(os.environ, env, clear=False):
+                        res["paused"] = control.should_pause(job)
+                    done.set()
+
+                th = threading.Thread(target=_call, daemon=True)
+                th.start()
+                finished = done.wait(timeout=2.0)
+                if not finished:
+                    try:
+                        wfd = os.open(str(ctrl), os.O_WRONLY | os.O_NONBLOCK)
+                        os.close(wfd)
+                    except OSError:
+                        pass
+                self.assertTrue(finished, "control.should_pause hung on FIFO")
+                self.assertFalse(res.get("paused"))
+
+    # Value: protects=workbench/jobs.py artifacts(), workbench/segments.py artifact_context(), and workbench/server.py /files/<name> against absolute/dotdot/non-whitelisted/non-dict segment-edit.json['files']; fails_when=malicious or corrupt segment-edit.json crashes GET /api/jobs/<id> or /files/ with HTTP 500 or leaks inputs/request.json; why_new=no existing test puts absolute/dotdot/null/inputs keys in segment-edit.json['files']; seam=none; no_claim=OS file permissions
+    def test_pending_segment_files_blocks_traversal_non_dict_and_internal_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+            out = root / "segart"
+            (out / "inputs").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            (out / "clips" / "seg1.mp4").write_bytes(b"mp4")
+            (out / "inputs" / "request.json").write_text(json.dumps({"kind": "film", "secret_path": "/abs/secret"}), encoding="utf-8")
+            rec = {
+                "id": "sart1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-sart1",
+            }
+            jobs.records["sart1"] = rec
+            jobs.save(rec)
+
+            # 1. Absolute path with '..' landing inside out_resolved + internal inputs/request.json key.
+            evil_abs = str(out.resolve().parent / "other" / ".." / out.resolve().name / "clips" / "seg1.mp4")
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "r1", "applied": False, "publishing": True,
+                "files": {
+                    evil_abs: {"staged": "clips/seg1.mp4"},
+                    "inputs/request.json": {"staged": "inputs/request.json"},
+                },
+            }), encoding="utf-8")
+            r_get = client.get("/api/jobs/sart1", headers=headers)
+            self.assertEqual(r_get.status_code, 200)
+            self.assertTrue(r_get.get_json()["state_unreadable"])
+            r_leak = client.get("/api/jobs/sart1/files/inputs/request.json", headers=headers)
+            self.assertEqual(r_leak.status_code, 404)
+
+            # 2. "files": null must NOT crash /api/jobs/<id>/files/<name> with HTTP 500 TypeError.
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": "r1", "applied": False, "publishing": True, "files": None,
+            }), encoding="utf-8")
+            r_file = client.get("/api/jobs/sart1/files/clips/seg1.mp4", headers=headers)
+            try:
+                self.assertEqual(r_file.status_code, 200)
+            finally:
+                r_file.close()
+
+    # Value: protects=workbench/references.py _finite_number OverflowError handling, scripts/prepare_downgrade.py empty-dir fail-closed guard, workbench/server.py open-folder Windows ancestor UNC junction guard, and O_BINARY flags in job_prefill/write_control_file; fails_when=10**400 crashes /prefill with 500, empty dir with unsettled flags silently downgrades, ancestor UNC junction bypasses open-folder, or O_BINARY is dropped on Windows; why_new=none of these four edge cases have existing regression tests; seam=none; no_claim=real Windows SMB network traversal
+    def test_prefill_overflow_downgrade_empty_dir_ancestor_unc_and_o_binary(self):
+        from h3ref import control
+        from workbench import references
+        import scripts.prepare_downgrade as dg_mod
+
+        # 1. _finite_number catches OverflowError on huge integer -> /prefill returns 400 instead of 500.
+        self.assertIsNone(references._finite_number(10 ** 400))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, client, headers = self._make_app(root)
+            jobs = app.extensions["jobs"]
+
+            # 2. prepare_downgrade fails closed on empty existing output_dir when has_unsettled_tasks=True.
+            dg_wb = root / "dg_wb"
+            (dg_wb / "jobs").mkdir(parents=True)
+            empty_out = root / "empty_mount"
+            empty_out.mkdir()
+            (dg_wb / "jobs" / "un1.json").write_text(json.dumps({
+                "id": "un1", "kind": "film", "demo": False, "status": "paused",
+                "output_dir": str(empty_out), "has_unsettled_tasks": True,
+            }), encoding="utf-8")
+            converted, ids, blockers = dg_mod.prepare_downgrade(dg_wb, dry_run=True)
+            self.assertEqual(converted, 0)
+            self.assertTrue(any("un1" in b for b in blockers), blockers)
+
+            # 3. Windows POST /open-folder rejects ancestor NTFS junction pointing to UNC share before exists()/resolve().
+            rec_w = {
+                "id": "wunc1", "kind": "one", "demo": False,
+                "output_dir": str(root / "junc_parent" / "job_child"),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-wunc1",
+            }
+            jobs.records["wunc1"] = rec_w
+            jobs.save(rec_w)
+            junc_parent = root / "junc_parent"
+
+            def _fake_reparse(p: Path) -> bool:
+                return p == junc_parent
+
+            with mock.patch("workbench.server._is_windows", return_value=True), \
+                 mock.patch.object(control, "is_reparse_or_symlink", side_effect=_fake_reparse), \
+                 mock.patch("workbench.server.os.readlink", return_value="\\\\remote-srv\\share\\job"):
+                r_unc = client.post("/api/jobs/wunc1/open-folder", headers=headers, json={})
+            self.assertEqual(r_unc.status_code, 400)
+            self.assertEqual(r_unc.get_json()["code"], "open_folder_unsafe_target")
+
+            # 4. job_prefill and write_control_file include os.O_BINARY when platform defines it.
+            out_bin = root / "bin_job"
+            (out_bin / "inputs").mkdir(parents=True)
+            (out_bin / "inputs" / "request.json").write_text(json.dumps({"kind": "one", "prompt": "hi"}), encoding="utf-8")
+            rec_b = {
+                "id": "bin1", "kind": "one", "demo": False, "output_dir": str(out_bin),
+                "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-bin1",
+            }
+            jobs.records["bin1"] = rec_b
+            jobs.save(rec_b)
+            seen_flags = []
+            real_open = os.open
+
+            def _spy_open(path, flags, *args, **kwargs):
+                seen_flags.append((str(path), flags))
+                return real_open(path, flags & ~0x8000, *args, **kwargs)
+
+            with mock.patch.object(os, "O_BINARY", 0x8000, create=True), \
+                 mock.patch("workbench.server.os.open", side_effect=_spy_open), \
+                 mock.patch("h3ref.control.os.open", side_effect=_spy_open):
+                r_pf = client.get("/api/jobs/bin1/prefill", headers=headers)
+                self.assertEqual(r_pf.status_code, 200)
+                control.write_control_file(out_bin, {"action": "pause", "operation_id": "op-bin1"})
+            self.assertTrue(any(p.endswith("request.json") and (fl & 0x8000) for p, fl in seen_flags), seen_flags)
+            self.assertTrue(any(".control." in p and (fl & 0x8000) for p, fl in seen_flags), seen_flags)
+
+
 if __name__ == "__main__":
     unittest.main()

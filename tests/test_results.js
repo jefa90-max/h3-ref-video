@@ -514,3 +514,109 @@ test("PR 1 legacy-UI compatibility adapter handles pausing/stopping/paused/stopp
   assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-compat/resume", payload: { operation_id: "op-sr", intent: "retrieve_only" } });
 });
 
+// Value: protects=workbench/static/results.js stopped stage rendering, errorless submission_unknown card notice, regular resume click without retrieve_only intent, and common.js body.detail fallback & empty-200 handling; fails_when=stopped status falls through to stageFinished, normal resume click sends intent=retrieve_only, errorless submission_unknown renders frameWaiting when stopped, or common.js throws SyntaxError on empty 200; why_new=existing PR 1 test_results.js only rendered paused/succeeded retrieve_only and errorless task_pending, leaving stopped stage, errorless submission_unknown, non-retrieve_only click payload, body.detail fallback, and empty-200 uncovered; seam=none; no_claim=real browser layout or CSS rendering (node:vm harness)
+test("PR 1 legacy-UI adapter handles stopped stage, errorless submission_unknown card, regular resume without intent, and common.js detail/empty-body responses", async () => {
+  const enMessages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+      value: "", hidden: false, disabled: false, open: false, scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      append(...children) { for (const c of children) { c.parent = this; this.children.push(c); } },
+      replaceChildren(...children) { for (const c of this.children) c.parent = null; this.children = []; this.append(...children); },
+      replaceChild(nextNode, oldNode) {
+        const idx = this.children.indexOf(oldNode);
+        if (idx >= 0) { nextNode.parent = this; this.children[idx] = nextNode; }
+      },
+      addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      removeAttribute(k) { delete this.attributes[k]; },
+      scrollIntoView() {},
+    };
+    nodes.push(node);
+    return node;
+  }
+  const ids = new Map();
+  const select = (id) => {
+    if (!ids.has(id)) ids.set(id, element("div"));
+    return ids.get(id);
+  };
+  select("results-page").dataset.jobId = "j-stop";
+  const posted = [];
+  const context = vm.createContext({
+    URL,
+    localStorage: { getItem: () => "en", setItem() {} },
+    window: { location: { href: "http://127.0.0.1:7860/jobs/j-stop" } },
+    document: {
+      documentElement: { lang: "en" },
+      title: "",
+      getElementById: select,
+      createElement: element,
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((n) => n.className.split(" ").includes(selector.slice(1))),
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch: async (url) => {
+      if (url === "/api/empty-ok") return { ok: true, status: 200, text: async () => "" };
+      if (url === "/api/detail-only") return {
+        ok: false, status: 400,
+        text: async () => JSON.stringify({ detail: "RFC9457 detail only", code: "job_not_active", fix: "Refresh" }),
+      };
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+    initializeVideoSegments() {}, renderVideoSegments() {}, renderResultTabs() {},
+    initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+  });
+  for (const script of ["common.js", "frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  const state = vm.runInContext("state", context);
+  state.messages = enMessages;
+  context.post = async (url, payload) => { posted.push({ url, payload }); return { ...state.selectedJob, status: "queued" }; };
+
+  // 1. common.js handles empty 200 without SyntaxError and falls back to body.detail when body.error is absent.
+  const emptyRes = await context.request("/api/empty-ok");
+  assert.deepEqual(JSON.parse(JSON.stringify(emptyRes)), {});
+  await assert.rejects(
+    () => context.request("/api/detail-only"),
+    (err) => err.status === 400 && err.message === "RFC9457 detail only" && err.code === "job_not_active" && err.fix === "Refresh"
+  );
+
+  // 2. Errorless submission_unknown frame card shows frameWaiting while stopping and frameSubmissionUnknown once stopped.
+  function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+  const unkFrame = { key: "s1-1", segment: 1, shot: 1, prompt: "p", error: null, task_pending: false, submission_unknown: true, references_editable: false, references: [], url: null };
+  const stoppingCard = context.createStoryboardCard(unkFrame, { id: "j-stop", status: "stopping", demo: false }, false);
+  assert.ok(descendants(stoppingCard).some((n) => n.textContent === enMessages.frameWaiting));
+  assert.equal(descendants(stoppingCard).some((n) => n.textContent === enMessages.frameSubmissionUnknown), false);
+
+  const stoppedUnkCard = context.createStoryboardCard(unkFrame, { id: "j-stop", status: "stopped", demo: false }, false);
+  assert.ok(descendants(stoppedUnkCard).some((n) => n.textContent === enMessages.frameSubmissionUnknown));
+  assert.equal(descendants(stoppedUnkCard).some((n) => n.textContent === enMessages.frameWaiting), false);
+
+  // 3. Stopped job renders stageStopped + status_stopped and regular Resume click sends operation_id WITHOUT intent.
+  const stoppedNormal = {
+    id: "j-stop", kind: "one", status: "stopped", demo: false, operation: "pipeline", operation_id: "op-st1",
+    created_at: 1, output_dir: "/tmp/s1", logs: "", report: "", artifacts: [], progress: { frames: 0, clips: 0 },
+    can_resume_video: true, recovery_action: "resume_pipeline",
+  };
+  state.selectedJob = stoppedNormal;
+  context.renderJob(stoppedNormal);
+  assert.equal(select("job-status").textContent, enMessages.status_stopped);
+  assert.equal(select("stage-title").textContent, enMessages.stageStopped);
+  assert.equal(select("stage-hint").textContent, enMessages.stageStoppedHint);
+  assert.equal(select("resume-job").hidden, false);
+  assert.equal(select("resume-job").disabled, false);
+  assert.equal(select("resume-job").textContent, enMessages.resumeJob);
+  await select("resume-job").events.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted.at(-1))), { url: "/api/jobs/j-stop/resume", payload: { operation_id: "op-st1" } });
+
+  // 4. Stopped job with can_resume_video===false and recovery_action==="jump_blocker" keeps #resume-job disabled with blocked hint.
+  const stoppedBlocked = { ...stoppedNormal, can_resume_video: false, recovery_action: "jump_blocker" };
+  state.selectedJob = stoppedBlocked;
+  context.renderJob(stoppedBlocked);
+  assert.equal(select("resume-job").disabled, true);
+  assert.equal(select("resume-hint").textContent, enMessages.resumeBlockedHint);
+});
+
+
