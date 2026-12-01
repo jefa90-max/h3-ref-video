@@ -1634,7 +1634,7 @@ def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False)
         staged_file = control.safe_staged_state_path(job_dir, revision)
         if staged_file is None:
             return pending_path
-        staged, staged_bad = control.safe_read_json(staged_file, require_dict=True)
+        staged, staged_bad = control.safe_read_state_json(staged_file, require_dict=True)
         if staged_bad:
             return pending_path
         if staged is not None:

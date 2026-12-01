@@ -13,7 +13,10 @@ from .jobs import write_json
 
 
 def read_json(path, default):
-    parsed, bad = control.safe_read_json(path, require_dict=False)
+    if Path(path).name == "state.json":
+        parsed, bad = control.safe_read_state_json(path, require_dict=False)
+    else:
+        parsed, bad = control.safe_read_json(path, require_dict=False)
     if bad:
         raise OSError(f"Unreadable JSON file: {path}")
     if parsed is None:

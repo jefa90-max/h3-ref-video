@@ -1351,24 +1351,8 @@ def create_app(storage=None, env_path=None):
         lang = language()
         with jobs.lock:
             record = dict(jobs.find(identifier))
-        req_path = control.safe_inputs_child(record["output_dir"], "request.json")
-        if req_path is None:
-            return job_problem(
-                "job_prefill_corrupt",
-                message("job_prefill_corrupt", lang, detail="unsafe request.json path"),
-                400,
-                fix=message("job_prefill_fix", lang),
-                context={"job_id": identifier, "file": "inputs/request.json"},
-                recovery={"action": "ask_human", "side_effects": "none"},
-            )
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
         try:
-            fd = os.open(str(req_path), flags)
+            fd = control.open_safe_inputs_file(record["output_dir"], "request.json")
         except FileNotFoundError:
             return job_problem(
                 "job_prefill_missing",

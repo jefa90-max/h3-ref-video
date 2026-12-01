@@ -6,6 +6,7 @@ leftover control.json files so CLI usage is never trapped at exit 75.
 """
 from contextlib import contextmanager
 import contextvars
+import errno
 import json
 import os
 import re
@@ -145,6 +146,30 @@ def is_reparse_or_symlink(path: Path | str) -> bool:
     return False
 
 
+def _normalize_platform_root_alias(path: Path) -> Path:
+    """Map macOS top-level OS aliases (/var, /tmp, /etc -> /private/...) without resolving user symlinks."""
+    raw = os.path.normpath(os.path.abspath(os.fspath(path)))
+    if sys.platform == "darwin":
+        for alias in ("/var", "/tmp", "/etc"):
+            if raw == alias or raw.startswith(alias + "/"):
+                return Path("/private" + raw)
+    return Path(raw)
+
+
+def _has_symlink_ancestor(path: Path) -> bool:
+    """Return True if path or any ancestor directory component is a symlink or NTFS junction."""
+    norm = _normalize_platform_root_alias(path)
+    parts = norm.parts
+    if not parts:
+        return False
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
 def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     """Open <job_dir>/inputs/worker.lock safely on POSIX without following symlinks or blocking on FIFOs.
 
@@ -152,6 +177,8 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     or OSError when any parent/leaf is a symlink/junction, escapes job_dir/inputs, or is non-regular.
     """
     root = Path(job_dir)
+    if _has_symlink_ancestor(root):
+        raise OSError(f"Refusing symlinked lock ancestor: {root}")
     inputs_dir = root / "inputs"
     if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
@@ -186,7 +213,21 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
-SAFE_JSON_MAX_BYTES = 10 * 1024 * 1024
+_DEFAULT_SAFE_JSON_MAX_BYTES = 10 * 1024 * 1024
+SAFE_JSON_MAX_BYTES = _DEFAULT_SAFE_JSON_MAX_BYTES
+SAFE_STATE_JSON_MAX_BYTES = 64 * 1024 * 1024
+
+
+def effective_state_json_max_bytes() -> int:
+    """Return the read budget for state.json (64 MiB default; honors explicit SAFE_JSON_MAX_BYTES overrides)."""
+    if SAFE_JSON_MAX_BYTES != _DEFAULT_SAFE_JSON_MAX_BYTES:
+        return SAFE_JSON_MAX_BYTES
+    return SAFE_STATE_JSON_MAX_BYTES
+
+
+def safe_read_state_json(path: Path | str, *, require_dict: bool = True):
+    """Safely read a job state.json file using effective_state_json_max_bytes()."""
+    return safe_read_json(path, max_bytes=effective_state_json_max_bytes(), require_dict=require_dict)
 
 
 def safe_read_json(
@@ -274,7 +315,7 @@ def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
         return None
     root = Path(out_dir)
-    if is_reparse_or_symlink(root):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
         return None
     try:
         root_resolved = root.resolve()
@@ -335,11 +376,11 @@ def atomic_write_json_safe(path: Path | str, value) -> None:
 
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
     """Resolve a direct child of <out_dir>/inputs without traversal, symlinks, or NTFS junctions."""
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
         return None
     root = Path(out_dir)
     inputs_dir = root / "inputs"
-    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         return None
     try:
         root_resolved = root.resolve()
@@ -355,6 +396,72 @@ def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
     except OSError:
         return None
     return resolved
+
+
+def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
+    """Open <out_dir>/inputs/<name> read-only by traversing every directory component with O_NOFOLLOW.
+
+    Raises FileNotFoundError if any component or leaf does not exist,
+    or PermissionError / OSError if any ancestor, inputs/, or leaf is a symlink/junction/non-directory.
+    """
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+        raise PermissionError("unsafe inputs filename")
+    root = Path(out_dir)
+    if (
+        os.name != "nt"
+        and os.open in getattr(os, "supports_dir_fd", set())
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+    ):
+        norm = _normalize_platform_root_alias(root)
+        parts = norm.parts
+        if not parts:
+            raise PermissionError("unsafe output_dir")
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            for part in (*parts[1:], "inputs"):
+                try:
+                    nxt = os.open(part, dir_flags, dir_fd=dfd)
+                except FileNotFoundError:
+                    raise
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise PermissionError(f"unsafe symlinked path component: {part}") from exc
+                    raise
+                os.close(dfd)
+                dfd = nxt
+            try:
+                return os.open(name, file_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"unsafe symlinked leaf: {name}") from exc
+                raise
+        finally:
+            if dfd >= 0:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+    req_path = safe_inputs_child(root, name)
+    if req_path is None:
+        raise PermissionError("unsafe inputs path")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    return os.open(str(req_path), flags)
 
 
 def safe_staged_dir(out_dir: Path | str, revision) -> Path | None:

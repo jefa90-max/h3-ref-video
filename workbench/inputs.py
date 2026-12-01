@@ -185,9 +185,8 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
                             break
                 state_cand = None if has_rel_symlink else control.safe_output_child(out_cand, "state.json")
                 if state_cand is not None:
-                    raw_state, _ = control.safe_read_json(
+                    raw_state, _ = control.safe_read_state_json(
                         state_cand,
-                        max_bytes=control.SAFE_JSON_MAX_BYTES,
                         require_dict=True,
                     )
                     raw_frames = raw_state.get("frames") if isinstance(raw_state, dict) else None
