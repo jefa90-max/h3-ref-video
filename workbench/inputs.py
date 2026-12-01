@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import os
 import tempfile
 from pathlib import Path
 
@@ -167,9 +168,22 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
         if job["frames"] != "none":
             saved_frames = {}
             if job["output_dir"]:
-                out_cand = Path(job["output_dir"]).expanduser()
-                out_cand = (out_cand if out_cand.is_absolute() else root / out_cand).resolve()
-                state_cand = control.safe_output_child(out_cand, "state.json")
+                out_base = Path(os.path.normpath(str(root)))
+                raw_out = Path(job["output_dir"]).expanduser()
+                out_cand = Path(os.path.normpath(str(raw_out if raw_out.is_absolute() else (out_base / raw_out))))
+                has_rel_symlink = False
+                if not raw_out.is_absolute():
+                    try:
+                        rel_parts = out_cand.relative_to(out_base).parts
+                    except ValueError:
+                        rel_parts = ()
+                    cur = out_base
+                    for part in rel_parts:
+                        cur = cur / part
+                        if control.is_reparse_or_symlink(cur):
+                            has_rel_symlink = True
+                            break
+                state_cand = None if has_rel_symlink else control.safe_output_child(out_cand, "state.json")
                 if state_cand is not None:
                     raw_state, _ = control.safe_read_json(
                         state_cand,
