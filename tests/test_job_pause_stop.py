@@ -9413,7 +9413,7 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
             self.assertTrue((out / "inputs" / "segment-edit.json").exists())
 
             # Direct prepare_rewrite_prompts batch size cap check must also fail before unlinking segment-edit.json.
-            with mock.patch.object(seg_mod, "_PROMPT_REWRITE_JSON_MAX_BYTES", 64):
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 64):
                 with self.assertRaises(inputs_mod.InputError):
                     seg_mod.prepare_rewrite_prompts(req, scope="all")
             self.assertFalse((out / "inputs" / "prompt-rewrite.json").exists())
