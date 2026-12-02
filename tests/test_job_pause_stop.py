@@ -10935,5 +10935,280 @@ class ShipPass1ReviewFixesRegressionsTest(unittest.TestCase):
             self.assertTrue(log_path.exists())
 
 
+class ShipPass2StateSeededAndMissingStateRegressionsTest(unittest.TestCase):
+    """Regressions for Pass 2 security & red-team missing-state fail-closed fixes."""
+
+    # Value: protects=state_seeded marker on Jobs.create()/Jobs.restart() so crashing in queued+pid=None with missing state.json fails closed without exposing state_seeded in public snapshots/summaries; fails_when=require_state_file relaxes queued+pid=None records created/restarted with seeded state.json and permits unforced delete or paid re-submission; why_new=prior startup test only checked legacy queued records without state_seeded, never create()/restart() queued crash windows; seam=none; no_claim=live OS SIGKILL timing (unit test simulating crash before Popen pid persist)
+    def test_resumed_and_created_live_jobs_crashing_while_queued_with_missing_state_fail_closed(self):
+        from PIL import Image
+        from workbench import jobs as jobs_mod
+        from workbench.i18n import InputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            ref_img = root / "ref.png"
+            Image.new("RGB", (16, 16), "#335577").save(ref_img)
+
+            # 1. Newly created live job has state_seeded=True internally (omitted from snapshot/summaries).
+            out_created = root / "created-queued"
+            with mock.patch("workbench.jobs.preflight"), mock.patch.object(runner, "launch"):
+                snap_c = runner.create(
+                    {
+                        "kind": "one", "demo": False, "prompt": "walk", "output_dir": str(out_created),
+                        "seconds": 5, "aspect": "9:16", "images": [str(ref_img)],
+                    },
+                    {"RUNNINGHUB_API_KEY": "fake-rh"},
+                    "en",
+                )
+            cid = snap_c["id"]
+            self.assertTrue(runner.records[cid].get("state_seeded"))
+            self.assertNotIn("state_seeded", snap_c)
+            self.assertNotIn("state_seeded", runner.summaries()[0])
+
+            # Crash while status='queued', pid=None after state.json disappears -> fails closed.
+            (out_created / "state.json").unlink()
+            with mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False):
+                restarted = jobs_mod.Jobs(root, storage)
+            self.addCleanup(restarted.close)
+            self.assertTrue(restarted.records[cid]["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                restarted.delete(cid)
+
+            # 2. Resumed live job (legacy record without state_seeded) sets state_seeded=True on restart().
+            out_res = root / "resumed-queued"
+            (out_res / "inputs").mkdir(parents=True)
+            (out_res / "inputs" / "prompt.txt").write_text("walk", encoding="utf-8")
+            (out_res / "inputs" / "request.json").write_text(
+                json.dumps({
+                    "kind": "one", "demo": False, "prompt": "walk", "output_dir": str(out_res),
+                    "seconds": 5, "aspect": "9:16", "images": [str(ref_img)], "lang": "en",
+                }),
+                encoding="utf-8",
+            )
+            (out_res / "state.json").write_text(json.dumps({"task": "t-paid-1", "provider": "runninghub"}), encoding="utf-8")
+            rec_r = {
+                "id": "resq1", "kind": "one", "demo": False, "output_dir": str(out_res),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-rq1",
+                "has_unsettled_tasks": True, "state_unreadable": False,
+            }
+            restarted.records["resq1"] = rec_r
+            restarted.save(rec_r)
+            with mock.patch("workbench.jobs.preflight"), mock.patch.object(restarted, "launch"):
+                restarted.resume("resq1", {"RUNNINGHUB_API_KEY": "fake-rh"})
+            self.assertEqual(restarted.records["resq1"]["status"], "queued")
+            self.assertIsNone(restarted.records["resq1"].get("pid"))
+            self.assertTrue(restarted.records["resq1"].get("state_seeded"))
+
+            # Crash during queued/pid=None window after state.json disappears -> fails closed.
+            (out_res / "state.json").unlink()
+            with mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False):
+                restarted2 = jobs_mod.Jobs(root, storage)
+            self.addCleanup(restarted2.close)
+            self.assertTrue(restarted2.records["resq1"]["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                restarted2.delete("resq1")
+            with self.assertRaises(InputError):
+                restarted2.resume("resq1", {"RUNNINGHUB_API_KEY": "fake-rh"})
+
+    # Value: protects=runtime settlement paths (_finalize_run_locked, unverified orphan-stop in _snapshot, live film pipeline zero-exit) failing closed when state.json vanishes mid-run; fails_when=runtime settlement calls _persist_settled_summary_fields(require_state_file=False) or film zero-exit accepts st_doc is None and marks state_unreadable=False; why_new=prior tests only tested Jobs.__init__ startup crash recovery, never live worker exit or unverified orphan-stop settlement with vanished state.json; seam=none; no_claim=live OS process signals (unit test driving _finalize_run_locked, _snapshot, and _sync_completed_outputs_on_zero_exit)
+    def test_runtime_settlement_and_unverified_orphan_stop_fail_closed_when_state_missing(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+
+            # 1. _finalize_run_locked with live child + missing state.json fails closed.
+            out_fin = root / "fin-missing"
+            (out_fin / "inputs").mkdir(parents=True)
+            req_fin = {"kind": "one", "demo": False, "output_dir": str(out_fin), "lang": "en", "operation": "pipeline"}
+            (out_fin / "inputs" / "request.json").write_text(json.dumps(req_fin), encoding="utf-8")
+            rec_fin = {
+                "id": "finmiss1", "kind": "one", "demo": False, "output_dir": str(out_fin),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "failed", "error": "boom",
+                "lang": "en", "operation": "pipeline", "operation_id": "op-fm1", "state_seeded": True,
+            }
+            runner.records["finmiss1"] = rec_fin
+            runner.save(rec_fin)
+            rs = jobs_mod.RunState("op-fm1")
+            fake_child = mock.MagicMock()
+            with runner.lock:
+                runner._finalize_run_locked("finmiss1", rec_fin, req_fin, rs, fake_child, False)
+            self.assertTrue(runner.records["finmiss1"]["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                runner.delete("finmiss1")
+
+            # 2. Unverified orphan-stop settlement in _snapshot with missing state.json fails closed.
+            out_orph = root / "orph-missing"
+            (out_orph / "inputs").mkdir(parents=True)
+            (out_orph / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": False, "output_dir": str(out_orph), "lang": "en"}),
+                encoding="utf-8",
+            )
+            rec_orph = {
+                "id": "orphmiss1", "kind": "one", "demo": False, "output_dir": str(out_orph),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "interrupted", "stop_requested": True,
+                "error": None, "lang": "en", "operation": "pipeline", "operation_id": "op-om1",
+            }
+            runner.records["orphmiss1"] = rec_orph
+            runner.save(rec_orph)
+            with mock.patch.object(runner, "_record_owns_live_process", return_value=(False, None)):
+                snap_orph = runner.snapshot("orphmiss1", include_logs=False)
+            self.assertEqual(snap_orph["status"], "stopped")
+            self.assertTrue(snap_orph["state_unreadable"])
+            self.assertTrue(runner.records["orphmiss1"]["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                runner.delete("orphmiss1")
+
+            # 3. Live film pipeline zero-exit rejects missing state.json instead of marking succeeded.
+            out_film = root / "film-zero-missing"
+            (out_film / "inputs").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            req_film = {
+                "kind": "film", "demo": False, "output_dir": str(out_film), "lang": "en",
+                "operation": "pipeline", "frames": "none", "film": script,
+            }
+            (out_film / "inputs" / "request.json").write_text(json.dumps(req_film), encoding="utf-8")
+            (out_film / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            rec_film = {
+                "id": "filmzm1", "kind": "film", "demo": False, "output_dir": str(out_film),
+                "status": "running", "error": None, "lang": "en", "operation": "pipeline", "operation_id": "op-fzm1",
+            }
+            with self.assertRaises(OSError) as zero_err:
+                runner._sync_completed_outputs_on_zero_exit(req_film, rec_film, "en")
+            self.assertIn("state.json", str(zero_err.exception))
+
+    # Value: protects=_missing_expected_state_file checking frame-edit.json, segment-edit.json, and segment-<rev>/state.json during crash recovery even when has_unsettled_tasks was popped/overwritten, plus segments.prepare_regeneration seeding staged state.json; fails_when=require_state_file=True crash recovery ignores missing operation files because record['has_unsettled_tasks'] is False; why_new=prior tests always kept has_unsettled_tasks=True in memory instead of running Jobs.__init__ crash recovery which pops has_unsettled_tasks first; seam=none; no_claim=live worker crash timing (unit test driving Jobs.__init__ and segments.prepare_regeneration)
+    def test_crashed_running_frame_and_segment_ops_fail_closed_when_pending_state_missing(self):
+        from workbench import jobs as jobs_mod
+        from workbench import segments as seg_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+
+            # (a) Crashed running operation='frame' with intact settled root state.json and missing inputs/frame-edit.json.
+            out_f = root / "op-frame-miss"
+            (out_f / "inputs").mkdir(parents=True)
+            (out_f / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (storage / "jobs" / "opfm1.json").write_text(
+                json.dumps({
+                    "id": "opfm1", "kind": "film", "demo": False, "output_dir": str(out_f),
+                    "status": "running", "pid": 999997, "operation": "frame", "operation_id": "op-f1",
+                }),
+                encoding="utf-8",
+            )
+
+            # (b) Crashed running operation='segment' with unapplied segment-edit.json and missing staged state.json.
+            out_s = root / "op-seg-miss"
+            (out_s / "inputs").mkdir(parents=True)
+            (out_s / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_s / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "revdead123", "applied": False}),
+                encoding="utf-8",
+            )
+            (storage / "jobs" / "opsm1.json").write_text(
+                json.dumps({
+                    "id": "opsm1", "kind": "film", "demo": False, "output_dir": str(out_s),
+                    "status": "running", "pid": 999996, "operation": "segment", "operation_id": "op-s1",
+                }),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False):
+                runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+
+            for jid in ("opfm1", "opsm1"):
+                self.assertTrue(runner.records[jid]["state_unreadable"], jid)
+                with self.assertRaises(jobs_mod.DeleteBlockedError):
+                    runner.delete(jid)
+
+            # (c) segments.prepare_regeneration() seeds inputs/segment-<rev>/state.json synchronously.
+            out_prep = root / "prep-seeded"
+            (out_prep / "inputs").mkdir(parents=True)
+            (out_prep / "clips").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (out_prep / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_prep / "clips" / "seg1.mp4").write_bytes(b"MP4")
+            (out_prep / "state.json").write_text(
+                json.dumps({"frames": {}, "segs": {"0": {"zh": "walk", "file": str(out_prep / "clips" / "seg1.mp4"), "cny": 0.1}}}),
+                encoding="utf-8",
+            )
+            req_prep = {"kind": "film", "demo": False, "frames": "none", "output_dir": str(out_prep), "film": script, "lang": "en"}
+            (out_prep / "inputs" / "request.json").write_text(json.dumps(req_prep), encoding="utf-8")
+            view0 = seg_mod.view(
+                req_prep,
+                [{"name": "clips/seg1.mp4", "path": "clips/seg1.mp4", "url": "/clips/seg1.mp4", "kind": "video"}],
+                editable=True,
+            )
+            rev = seg_mod.prepare_regeneration(
+                req_prep,
+                1,
+                view0[0]["version"],
+                prompt="walk forward",
+                prompt_format="source",
+                prompt_version=view0[0]["prompt_version"],
+            )
+            staged_st = out_prep / "inputs" / f"segment-{rev}" / "state.json"
+            self.assertTrue(staged_st.is_file())
+            self.assertEqual(json.loads(staged_st.read_text(encoding="utf-8")), {"frames": {}, "segs": {}})
+
+    # Value: protects=_snapshot() and _compute_disk_summary() legacy_untracked check for interrupted live orphans with missing state.json while output_dir exists; fails_when=interrupted live orphan missing tracking keys shows state_unreadable=False in snapshot()/summaries() and allows resume() to launch duplicate paid work; why_new=prior tests only checked missing output_dir or delete(), never existing output_dir without state.json on interrupted orphan records missing tracking keys; seam=none; no_claim=live OS process liveness (unit test mocking _posix_group_alive)
+    def test_interrupted_live_orphan_with_missing_state_blocks_resume_after_exit(self):
+        from workbench import jobs as jobs_mod
+        from workbench.i18n import InputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "live-orphan-missing"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "prompt.txt").write_text("walk", encoding="utf-8")
+            (out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": False, "prompt": "walk", "output_dir": str(out), "lang": "en"}),
+                encoding="utf-8",
+            )
+            (storage / "jobs" / "orphlive1.json").write_text(
+                json.dumps({
+                    "id": "orphlive1", "kind": "one", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-12-02T00:00:00+0000",
+                    "status": "running", "pid": 999995, "operation": "pipeline", "operation_id": "op-ol1", "lang": "en",
+                }),
+                encoding="utf-8",
+            )
+
+            # Startup while orphan is still alive persists status='interrupted' without tracking flags.
+            with mock.patch.object(jobs_mod, "_posix_group_alive", return_value=True), \
+                 mock.patch.object(jobs_mod, "process_alive", return_value=True):
+                runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            self.assertEqual(runner.records["orphlive1"]["status"], "interrupted")
+            self.assertNotIn("has_unsettled_tasks", runner.records["orphlive1"])
+
+            # After orphan exits with state.json still missing, snapshot(), summaries(), delete(), and resume() all fail closed.
+            with mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "process_alive", return_value=False):
+                snap = runner.snapshot("orphlive1", include_logs=False)
+                sums = runner.summaries()
+                self.assertTrue(snap["state_unreadable"])
+                self.assertTrue(sums[0]["state_unreadable"])
+                with self.assertRaises(jobs_mod.DeleteBlockedError):
+                    runner.delete("orphlive1")
+                with self.assertRaises(InputError):
+                    runner.resume("orphlive1", {"RUNNINGHUB_API_KEY": "fake-rh"})
+
+
 if __name__ == "__main__":
     unittest.main()
