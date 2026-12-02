@@ -39,9 +39,10 @@ NON_RETRYABLE_STATUSES = {400, 401, 402, 403, 404, 405, 413, 422, 429}
 TERMINAL_POLL_CODES = {401, 403, 404, 807}
 
 
-def _post(path: str, body: dict, timeout: float = 60) -> dict:
+def _post(path: str, body: dict, timeout: float = 60, *, should_pause=None) -> dict:
     key = config.rh_key()
-    out = http.request(config.RH_BASE + path, key, {"apiKey": key, **body}, timeout=timeout, tries=1 if path.endswith("/create") else 3)
+    req_kw = {"should_pause": should_pause} if should_pause is not None else {}
+    out = http.request(config.RH_BASE + path, key, {"apiKey": key, **body}, timeout=timeout, tries=1 if path.endswith("/create") else 3, **req_kw)
     if not isinstance(out, dict):
         raise RuntimeError("RunningHub returned non-object response: " + json.dumps(out, ensure_ascii=False).replace(key, "[key]")[:200])
     if isinstance(out.get("data"), dict):        # connection urls carry temporary credentials
@@ -96,8 +97,13 @@ def estimate_cny(seconds: float) -> float:
 
 
 def submit(g: dict) -> str:
+    workflow_json = json.dumps(g, ensure_ascii=False)
+    checker = control.active_pause_checker()
+    if checker is not None:
+        control.check_pause(should_pause=checker)
+    post_kw = {"should_pause": checker} if checker is not None else {}
     try:
-        out = _post("/task/openapi/create", {"workflowId": config.RH_WORKFLOW_ID, "workflow": json.dumps(g, ensure_ascii=False), "addMetadata": False})
+        out = _post("/task/openapi/create", {"workflowId": config.RH_WORKFLOW_ID, "workflow": workflow_json, "addMetadata": False}, **post_kw)
     except http.HTTPResponseError as exc:
         if exc.status_code in NON_RETRYABLE_STATUSES:
             raise SubmissionRejected(message("submission_rejected", reason=str(exc))) from exc
@@ -125,12 +131,12 @@ def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None
             record_submission(True)
         try:
             control.check_pause(should_pause=checker)
+            with control.admission_scope(checker):
+                return submit(g)
         except control.JobPaused:
             if record_submission:
                 record_submission(False)
             raise
-        try:
-            return submit(g)
         except QueueFull as exc:
             if record_submission:
                 record_submission(False)

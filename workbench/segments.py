@@ -748,7 +748,11 @@ def assembly_status(request, context=None):
     versions = [file_version(path, out, context) for path in paths]
     version = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
     ready = bool(paths) and all(versions)
-    saved, asm_bad = _read_json_safe(out / 'inputs' / 'assembly.json', {})
+    asm_path = control.safe_inputs_child(out, 'assembly.json')
+    if asm_path is None:
+        saved, asm_bad = {}, True
+    else:
+        saved, asm_bad = _read_json_safe(asm_path, {})
     if asm_bad:
         context['state_unreadable'] = True
     final = out / 'film.mp4'

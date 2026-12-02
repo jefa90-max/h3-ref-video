@@ -216,9 +216,11 @@ def _validate_json_payload_size(
     payload: dict,
     *,
     field: str,
-    max_bytes: int = control.SAFE_JSON_MAX_BYTES,
+    max_bytes: int | None = None,
 ) -> bytes:
     """Ensure a persisted JSON object does not exceed its reader byte budget."""
+    if max_bytes is None:
+        max_bytes = control.SAFE_JSON_MAX_BYTES
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     if len(encoded) > max_bytes:
         raise InputError(
@@ -232,9 +234,10 @@ def _validate_json_payload_size(
     return encoded
 
 
-def _validate_request_json_size(request: dict) -> None:
-    """Ensure persisted inputs/request.json stays within SAFE_JSON_MAX_BYTES and projected state.json within SAFE_STATE_JSON_MAX_BYTES."""
-    encoded = _validate_json_payload_size(request, field="request", max_bytes=control.SAFE_JSON_MAX_BYTES)
+def _validate_request_json_size(request: dict, *, reserve_headroom: bool = False) -> None:
+    """Ensure persisted inputs/request.json and projected state/demo-frames stay within reader byte budgets."""
+    req_cap = _edit_json_max_bytes() if reserve_headroom else control.SAFE_JSON_MAX_BYTES
+    encoded = _validate_json_payload_size(request, field="request", max_bytes=req_cap)
     if request.get("kind") == "film" and isinstance(request.get("film"), dict):
         film_doc = request["film"]
         shots = film_doc.get("shots") if isinstance(film_doc.get("shots"), list) else []
@@ -274,6 +277,20 @@ def _validate_request_json_size(request: dict) -> None:
                     low=0,
                     high=state_cap,
                 )
+            if request.get("demo"):
+                # Demo storyboard persists frames into inputs/demo-frames.json, read under SAFE_JSON_MAX_BYTES (10 MiB).
+                # Each shot prompt embeds shared look/cast descriptions plus shot text and boilerplate.
+                projected_demo_frames_bytes = num_shots * (shared_bytes + 2048) + shots_bytes + 4096
+                demo_cap = _edit_json_max_bytes()
+                if projected_demo_frames_bytes > demo_cap:
+                    raise InputError(
+                        "invalid",
+                        field="request",
+                        value=str(projected_demo_frames_bytes),
+                        reason="number",
+                        low=0,
+                        high=demo_cap,
+                    )
 
 
 def write_json(path, value):
@@ -321,6 +338,42 @@ def process_alive(pid):
     return True
 
 
+def _linux_pgid_only_zombies(pgid: int, *, proc_root: Path | None = None) -> bool:
+    """Return True on Linux when every process in process group `pgid` is a zombie/dead entry."""
+    root = Path("/proc") if proc_root is None else proc_root
+    if proc_root is None and (not sys.platform.startswith("linux") or not root.is_dir()):
+        return False
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return False
+    found_member = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        try:
+            entry_pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if entry_pgrp == pgid:
+            found_member = True
+            if fields[0] not in ("Z", "X"):
+                return False
+    return found_member
+
+
 def _posix_group_alive(pid):
     if os.name == "nt":
         return False
@@ -339,6 +392,8 @@ def _posix_group_alive(pid):
         return False
     except PermissionError:
         return True
+    if _linux_pgid_only_zombies(pid):
+        return False
     return True
 
 
@@ -633,6 +688,8 @@ def stop_posix_group(child):
         deadline = time.monotonic() + 5
         while True:
             os.killpg(pid, 0)
+            if _linux_pgid_only_zombies(pid):
+                return
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Task process group={pid} has not exited")
             time.sleep(0.01)
@@ -948,13 +1005,16 @@ class Jobs:
         (storage / "jobs").mkdir(parents=True, exist_ok=True)
         pending_orphan_stops = []
         for path in sorted((storage / "jobs").glob("*.json")):
-            try:
-                record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            record, bad_record = _safe_read_json_dict(path)
+            if bad_record or record is None:
                 continue
-            if not isinstance(record, dict) or "id" not in record or "status" not in record:
+            if "id" not in record or "status" not in record:
                 continue
             if not isinstance(record["id"], str) or not JOB_ID_RE.fullmatch(record["id"]):
+                continue
+            if record["id"] != path.stem:
+                continue
+            if record.get("output_dir") is not None and not isinstance(record.get("output_dir"), str):
                 continue
             dirty = False
             if record["status"] in ACTIVE_STATUSES:
@@ -986,7 +1046,7 @@ class Jobs:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                     if out_dir:
                         self._restore_drain_operation_if_needed(out_dir, record)
-                    self._persist_settled_summary_fields(record)
+                    self._persist_settled_summary_fields(record, require_state_file=True)
                 elif record["status"] == "stopping":
                     if os.name == "nt":
                         verified_stop = bool(pid_id and _pid_identity_matches(pid, pid_id))
@@ -1056,7 +1116,10 @@ class Jobs:
                         self._persist_settled_summary_fields(record)
                         dirty = True
             if dirty:
-                write_json(path, record)
+                try:
+                    write_json(path, record)
+                except OSError:
+                    pass
             self.records[record["id"]] = record
             self._record_generation[record["id"]] = 1
         for jid, op_id, pid, pid_id, out_dir, rs in pending_orphan_stops:
@@ -1101,7 +1164,7 @@ class Jobs:
                     cur.update(status="stopped", error=None)
                     if out_dir:
                         self._restore_drain_operation_if_needed(out_dir, cur)
-                self._persist_settled_summary_fields(cur)
+                self._persist_settled_summary_fields(cur, require_state_file=True)
                 try:
                     self.save(cur)
                 except OSError:
@@ -1186,7 +1249,7 @@ class Jobs:
             jobs_base.mkdir(parents=True, exist_ok=True)
         jobs_dir = jobs_base.resolve()
         raw_path = jobs_base / f"{identifier}.log"
-        if raw_path.is_symlink() or raw_path.is_dir():
+        if control.is_reparse_or_symlink(raw_path) or raw_path.is_dir():
             raise JobLogUnsafeError()
         try:
             resolved = raw_path.resolve()
@@ -1216,7 +1279,7 @@ class Jobs:
         except IsADirectoryError as exc:
             raise JobLogUnsafeError() from exc
         except PermissionError as exc:
-            if raw_path.is_dir() or raw_path.is_symlink():
+            if raw_path.is_dir() or control.is_reparse_or_symlink(raw_path):
                 raise JobLogUnsafeError() from exc
             raise
         except OSError as exc:
@@ -1446,16 +1509,24 @@ class Jobs:
             if control.is_reparse_or_symlink(folder_path):
                 context["state_unreadable"] = True
                 continue
-            if not folder_path.is_dir():
+            try:
+                fst = os.stat(folder_path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                context["state_unreadable"] = True
+                continue
+            if not stat.S_ISDIR(fst.st_mode):
                 continue
             try:
                 if folder_path.resolve() != out_resolved / folder:
                     context["state_unreadable"] = True
                     continue
+                entries = sorted(folder_path.iterdir())
             except OSError:
                 context["state_unreadable"] = True
                 continue
-            for p in sorted(folder_path.glob("*")):
+            for p in entries:
                 if p.name.startswith("."):
                     continue
                 if control.is_reparse_or_symlink(p):
@@ -1494,11 +1565,13 @@ class Jobs:
             source = segments.visible_file(out, path.relative_to(out).as_posix(), context)
             if not source or path.suffix.lower() not in ARTIFACT_TYPES:
                 continue
+            token = segments.file_version(source, out, context)
+            if not token:
+                continue
             name = path.relative_to(out).as_posix()
-            st = source.stat()
             result.append({"name": name, "path": str(path), "kind": ARTIFACT_TYPES[path.suffix.lower()],
                            "role": "final" if name in ("film.mp4", "clip.mp4") else None,
-                           "url": f"/api/jobs/{record['id']}/files/{quote(name)}?v={st.st_mtime_ns}:{st.st_size}"})
+                           "url": f"/api/jobs/{record['id']}/files/{quote(name)}?v={token}"})
         return result
 
     def snapshot(self, identifier, full=True, include_logs=True):
@@ -2155,16 +2228,25 @@ class Jobs:
             if context.get("state_unreadable"):
                 json_corrupt = True
                 result["state_unreadable"] = True
-            if json_corrupt or result.get("state_unreadable"):
+            is_unreadable = bool(json_corrupt or result.get("state_unreadable"))
+            if is_unreadable:
                 result["can_resume_video"] = False
+                result["can_resume_frames"] = False
+                result["can_resume_pipeline"] = False
                 result["can_continue"] = False
                 result["review_needed"] = False
+                for frame in result["storyboard"]:
+                    frame["editable"] = False
+                    if "references_editable" in frame:
+                        frame["references_editable"] = False
+                for card in result["segments"]:
+                    card["editable"] = False
             has_locked_segment = any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
                 for card in result["segments"]
             )
-            result["can_assemble"] = editable and result["assembly"]["ready"] and not has_locked_segment
-            result["can_rewrite_prompts"] = bool(editable and not has_locked_segment)
+            result["can_assemble"] = (not is_unreadable) and editable and result["assembly"]["ready"] and not has_locked_segment
+            result["can_rewrite_prompts"] = bool((not is_unreadable) and editable and not has_locked_segment)
             result["missing_h3_count"] = sum(1 for card in result["segments"] if card.get("h3_missing"))
         result["active_tasks"] = self._build_active_tasks(record, result, saved, context)
         recovery_action, blocking_target = self._compute_recovery_action(record, result, saved, context, active_frame)
@@ -2308,7 +2390,12 @@ class Jobs:
                 not record.get("demo")
                 and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
             )
-            state_unreadable = bool(record.get("state_unreadable", False) or dir_bad or missing_flags)
+            state_unreadable = bool(
+                record.get("state_unreadable", False)
+                or dir_bad
+                or missing_flags
+                or (not record.get("demo") and has_unsettled)
+            )
 
         base.update(
             title=title,
@@ -2701,7 +2788,7 @@ class Jobs:
             if output.exists() and (not output.is_dir() or any(output.iterdir())):
                 raise InputError("output", path=str(output))
             request.update(output_dir=str(output), lang=lang)
-            _validate_request_json_size(request)
+            _validate_request_json_size(request, reserve_headroom=True)
             output.mkdir(parents=True, exist_ok=True)
             (output / "inputs").mkdir()
             write_json(output / "inputs" / "request.json", request)
@@ -2904,7 +2991,7 @@ class Jobs:
         def _prepare_continue(check_env, *, allow_probing=False, held_lock_dir=None):
             self.available(_allow_probing=allow_probing, _held_lock_dir=held_lock_dir)
             record = self.find(identifier)
-            snapshot = self.snapshot(identifier)
+            snapshot = self.snapshot(identifier, include_logs=False)
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict) or not snapshot["can_continue"]:
                 raise InputError("continue_operation")
             out = Path(record["output_dir"])
@@ -3075,7 +3162,7 @@ class Jobs:
         self.launch(record, request, env)
         try:
             return self.snapshot(record["id"])
-        except JobLogUnsafeError:
+        except (JobLogUnsafeError, OSError):
             return self.snapshot(record["id"], include_logs=False)
 
     def start_video_operation(self, identifier, operation, env, version=None, number=None, *, prompt=None, prompt_format=None, prompt_version=None, scope=None, edited=None):
@@ -3086,7 +3173,7 @@ class Jobs:
             record = self.find(identifier)
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("segment_operation")
-            snapshot = self.snapshot(identifier)
+            snapshot = self.snapshot(identifier, include_logs=False)
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict):
                 raise InputError("segment_operation")
             out = Path(record["output_dir"])
@@ -3461,7 +3548,7 @@ class Jobs:
             jobs_dir = (self.storage / "jobs").resolve()
             raw_json = self.storage / "jobs" / f"{identifier}.json"
             raw_log = self.storage / "jobs" / f"{identifier}.log"
-            if raw_json.is_symlink() or raw_log.is_symlink():
+            if control.is_reparse_or_symlink(raw_json) or control.is_reparse_or_symlink(raw_log):
                 raise JobLogUnsafeError()
             json_path = raw_json.resolve()
             log_path = raw_log.resolve()
@@ -3476,76 +3563,106 @@ class Jobs:
                 raise JobControlStateError("job_delete_active")
             out_dir = Path(record["output_dir"])
             dir_state = _probe_output_dir_state(out_dir)
-            if dir_state == "dir":
-                blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
-                legacy_untracked = "has_unsettled_tasks" not in record or "state_unreadable" not in record
-                if (
-                    not blocking
-                    and not unreadable
-                    and not record.get("demo")
-                    and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
-                ):
-                    missing_file = _missing_expected_state_file(out_dir, record)
-                    if missing_file is not None:
+            delete_lock_fd = -1
+            if os.name != "nt" and dir_state == "dir" and worker_locked is _DEFAULT_WORKER_LOCKED:
+                import fcntl
+                lock_path = out_dir / "inputs" / "worker.lock"
+                lock_exists = lock_path.exists() or control.is_reparse_or_symlink(lock_path)
+                can_create_lock = (
+                    not lock_exists
+                    and (out_dir / "inputs").is_dir()
+                    and not control.is_reparse_or_symlink(out_dir / "inputs")
+                )
+                if lock_exists or can_create_lock:
+                    try:
+                        fd = control.open_safe_posix_worker_lock(out_dir, create=can_create_lock)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        delete_lock_fd = fd
+                    except BlockingIOError as exc:
+                        raise JobControlStateError("job_delete_active") from exc
+                    except OSError:
+                        pass
+            try:
+                if dir_state == "dir":
+                    blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
+                    legacy_untracked = "has_unsettled_tasks" not in record or "state_unreadable" not in record
+                    if (
+                        not blocking
+                        and not unreadable
+                        and not record.get("demo")
+                        and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
+                    ):
+                        missing_file = _missing_expected_state_file(out_dir, record)
+                        if missing_file is not None:
+                            unreadable = True
+                            blocking.append({
+                                "kind": record["kind"],
+                                "key_or_number": identifier,
+                                "provider": "unknown",
+                                "state": "state_missing",
+                                "task_id": None,
+                                "file": missing_file,
+                            })
+                elif dir_state == "unreadable":
+                    blocking = []
+                    if record.get("demo"):
+                        unreadable = False
+                    else:
                         unreadable = True
                         blocking.append({
                             "kind": record["kind"],
                             "key_or_number": identifier,
                             "provider": "unknown",
-                            "state": "state_missing",
+                            "state": "state_unreadable",
                             "task_id": None,
-                            "file": missing_file,
+                            "file": str(out_dir),
                         })
-            elif dir_state == "unreadable":
-                blocking = []
-                if record.get("demo"):
-                    unreadable = False
                 else:
-                    unreadable = True
-                    blocking.append({
-                        "kind": record["kind"],
-                        "key_or_number": identifier,
-                        "provider": "unknown",
-                        "state": "state_unreadable",
-                        "task_id": None,
-                        "file": str(out_dir),
-                    })
-            else:
-                blocking = []
-                if record.get("demo"):
-                    unreadable = False
-                elif "has_unsettled_tasks" not in record or "state_unreadable" not in record:
-                    unreadable = True
-                else:
-                    unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
-                if record.get("has_unsettled_tasks") or unreadable:
-                    blocking.append({
-                        "kind": record["kind"],
-                        "key_or_number": identifier,
-                        "provider": "unknown",
-                        "state": "output_dir_missing",
-                        "task_id": None,
-                        "file": str(out_dir),
-                    })
-            if (blocking or unreadable) and not (force and acknowledge_unsettled is True):
-                raise DeleteBlockedError(
-                    job_id=identifier,
-                    status=record["status"],
-                    blocking_items=blocking,
-                    state_unreadable=unreadable,
-                )
-            try:
-                _unlink_with_retry(log_path)
-            except OSError as exc:
-                raise DeleteIOError(log_path, str(exc), side_effects="none") from exc
-            try:
-                _unlink_with_retry(json_path)
-            except OSError as exc:
-                raise DeleteIOError(json_path, str(exc), side_effects="partial") from exc
-            self.records.pop(identifier, None)
-            self._log_trackers.pop(identifier, None)
-            self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
-            self.invalidate_summary_cache(identifier)
+                    blocking = []
+                    if record.get("demo"):
+                        unreadable = False
+                    elif "has_unsettled_tasks" not in record or "state_unreadable" not in record:
+                        unreadable = True
+                    else:
+                        unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                    if record.get("has_unsettled_tasks") or unreadable:
+                        blocking.append({
+                            "kind": record["kind"],
+                            "key_or_number": identifier,
+                            "provider": "unknown",
+                            "state": "output_dir_missing",
+                            "task_id": None,
+                            "file": str(out_dir),
+                        })
+                if (blocking or unreadable) and not (force and acknowledge_unsettled is True):
+                    raise DeleteBlockedError(
+                        job_id=identifier,
+                        status=record["status"],
+                        blocking_items=blocking,
+                        state_unreadable=unreadable,
+                    )
+                try:
+                    _unlink_with_retry(log_path)
+                except OSError as exc:
+                    raise DeleteIOError(log_path, str(exc), side_effects="none") from exc
+                try:
+                    _unlink_with_retry(json_path)
+                except OSError as exc:
+                    raise DeleteIOError(json_path, str(exc), side_effects="partial") from exc
+                self.records.pop(identifier, None)
+                self._log_trackers.pop(identifier, None)
+                self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+                self.invalidate_summary_cache(identifier)
+            finally:
+                if delete_lock_fd >= 0:
+                    try:
+                        os.close(delete_lock_fd)
+                    except OSError:
+                        pass
         return {"deleted": True, "id": identifier}
 
     def resume(self, identifier, env, *, intent=None, operation_id=None):
@@ -4052,7 +4169,7 @@ class Jobs:
                 self.invalidate_summary_cache(record["id"])
                 raise
 
-    def _persist_settled_summary_fields(self, record):
+    def _persist_settled_summary_fields(self, record, *, require_state_file: bool = False):
         try:
             summary = self._compute_disk_summary(record)
             record["title"] = summary["title"]
@@ -4061,7 +4178,16 @@ class Jobs:
             record["clips_total"] = summary["progress"]["clips_total"]
             record["cost_cny"] = summary["cost_cny"]
             record["has_unsettled_tasks"] = summary["has_unsettled_tasks"]
-            record["state_unreadable"] = summary["state_unreadable"]
+            state_unreadable = bool(summary["state_unreadable"])
+            if (
+                require_state_file
+                and not state_unreadable
+                and not record.get("demo")
+                and record.get("output_dir")
+                and _missing_expected_state_file(Path(record["output_dir"]), record) is not None
+            ):
+                state_unreadable = True
+            record["state_unreadable"] = state_unreadable
         except Exception:
             pass
 

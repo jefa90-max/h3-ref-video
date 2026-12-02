@@ -186,11 +186,16 @@ def project_prefill(saved, *, lang="zh-CN"):
 
     omitted = 0
     projected_cast = []
-    for person in (raw_cast or []):
+    groups_by_picture: dict[str, list[str]] = {}
+    for index, person in enumerate(raw_cast or []):
         if not isinstance(person, dict):
             raise InputError("job_prefill_corrupt", detail="cast entry is not an object")
-        if person.get("picture"):
+        raw_pic = person.get("picture")
+        if raw_pic:
             omitted += 1
+            if isinstance(raw_pic, str) and raw_pic.strip():
+                pic_key = os.path.normcase(os.path.normpath(os.path.expanduser(raw_pic.strip())))
+                groups_by_picture.setdefault(pic_key, []).append(f"cast:{index}")
         entry = {}
         if isinstance(person.get("name"), str):
             entry["name"] = person["name"]
@@ -200,6 +205,7 @@ def project_prefill(saved, *, lang="zh-CN"):
         if isinstance(raw_aliases, list):
             entry["aliases"] = [a for a in raw_aliases if isinstance(a, str)]
         projected_cast.append(entry)
+    reference_groups = [members for members in groups_by_picture.values() if len(members) >= 2]
 
     has_board = bool(raw_film.get("board"))
     if has_board:
@@ -252,6 +258,7 @@ def project_prefill(saved, *, lang="zh-CN"):
         "optimize_storyboard": bool(saved.get("optimize_storyboard", True)),
         "film": described["film"],
         "slots": described["slots"],
+        "reference_groups": reference_groups,
         "references_omitted": omitted > 0,
         "omitted_reference_count": omitted,
     }

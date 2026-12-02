@@ -1103,7 +1103,7 @@ class ColabRuntimeManager:
                 self._append_log(f"[nodes] URL sync callback error: {type(exc).__name__}: {exc}", slot=slot_name)
         return old_url, new_url
 
-    def _logs_tail(self, slot: str = "primary", environ=None) -> list[str]:
+    def _bounded_logs_tail(self, slot: str = "primary", environ=None) -> tuple[list[str], bool]:
         st = self._slot(slot)
         with self._lock:
             if environ is not None:
@@ -1111,7 +1111,13 @@ class ColabRuntimeManager:
                 st.max_logs = cap
             else:
                 cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
-            return list(st.logs)[-cap:]
+            raw = list(st.logs)[-cap:]
+            trimmed, byte_trimmed = _trim_logs_to_byte_budget(raw, STATUS_LOG_SLOT_MAX_BYTES)
+            truncated = bool(st.logs_truncated or len(st.logs) > cap or byte_trimmed)
+            return trimmed, truncated
+
+    def _logs_tail(self, slot: str = "primary", environ=None) -> list[str]:
+        return self._bounded_logs_tail(slot, environ)[0]
 
     def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
         cleaned = line.rstrip("\r\n")
@@ -3138,6 +3144,7 @@ class ColabRuntimeManager:
                     "queue_running": 0,
                     "queue_pending": 0,
                 })
+            p_logs, p_truncated = self._bounded_logs_tail("primary", env_copy)
             managed_nodes = []
             for entry in (other_status.get("managed_nodes") or []):
                 if isinstance(entry, dict) and entry.get("slot") == "primary":
@@ -3154,7 +3161,8 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("primary"),
+                        "logs": p_logs,
+                        "logs_truncated": p_truncated,
                     })
                 else:
                     managed_nodes.append(entry)
@@ -3169,8 +3177,11 @@ class ColabRuntimeManager:
                 "total_count": len(nodes_list),
                 "managed_nodes": managed_nodes,
                 "has_session": False,
+                "logs_truncated": p_truncated,
             }
         else:
+            p_logs, p_truncated = self._bounded_logs_tail("primary", env_copy)
+            s_logs, s_truncated = self._bounded_logs_tail("secondary", env_copy)
             primary_node = {
                 "url": primary_url,
                 "label": comfy.endpoint_label(primary_url) if primary_url else "",
@@ -3208,7 +3219,8 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("primary"),
+                        "logs": p_logs,
+                        "logs_truncated": p_truncated,
                     },
                     {
                         "slot": "secondary",
@@ -3227,7 +3239,8 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("secondary"),
+                        "logs": s_logs,
+                        "logs_truncated": s_truncated,
                     },
                 ],
                 "session": session_name,
@@ -3238,7 +3251,8 @@ class ColabRuntimeManager:
                 "auth_url": None,
                 "error": None,
                 "orphan_sessions": [],
-                "logs": self._logs_tail("primary"),
+                "logs": p_logs,
+                "logs_truncated": p_truncated,
             }
         return {
             "stopped": True,

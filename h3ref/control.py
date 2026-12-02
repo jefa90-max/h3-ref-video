@@ -209,8 +209,15 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
         flags |= os.O_RDWR | os.O_CREAT
         fd = os.open(str(lock_path), flags, 0o600)
     else:
-        flags |= os.O_RDONLY
-        fd = os.open(str(lock_path), flags)
+        # Prefer O_RDWR so POSIX flock(LOCK_EX) succeeds on Linux NFS (which rejects LOCK_EX on O_RDONLY fds);
+        # fall back to O_RDONLY only for read-only permissions/mounts.
+        try:
+            fd = os.open(str(lock_path), flags | os.O_RDWR)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EROFS):
+                fd = os.open(str(lock_path), flags | os.O_RDONLY)
+            else:
+                raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -244,14 +251,16 @@ def safe_read_state_json(path: Path | str, *, require_dict: bool = True):
 def safe_read_json(
     path: Path | str,
     *,
-    max_bytes: int = SAFE_JSON_MAX_BYTES,
+    max_bytes: int | None = None,
     require_dict: bool = True,
 ):
     """Safely read a regular JSON file without following symlinks/junctions or blocking on FIFOs.
 
     Returns (parsed_or_None_if_missing, unreadable_flag).
     """
-    target = Path(path)
+    if max_bytes is None:
+        max_bytes = SAFE_JSON_MAX_BYTES
+    target = path if isinstance(path, Path) else Path(path)
     if is_reparse_or_symlink(target):
         return None, True
     flags = (
@@ -262,7 +271,7 @@ def safe_read_json(
     )
     fd = -1
     try:
-        fd = os.open(str(target), flags)
+        fd = os.open(os.fspath(target), flags)
     except FileNotFoundError:
         return None, False
     except OSError:
@@ -276,7 +285,7 @@ def safe_read_json(
             raw_bytes = handle.read(max_bytes + 1)
             if len(raw_bytes) > max_bytes:
                 return None, True
-        parsed = json.loads(raw_bytes.decode("utf-8"))
+        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None, True
     finally:
@@ -292,7 +301,7 @@ def safe_read_json(
 
 def safe_read_text_bounded(path: Path | str, *, max_bytes: int = 2 * 1024 * 1024) -> str:
     """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
-    target = Path(path)
+    target = path if isinstance(path, Path) else Path(path)
     if is_reparse_or_symlink(target):
         return ""
     flags = (

@@ -559,11 +559,11 @@ def request(url: str, key: str, body: dict | None = None, method: str | None = N
     last = None
     error_cls = RuntimeError
     for attempt in range(tries):
-        if should_pause is not None:
-            control.check_pause(should_pause=should_pause)
         req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"), headers=headers)
         req._deadline = time.monotonic() + float(timeout)
         open_fn = _open_fn()
+        if should_pause is not None:
+            control.check_pause(should_pause=should_pause)
         try:
             with open_fn(req, timeout=timeout) as r:
                 raw_text = r.read().decode(errors="replace")

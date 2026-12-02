@@ -270,11 +270,16 @@ def create_app(storage=None, env_path=None):
             _check_not_stopping()
             probe_urls = list(vcfg["comfyui_urls"])
             if vcfg_invalid:
-                if not saved_resume_urls:
+                if needs_pool_url:
+                    probe_urls = list(dict.fromkeys([*saved_resume_urls, *vcfg["comfyui_urls"]]))
+                elif saved_resume_urls:
+                    has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
+                    reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
+                    probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
+                else:
+                    probe_urls = []
+                if not probe_urls:
                     raise InputError("comfy_offline")
-                has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
-                reloc_candidates = [u for u in vcfg["comfyui_urls"] if film._is_trycloudflare_url(u)] if has_relocatable else []
-                probe_urls = list(dict.fromkeys([*saved_resume_urls, *reloc_candidates]))
                 probe_env = config.drain_video_env(env_with_lang, comfyui_urls=probe_urls)
             elif not needs_pool_url and saved_resume_urls:
                 has_relocatable = any(film._is_trycloudflare_url(u) for u in saved_resume_urls)
@@ -1511,7 +1516,10 @@ def create_app(storage=None, env_path=None):
             if record["kind"] != "film":
                 raise InputError("not_found", value=index)
             out = Path(record["output_dir"])
-        saved = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+        req_path = control.safe_inputs_child(out, "request.json")
+        saved, req_bad = control.safe_read_json(req_path, require_dict=True) if req_path is not None else (None, True)
+        if req_bad or saved is None:
+            raise InputError("film_invalid", detail="unreadable request.json")
         references = character_references(saved, identifier)
         if index >= len(references) or not references[index]["url"]:
             raise InputError("not_found", value=index)
@@ -1520,7 +1528,7 @@ def create_app(storage=None, env_path=None):
 
     @app.get("/api/jobs/<identifier>/frames/<key>/references/<int:index>")
     def frame_reference(identifier, key, index):
-        from .storyboard import frame_records, read_json
+        from .storyboard import _film_source_name, frame_records, load_film_safe, read_json
         with jobs.lock:
             record = jobs.find(identifier)
             if record["kind"] != "film":
@@ -1530,11 +1538,14 @@ def create_app(storage=None, env_path=None):
         if not match:
             raise InputError("not_found", value=f"{key}/{index}")
         seg_idx, shot_idx = int(match.group(1)) - 1, int(match.group(2)) - 1
-        saved = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
-        source = out / "inputs" / ("demo-film.json" if saved["demo"] and (out / "inputs" / "demo-film.json").exists() else "film.json")
+        req_path = control.safe_inputs_child(out, "request.json")
+        saved, req_bad = control.safe_read_json(req_path, require_dict=True) if req_path is not None else (None, True)
+        if req_bad or saved is None:
+            raise InputError("film_invalid", detail="unreadable request.json")
         try:
-            script = film.load(source, check_images=False, normalized_times=True)
-        except (SystemExit, film.FilmValidationError) as exc:
+            source_name = _film_source_name(out, bool(saved.get("demo")))
+            script = load_film_safe(out, source_name, check_images=False, normalized_times=True)
+        except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
             raise InputError("film_invalid", detail=str(exc)) from exc
         planned = film.plan(script["shots"])
         if not (0 <= seg_idx < len(planned)):
@@ -1547,7 +1558,13 @@ def create_app(storage=None, env_path=None):
             allowed.add(Path(script["board"]).resolve())
         who = [c for c in script.get("cast") or [] if film.in_shots(c, [segment["shots"][shot_idx]])]
         default_char_paths = [g["path"] for g in film.group_cast_by_picture(who, script.get("cast") or [])]
-        pending_frame = read_json(out / "inputs" / "frame-edit.json", {})
+        fe_path = control.safe_inputs_child(out, "frame-edit.json")
+        if fe_path is None:
+            raise InputError("film_invalid", detail="unsafe frame-edit.json")
+        try:
+            pending_frame = read_json(fe_path, {})
+        except OSError as exc:
+            raise InputError("film_invalid", detail=str(exc)) from exc
         active_pending = pending_frame if pending_frame and not pending_frame.get("applied") and pending_frame.get("key") == key else {}
         raw_characters = active_pending.get("character_reference_paths") if "character_reference_paths" in active_pending else frame_records(saved).get(key, {}).get("character_reference_paths", default_char_paths)
         characters = film.deduplicate_paths(raw_characters)

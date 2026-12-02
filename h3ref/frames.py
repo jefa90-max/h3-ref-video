@@ -290,9 +290,10 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
         control.check_pause(should_pause=checker)
     except control.JobPaused:
         raise
+    req_kw = {"should_pause": checker} if checker is not None else {}
     try:
         # A rejected submission must reach the caller before any HTTP-level retry.
-        out = http.request(config.APIMART_BASE + "/images/generations", key, body, tries=1)
+        out = http.request(config.APIMART_BASE + "/images/generations", key, body, tries=1, **req_kw)
     except RuntimeError as exc:
         if is_moderation_error(exc):
             raise ContentPolicyError(str(exc)) from exc

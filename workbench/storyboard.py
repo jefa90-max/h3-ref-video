@@ -36,11 +36,32 @@ def read_json_safe(path, default, *, reader=None):
     return raw, False
 
 
+def _film_source_name(out: Path, demo: bool) -> str:
+    if demo:
+        demo_path = control.safe_inputs_child(out, "demo-film.json")
+        if demo_path is None:
+            raise OSError("Unsafe inputs/demo-film.json")
+        if demo_path.exists():
+            return "demo-film.json"
+    return "film.json"
+
+
+def load_film_safe(out: Path, filename: str, *, check_images: bool = True, normalized_times: bool = False) -> dict:
+    """Safely load inputs/<filename> without following symlinks, blocking on FIFOs, or exceeding SAFE_JSON_MAX_BYTES."""
+    safe_source = control.safe_inputs_child(out, filename)
+    if safe_source is None:
+        raise OSError(f"Unsafe film path: {filename}")
+    raw_doc, bad = control.safe_read_json(safe_source, require_dict=True)
+    if bad or raw_doc is None:
+        raise OSError(f"Unreadable film file: {safe_source}")
+    return film._load_script(raw_doc, safe_source, check_images=check_images, normalized_times=normalized_times)
+
+
 def plan(request, check_images=True, *, records=None):
     out = Path(request["output_dir"])
-    source = out / "inputs" / ("demo-film.json" if request["demo"] else "film.json")
+    source_name = "demo-film.json" if request["demo"] else "film.json"
     try:
-        script = film.load(source, check_images=check_images, normalized_times=True)
+        script = load_film_safe(out, source_name, check_images=check_images, normalized_times=True)
     except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     segments = film.plan(script["shots"])
@@ -49,7 +70,10 @@ def plan(request, check_images=True, *, records=None):
     wanted = [(s["idx"], p["shot"]) for s in segments for p in pictures[s["idx"]] if p["kind"] == "frame"]
     descriptions = []
     records = frame_records(request) if records is None else records
-    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
+    fe_path = control.safe_inputs_child(out, "frame-edit.json")
+    if fe_path is None:
+        raise OSError("Unsafe inputs/frame-edit.json")
+    pending, _ = read_json_safe(fe_path, {})
     active_pending = pending if pending and not pending.get("applied") else {}
     compositions = film.saved_compositions(records, reference_versions=film.frame_reference_versions(script, segments, records, resolve_cache=resolve_cache))
     all_cast = script.get("cast") or []
@@ -83,7 +107,13 @@ def plan(request, check_images=True, *, records=None):
 
 def frame_records(request):
     out = Path(request["output_dir"])
-    path = out / "inputs" / "demo-frames.json" if request["demo"] else out / "state.json"
+    path = (
+        control.safe_inputs_child(out, "demo-frames.json")
+        if request["demo"]
+        else control.safe_output_child(out, "state.json")
+    )
+    if path is None:
+        return {}
     raw, _ = read_json_safe(path, {"frames": {}})
     frames_map = raw.get("frames") if isinstance(raw, dict) else {}
     if not isinstance(frames_map, dict):
@@ -92,10 +122,10 @@ def frame_records(request):
 
 
 def character_references(request, identifier):
-    inputs = Path(request["output_dir"]) / "inputs"
-    source = inputs / "demo-film.json" if request["demo"] and (inputs / "demo-film.json").exists() else inputs / "film.json"
+    out = Path(request["output_dir"])
     try:
-        script = film.load(source, check_images=False, normalized_times=True)
+        source_name = _film_source_name(out, bool(request["demo"]))
+        script = load_film_safe(out, source_name, check_images=False, normalized_times=True)
     except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     references = []
@@ -122,7 +152,10 @@ def can_edit_frames(request, status):
         return True
     if status not in ("failed", "interrupted", "paused", "stopped"):
         return False
-    pending, _ = read_json_safe(Path(request["output_dir"]) / "inputs" / "frame-edit.json", {})
+    fe_path = control.safe_inputs_child(Path(request["output_dir"]), "frame-edit.json")
+    if fe_path is None:
+        return False
+    pending, _ = read_json_safe(fe_path, {})
     return request.get("operation") != "frame" or bool(
         pending.get("moderation_error") or pending.get("task_failed") or unsubmitted_frame_pending(pending)
     )
@@ -141,11 +174,17 @@ def _cached_mtime_ns(path_str, cache):
 
 def view(request, artifacts, editable, identifier=None, failed_only=False, *, records=None):
     out = Path(request["output_dir"])
-    source = out / "inputs" / ("demo-film.json" if request["demo"] else "film.json")
-    if not source.exists():
+    source_name = "demo-film.json" if request["demo"] else "film.json"
+    safe_source = control.safe_inputs_child(out, source_name)
+    if safe_source is None:
+        raise OSError(f"Unsafe film path: {source_name}")
+    if not safe_source.exists():
         return []
     records = frame_records(request) if records is None else records
-    pending, _ = read_json_safe(out / "inputs" / "frame-edit.json", {})
+    fe_path = control.safe_inputs_child(out, "frame-edit.json")
+    if fe_path is None:
+        raise OSError("Unsafe inputs/frame-edit.json")
+    pending, _ = read_json_safe(fe_path, {})
     active_pending = pending if pending and not pending.get("applied") else {}
     _, _, _, descriptions = plan(request, check_images=False, records=records)
     urls = {a["path"]: a["url"] for a in artifacts if a["kind"] == "image"}
