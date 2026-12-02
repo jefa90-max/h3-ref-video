@@ -139,6 +139,30 @@ class RunState:
 SUBMISSION_STOP_GRACE_MAX_SECONDS = 10.0
 SUBMISSION_STOP_GRACE_SECONDS = 2.5
 SUBMISSION_STOP_GRACE_ASYNC_SECONDS = SUBMISSION_STOP_GRACE_SECONDS
+_EDIT_JSON_MAX_BYTES = control.SAFE_JSON_MAX_BYTES - 65536
+
+
+def _missing_expected_state_file(out_dir: Path, record: dict) -> str | None:
+    """Return the path of a missing expected state/pending file when prior state is known, else None."""
+    safe_st = control.safe_output_child(out_dir, "state.json")
+    safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
+    safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
+    if safe_st is None or not safe_st.exists():
+        return str(out_dir / "state.json")
+    if record.get("has_unsettled_tasks") and record.get("operation") == "frame" and (safe_fe is None or not safe_fe.exists()):
+        return str(out_dir / "inputs" / "frame-edit.json")
+    if record.get("has_unsettled_tasks") and record.get("operation") == "segment" and (safe_se is None or not safe_se.exists()):
+        return str(out_dir / "inputs" / "segment-edit.json")
+    if record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
+        seg_edit, se_bad = _safe_read_json_dict(safe_se)
+        if se_bad:
+            return str(out_dir / "inputs" / "segment-edit.json")
+        if seg_edit and not seg_edit.get("applied"):
+            rev = seg_edit.get("revision")
+            staged_p = control.safe_staged_state_path(out_dir, rev)
+            if staged_p is None or not staged_p.exists():
+                return str(out_dir / "inputs" / f"segment-{rev}" / "state.json")
+    return None
 
 
 def _validate_json_payload_size(
@@ -1732,16 +1756,7 @@ class Jobs:
                 and not record.get("demo")
                 and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
             ):
-                safe_state_p = control.safe_output_child(out, "state.json")
-                safe_fe_p = control.safe_inputs_child(out, "frame-edit.json")
-                safe_se_p = control.safe_inputs_child(out, "segment-edit.json")
-                missing_expected = (
-                    safe_state_p is None
-                    or not safe_state_p.exists()
-                    or (record.get("operation") == "frame" and bool(record.get("has_unsettled_tasks")) and (safe_fe_p is None or not safe_fe_p.exists()))
-                    or (record.get("operation") == "segment" and bool(record.get("has_unsettled_tasks")) and (safe_se_p is None or not safe_se_p.exists()))
-                )
-                if missing_expected:
+                if _missing_expected_state_file(out, record) is not None:
                     has_unsettled = bool(record.get("has_unsettled_tasks"))
                     json_corrupt = True
             result["has_unsettled_tasks"] = has_unsettled
@@ -2227,6 +2242,15 @@ class Jobs:
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
             state_unreadable = bool(state_unreadable or cost_bad)
             has_unsettled = bool(blocking_items)
+            if (
+                not has_unsettled
+                and not state_unreadable
+                and not record.get("demo")
+                and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+            ):
+                if _missing_expected_state_file(out, record) is not None:
+                    has_unsettled = bool(record.get("has_unsettled_tasks"))
+                    state_unreadable = True
         else:
             persisted = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
             frames_done = int(persisted.get("frames", persisted.get("frames_done", 0)) or 0)
@@ -2377,6 +2401,7 @@ class Jobs:
         if os.name != "nt":
             out_dir = record.get("output_dir")
             reused = _pid_reused(pid, record.get("pid_identity"))
+            dead_self_uncleaned_lock = False
             if uncleaned_lock is not None:
                 child_alive = False
                 if uncleaned is not None and callable(getattr(uncleaned, "poll", None)):
@@ -2389,7 +2414,10 @@ class Jobs:
                 )
                 if child_alive or group_or_pid_alive:
                     return True, pid or jid
-                self._release_uncleaned_worker_lock(jid)
+                if mutate_stale:
+                    self._release_uncleaned_worker_lock(jid)
+                else:
+                    dead_self_uncleaned_lock = True
             skip_self_lock = False
             if _held_lock_dir is not None and out_dir and worker_locked is _DEFAULT_WORKER_LOCKED:
                 try:
@@ -2398,7 +2426,7 @@ class Jobs:
                     )
                 except OSError:
                     skip_self_lock = False
-            if skip_self_lock:
+            if skip_self_lock or dead_self_uncleaned_lock:
                 lock_state = "unlocked"
             elif worker_locked is _DEFAULT_WORKER_LOCKED:
                 lock_state = probe_worker_lock(out_dir)
@@ -2535,6 +2563,27 @@ class Jobs:
             return None, None
         if inputs_state == "unreadable":
             raise InputError(error_code)
+        if self._uncleaned_worker_locks:
+            try:
+                target_norm = os.path.normpath(os.path.abspath(os.fspath(out0)))
+            except OSError:
+                target_norm = None
+            for other_id in list(self._uncleaned_worker_locks):
+                other_rec = self.records.get(other_id)
+                if other_rec is None:
+                    self._release_uncleaned_worker_lock(other_id)
+                    continue
+                other_out = other_rec.get("output_dir")
+                same_dir = other_id == record.get("id")
+                if not same_dir and target_norm is not None and other_out:
+                    try:
+                        same_dir = os.path.normpath(os.path.abspath(os.fspath(other_out))) == target_norm
+                    except OSError:
+                        same_dir = False
+                if same_dir:
+                    owned, owner_id = self._record_owns_live_process(other_rec, mutate_stale=True)
+                    if owned:
+                        raise InputError("alive", pid=owner_id)
         try:
             handle = _acquire_posix_worker_lock(out0)
         except BlockingIOError as exc:
@@ -2759,7 +2808,8 @@ class Jobs:
                 pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
                            "character_reference_paths": characters, "reference_paths": reference_paths,
                            "previous": previous, "task": None, "applied": False}
-                _validate_json_payload_size(pending, field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
+                _validate_json_payload_size(pending, field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
+                _validate_request_json_size(request)
                 preflight(request, env)
                 if active_pending.get("key") and active_pending.get("key") != key:
                     if active_pending.get("task_failed") or active_pending.get("moderation_error"):
@@ -2877,6 +2927,7 @@ class Jobs:
                 preflight(request, check_env)
             finally:
                 request.pop("_reconciled_segs", None)
+            _validate_request_json_size(request)
             return record, snapshot, out, request, seg_pending, affected, probe_req
 
         def _commit_continue(record, snapshot, out, request, seg_pending, affected, launch_env, *, lock_handle=None):
@@ -3017,9 +3068,11 @@ class Jobs:
             if operation == "segment":
                 request["segment"] = number
                 request["_segment_preparation"] = segments.regeneration_plan(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
-                _validate_json_payload_size(request["_segment_preparation"], field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
+                _validate_json_payload_size(request["_segment_preparation"], field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
             elif operation == "rewrite_segment":
                 request["segment"] = number
+                if isinstance(prompt, str):
+                    _validate_json_payload_size({"prompt": prompt}, field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
             elif operation == "rewrite_prompts":
                 request.pop("segment", None)
                 request["rewrite_scope"] = scope
@@ -3028,6 +3081,12 @@ class Jobs:
                 preflight(request, check_env)
             finally:
                 request.pop("_segment_preparation", None)
+            size_check_req = (
+                {**request, "segment_revision": "0" * 32}
+                if operation in ("segment", "rewrite_segment", "rewrite_prompts")
+                else request
+            )
+            _validate_request_json_size(size_check_req)
             return record, request, probe_req
 
         def _commit_video_op(record, request, launch_env, *, lock_handle=None):
@@ -3382,25 +3441,7 @@ class Jobs:
                     and not record.get("demo")
                     and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
                 ):
-                    safe_st = control.safe_output_child(out_dir, "state.json")
-                    safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
-                    safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
-                    missing_file = None
-                    if safe_st is None or not safe_st.exists():
-                        missing_file = str(out_dir / "state.json")
-                    elif record.get("has_unsettled_tasks") and record.get("operation") == "frame" and (safe_fe is None or not safe_fe.exists()):
-                        missing_file = str(out_dir / "inputs" / "frame-edit.json")
-                    elif record.get("has_unsettled_tasks") and record.get("operation") == "segment" and (safe_se is None or not safe_se.exists()):
-                        missing_file = str(out_dir / "inputs" / "segment-edit.json")
-                    elif record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
-                        seg_edit, se_bad = _safe_read_json_dict(safe_se)
-                        if se_bad:
-                            missing_file = str(out_dir / "inputs" / "segment-edit.json")
-                        elif seg_edit and not seg_edit.get("applied"):
-                            rev = seg_edit.get("revision")
-                            staged_p = control.safe_staged_state_path(out_dir, rev)
-                            if staged_p is None or not staged_p.exists():
-                                missing_file = str(out_dir / "inputs" / f"segment-{rev}" / "state.json")
+                    missing_file = _missing_expected_state_file(out_dir, record)
                     if missing_file is not None:
                         unreadable = True
                         blocking.append({
@@ -3795,6 +3836,7 @@ class Jobs:
                 preflight(request, check_env)
             finally:
                 request.pop("_reconciled_segs", None)
+            _validate_request_json_size(request)
             return record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, probe_req
 
         def _try_acquire_resume_lock():
@@ -3979,17 +4021,22 @@ class Jobs:
         except Exception:
             pass
 
-    def _finalize_run_locked(self, identifier, record, request, run_state, child, cleanup_failed, worker_lock_handle=None):
+    def _finalize_run_locked(
+        self, identifier, record, request, run_state, child, cleanup_failed,
+        worker_lock_handle=None, *, retain_worker_lock=None,
+    ):
         if child is not None and self.children.get(identifier) is child:
             self.children.pop(identifier, None)
         if cleanup_failed and child is not None:
             self._uncleaned_children[identifier] = child
-        if cleanup_failed and worker_lock_handle is not None:
+        keep_lock = cleanup_failed if retain_worker_lock is None else bool(retain_worker_lock)
+        if keep_lock and worker_lock_handle is not None:
             self._release_uncleaned_worker_lock(identifier)
             self._uncleaned_worker_locks[identifier] = worker_lock_handle
             worker_lock_handle = None
-        elif not cleanup_failed:
+        elif not keep_lock:
             self._release_uncleaned_worker_lock(identifier)
+        if not cleanup_failed:
             self._uncleaned_children.pop(identifier, None)
             record.pop("pid", None)
             record.pop("pid_identity", None)
@@ -4304,7 +4351,10 @@ class Jobs:
                             self.append_job_log(identifier, detail + "\n", record=record)
 
                         handed, lock_handle = lock_handle, None
-                        self._finalize_run_locked(identifier, record, request, run_state, child, cleanup_failed, worker_lock_handle=handed)
+                        self._finalize_run_locked(
+                            identifier, record, request, run_state, child, cleanup_failed,
+                            worker_lock_handle=handed, retain_worker_lock=bool(local_cleanup_failed),
+                        )
             if lock_handle is not None:
                 try:
                     lock_handle.close()

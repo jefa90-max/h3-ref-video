@@ -1407,7 +1407,11 @@ def _regenerate(request):
     active.state["segs"][index] = {**staged.state["segs"][index], "file": str(target), "revision": pending["revision"]}
     active.save()
     reconcile_pending_prompt_rewrite(out, clear_number=number)
-    pending.update(applied=True, publishing=False, active=active.state["segs"][index])
+    pending.update(
+        applied=True,
+        publishing=False,
+        active={"revision": pending["revision"], "file": str(target)},
+    )
     write_json(pending_path, pending)
     print(message("segment_done", request["lang"], number=number), flush=True)
 
@@ -1536,6 +1540,22 @@ def _ensure_no_locked_segments(request, context, *, target_number=None):
             raise InputError('segment_locked', number=other_num)
 
 
+_PROMPT_REWRITE_JSON_MAX_BYTES = control.SAFE_JSON_MAX_BYTES - 65536
+
+
+def _validate_rewrite_json_size(payload: dict, *, field: str = 'prompt') -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+    if len(encoded) > _PROMPT_REWRITE_JSON_MAX_BYTES:
+        raise InputError(
+            'invalid',
+            field=field,
+            value=str(len(encoded)),
+            reason='number',
+            low=0,
+            high=_PROMPT_REWRITE_JSON_MAX_BYTES,
+        )
+
+
 def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None, prompt_version=None, edited=None):
     selected_segment(request, number)
     out = Path(request['output_dir'])
@@ -1575,6 +1595,15 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
         source_text = effective_default.strip()
         if not source_text:
             raise InputError('segment_prompt', number=number)
+    revision = uuid.uuid4().hex
+    _validate_rewrite_json_size({
+        'mode': 'single',
+        'revision': revision,
+        'targets': [{'number': number, 'prompt': source_text, 'previous': _rewrite_baseline(previous)}],
+        'completed': [],
+        'errors': {},
+        'applied': False,
+    }, field='prompt')
     existing_seg = read_json(out / 'inputs' / 'segment-edit.json', {})
     if existing_seg and not existing_seg.get('applied'):
         if existing_seg.get('number') != number:
@@ -1605,15 +1634,16 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
             (out / 'inputs' / 'segment-edit.json').unlink(missing_ok=True)
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=number, clear_all=True)
     latest_rec = read_json(out / 'state.json', {'segs': {}}).get('segs', {}).get(str(number - 1), {})
-    revision = uuid.uuid4().hex
-    write_json(out / 'inputs' / 'prompt-rewrite.json', {
+    rewrite_doc = {
         'mode': 'single',
         'revision': revision,
         'targets': [{'number': number, 'prompt': source_text, 'previous': _rewrite_baseline(latest_rec)}],
         'completed': [],
         'errors': {},
         'applied': False,
-    })
+    }
+    _validate_rewrite_json_size(rewrite_doc, field='prompt')
+    write_json(out / 'inputs' / 'prompt-rewrite.json', rewrite_doc)
     return revision
 
 
@@ -1645,41 +1675,62 @@ def prepare_rewrite_prompts(request, scope='missing'):
                 and isinstance(active_pending.get('prompt'), str)
                 and active_pending['prompt'].strip()):
             pending_source_override[int(active_pending['number'])] = active_pending['prompt'].strip()
+    def _collect_batch_targets(ctx):
+        items = []
+        for seg in planned:
+            number = seg['idx'] + 1
+            rec = ctx['records'].get(str(seg['idx']), {})
+            pair = prompt_pair(rec, out, number, ctx)
+            automatic = automatic_inputs(request, number, ctx)
+            unapplied = rec.get('unapplied_edit') or {}
+            unapplied_src = (
+                (unapplied.get('prompt') if unapplied.get('prompt_format') == 'source' and isinstance(unapplied.get('prompt'), str) else '')
+                or pending_source_override.get(number)
+                or ''
+            ).strip()
+            has_clip = (out / 'clips' / f'seg{number}.mp4').is_file()
+            if scope == 'missing':
+                needs_unapplied = bool(unapplied_src and unapplied_src != pair['source'])
+                if not needs_unapplied and not segment_needs_h3_rewrite(rec, pair, automatic, has_clip=has_clip):
+                    continue
+            effective_source = film.segment_prompt_text(rec, automatic['source'])
+            source_text = (unapplied_src or effective_source or pair['source']).strip()
+            if source_text:
+                items.append({'number': number, 'prompt': source_text, 'previous': _rewrite_baseline(rec)})
+        return items
+
+    revision = uuid.uuid4().hex
+    preview_records = None
+    if raw_pending and not raw_pending.get('applied'):
+        preview_records, _, _ = preview_reconciled_segments(out, keep_pending=False, supersede=False)
+    preview_records, _, _ = preview_reconciled_prompt_rewrite(
+        out, request, base_records=preview_records, archive_single_except=0,
+    )
+    preview_ctx = {**context, 'records': preview_records, 'pending': {}, 'prompt_rewrite': {}}
+    _validate_rewrite_json_size({
+        'mode': 'batch',
+        'scope': scope,
+        'revision': revision,
+        'targets': _collect_batch_targets(preview_ctx),
+        'completed': [],
+        'errors': {},
+        'applied': False,
+    }, field='prompt')
     if raw_pending and not raw_pending.get('applied'):
         reconcile_pending_segment(out, keep_pending=False, supersede=False)
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
     context = read_context(request)
-    targets = []
-    for seg in planned:
-        number = seg['idx'] + 1
-        rec = context['records'].get(str(seg['idx']), {})
-        pair = prompt_pair(rec, out, number, context)
-        automatic = automatic_inputs(request, number, context)
-        unapplied = rec.get('unapplied_edit') or {}
-        unapplied_src = (
-            (unapplied.get('prompt') if unapplied.get('prompt_format') == 'source' and isinstance(unapplied.get('prompt'), str) else '')
-            or pending_source_override.get(number)
-            or ''
-        ).strip()
-        has_clip = (out / 'clips' / f'seg{number}.mp4').is_file()
-        if scope == 'missing':
-            needs_unapplied = bool(unapplied_src and unapplied_src != pair['source'])
-            if not needs_unapplied and not segment_needs_h3_rewrite(rec, pair, automatic, has_clip=has_clip):
-                continue
-        effective_source = film.segment_prompt_text(rec, automatic['source'])
-        source_text = (unapplied_src or effective_source or pair['source']).strip()
-        if source_text:
-            targets.append({'number': number, 'prompt': source_text, 'previous': _rewrite_baseline(rec)})
-    revision = uuid.uuid4().hex
-    write_json(out / 'inputs' / 'prompt-rewrite.json', {
+    rewrite_doc = {
         'mode': 'batch',
         'scope': scope,
         'revision': revision,
-        'targets': targets,
+        'targets': _collect_batch_targets(context),
         'completed': [],
         'errors': {},
         'applied': False,
-    })
+    }
+    _validate_rewrite_json_size(rewrite_doc, field='prompt')
+    write_json(out / 'inputs' / 'prompt-rewrite.json', rewrite_doc)
     return revision
 
 
