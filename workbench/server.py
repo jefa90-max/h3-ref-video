@@ -1214,7 +1214,7 @@ def create_app(storage=None, env_path=None):
                 context={"path": raw_str},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        if control.is_reparse_or_symlink(raw_out):
+        if control._has_symlink_ancestor(raw_out) or control.is_reparse_or_symlink(raw_out):
             return job_problem(
                 "open_folder_unsafe_target",
                 message("open_folder_unsafe_target", lang, path=raw_str),

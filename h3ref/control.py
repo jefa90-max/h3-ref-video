@@ -157,7 +157,10 @@ def _normalize_platform_root_alias(path: Path) -> Path:
 
 
 def _has_symlink_ancestor(path: Path) -> bool:
-    """Return True if path or any ancestor directory component is a symlink or NTFS junction."""
+    """Return True if path contains '..'/NUL or any component/ancestor is a symlink or NTFS junction."""
+    raw_str = os.fspath(path)
+    if "\x00" in raw_str or ".." in Path(raw_str).parts:
+        return True
     norm = _normalize_platform_root_alias(path)
     parts = norm.parts
     if not parts:
@@ -406,7 +409,10 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
     """
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
         raise PermissionError("unsafe inputs filename")
-    root = Path(out_dir)
+    raw_root = os.fspath(out_dir)
+    if "\x00" in raw_root or ".." in Path(raw_root).parts:
+        raise PermissionError("unsafe output_dir traversal")
+    root = Path(raw_root)
     if (
         os.name != "nt"
         and os.open in getattr(os, "supports_dir_fd", set())

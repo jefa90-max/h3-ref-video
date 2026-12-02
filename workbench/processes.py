@@ -65,15 +65,13 @@ def windows_process_create_time(pid):
         error = ctypes.get_last_error()
         if error == 87:
             return None
-        if error == 5:
-            return "inaccessible"
-        return None
+        return "inaccessible"
     try:
         created, exited, kernel_t, user_t = _FileTime(), _FileTime(), _FileTime(), _FileTime()
         if not kernel.GetProcessTimes(
             handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_t), ctypes.byref(user_t)
         ):
-            return None
+            return "inaccessible"
         ft = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
         return f"win:{ft}"
     finally:
@@ -128,8 +126,9 @@ def windows_terminate_verified_pid(pid, expected_identity, timeout=5.0):
             return
         if not kernel.TerminateProcess(handle, 1):
             error = ctypes.get_last_error()
-            recheck = windows_process_create_time(pid)
-            if recheck is None or (recheck != "inaccessible" and recheck != expected_identity):
+            # Handle holds SYNCHRONIZE; WaitForSingleObject(handle, 0) detects an already-exited
+            # process even while our open handle keeps its PID pinned in PspCidTable.
+            if kernel.WaitForSingleObject(handle, 0) == 0:
                 return
             raise ctypes.WinError(error)
         wait_res = kernel.WaitForSingleObject(handle, int(max(timeout, 0.1) * 1000))
