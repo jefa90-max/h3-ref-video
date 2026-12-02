@@ -189,18 +189,24 @@ def _validate_projected_frame_storage_size(out: Path, prompt: str, *, demo: bool
         )
 
 
-def _missing_expected_state_file(out_dir: Path, record: dict) -> str | None:
+def _missing_expected_state_file(
+    out_dir: Path,
+    record: dict,
+    *,
+    require_operation_files: bool = False,
+) -> str | None:
     """Return the path of a missing expected state/pending file when prior state is known, else None."""
     safe_st = control.safe_output_child(out_dir, "state.json")
     safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
     safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
     if safe_st is None or not safe_st.exists():
         return str(out_dir / "state.json")
-    if record.get("has_unsettled_tasks") and record.get("operation") == "frame" and (safe_fe is None or not safe_fe.exists()):
+    check_ops = bool(require_operation_files or record.get("has_unsettled_tasks"))
+    if check_ops and record.get("operation") == "frame" and (safe_fe is None or not safe_fe.exists()):
         return str(out_dir / "inputs" / "frame-edit.json")
-    if record.get("has_unsettled_tasks") and record.get("operation") == "segment" and (safe_se is None or not safe_se.exists()):
+    if check_ops and record.get("operation") == "segment" and (safe_se is None or not safe_se.exists()):
         return str(out_dir / "inputs" / "segment-edit.json")
-    if record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
+    if check_ops and safe_se is not None and safe_se.exists():
         seg_edit, se_bad = _safe_read_json_dict(safe_se)
         if se_bad:
             return str(out_dir / "inputs" / "segment-edit.json")
@@ -1047,7 +1053,10 @@ class Jobs:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                     if out_dir:
                         self._restore_drain_operation_if_needed(out_dir, record)
-                    self._persist_settled_summary_fields(record, require_state_file=bool(pid or prev_status != "queued"))
+                    self._persist_settled_summary_fields(
+                        record,
+                        require_state_file=bool(pid or prev_status != "queued" or record.get("state_seeded")),
+                    )
                 elif record["status"] == "stopping":
                     if os.name == "nt":
                         verified_stop = bool(pid_id and _pid_identity_matches(pid, pid_id))
@@ -1102,7 +1111,7 @@ class Jobs:
                         record["cleanup_resolved"] = True
                         for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
-                        self._persist_settled_summary_fields(record)
+                        self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
                 else:
                     pid = record.get("pid")
@@ -1114,7 +1123,7 @@ class Jobs:
                         record["cleanup_resolved"] = True
                         for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
-                        self._persist_settled_summary_fields(record)
+                        self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
             if dirty:
                 try:
@@ -1800,7 +1809,7 @@ class Jobs:
                     live_rec.update(status="stopped", error=None)
                     if live_rec.get("output_dir"):
                         self._restore_drain_operation_if_needed(Path(live_rec["output_dir"]), live_rec)
-                    self._persist_settled_summary_fields(live_rec)
+                    self._persist_settled_summary_fields(live_rec, require_state_file=True)
                     try:
                         self.save(live_rec)
                     except OSError:
@@ -1808,7 +1817,7 @@ class Jobs:
                     self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                     self.invalidate_summary_cache(identifier)
             record = dict(live_rec)
-            result = {k: v for k, v in record.items() if k not in ("pid", "lang")}
+            result = {k: v for k, v in record.items() if k not in ("pid", "lang", "state_seeded")}
             if not full:
                 return result
         from . import segments
@@ -1871,13 +1880,21 @@ class Jobs:
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
             json_corrupt = bool(state_unreadable or context.get("state_unreadable"))
             has_unsettled = bool(blocking_items)
+            legacy_untracked = (
+                record.get("status") in RESUMABLE_STATUSES
+                and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+            )
             if (
                 not has_unsettled
                 and not json_corrupt
                 and not record.get("demo")
-                and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
             ):
-                if _missing_expected_state_file(out, record) is not None:
+                if _missing_expected_state_file(
+                    out,
+                    record,
+                    require_operation_files=bool(record.get("state_unreadable")),
+                ) is not None:
                     has_unsettled = bool(record.get("has_unsettled_tasks"))
                     json_corrupt = True
             result["has_unsettled_tasks"] = has_unsettled
@@ -2271,9 +2288,9 @@ class Jobs:
         except OSError:
             return None
 
-    def _compute_disk_summary(self, record: dict) -> dict:
+    def _compute_disk_summary(self, record: dict, *, check_legacy_untracked: bool = True) -> dict:
         out = Path(record["output_dir"])
-        base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary")}
+        base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary", "state_seeded")}
         req_path = control.safe_inputs_child(out, "request.json")
         req, _ = _safe_read_json_dict(req_path) if req_path is not None else (None, True)
         title = record.get("title") or _extract_job_title(req, out)
@@ -2372,13 +2389,22 @@ class Jobs:
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
             state_unreadable = bool(state_unreadable or cost_bad)
             has_unsettled = bool(blocking_items)
+            legacy_untracked = (
+                check_legacy_untracked
+                and record.get("status") in RESUMABLE_STATUSES
+                and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+            )
             if (
                 not has_unsettled
                 and not state_unreadable
                 and not record.get("demo")
-                and (record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
             ):
-                if _missing_expected_state_file(out, record) is not None:
+                if _missing_expected_state_file(
+                    out,
+                    record,
+                    require_operation_files=bool(record.get("state_unreadable")),
+                ) is not None:
                     has_unsettled = bool(record.get("has_unsettled_tasks"))
                     state_unreadable = True
         else:
@@ -2611,7 +2637,7 @@ class Jobs:
                 record["cleanup_resolved"] = True
                 for stale_key in ("progress_summary", "cost_cny"):
                     record.pop(stale_key, None)
-                self._persist_settled_summary_fields(record)
+                self._persist_settled_summary_fields(record, require_state_file=True)
                 changed = True
             if changed and jid:
                 self.save(record)
@@ -2810,6 +2836,8 @@ class Jobs:
                 "title": title, "frames_total": frames_total, "clips_total": clips_total,
                 "log_alert_seq": 0, "log_alert_counts": {"warn": 0, "error": 0},
             }
+            if not request["demo"]:
+                record["state_seeded"] = True
             self.records[identifier] = record
             self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
             self.save(record)
@@ -3139,11 +3167,16 @@ class Jobs:
         if "operation" not in request:
             request = {**request, "operation": op_name}
         _validate_request_json_size(request)
+        out_dir = Path(record["output_dir"])
         if record["kind"] == "film":
             from .storyboard import review_state
-            out = Path(record["output_dir"])
-            write_json(out / "inputs" / "review.json", review_state(out, strict=True))
-        write_json(Path(record["output_dir"]) / "inputs" / "request.json", request)
+            write_json(out_dir / "inputs" / "review.json", review_state(out_dir, strict=True))
+        write_json(out_dir / "inputs" / "request.json", request)
+        if not record.get("demo"):
+            safe_st = control.safe_output_child(out_dir, "state.json")
+            if safe_st is not None and not safe_st.exists():
+                write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
+            record["state_seeded"] = True
         self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
         if popped_uncleaned is not None:
@@ -3358,7 +3391,7 @@ class Jobs:
                     record.update(status="stopped", error=None)
                     if record.get("output_dir"):
                         self._restore_drain_operation_if_needed(Path(record["output_dir"]), record)
-                    self._persist_settled_summary_fields(record)
+                    self._persist_settled_summary_fields(record, require_state_file=True)
                     try:
                         self.save(record)
                     except OSError:
@@ -3449,7 +3482,7 @@ class Jobs:
                             for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
                                 cur.pop(stale_key, None)
                             cur.update(status="failed", error=err_text, cleanup_failed=True)
-                            self._persist_settled_summary_fields(cur)
+                            self._persist_settled_summary_fields(cur, require_state_file=True)
                             try:
                                 self.save(cur)
                             except OSError:
@@ -3599,7 +3632,11 @@ class Jobs:
                         and not record.get("demo")
                         and (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
                     ):
-                        missing_file = _missing_expected_state_file(out_dir, record)
+                        missing_file = _missing_expected_state_file(
+                            out_dir,
+                            record,
+                            require_operation_files=bool(record.get("state_unreadable")),
+                        )
                         if missing_file is not None:
                             unreadable = True
                             blocking.append({
@@ -4174,7 +4211,8 @@ class Jobs:
 
     def _persist_settled_summary_fields(self, record, *, require_state_file: bool = False):
         try:
-            summary = self._compute_disk_summary(record)
+            prev_has_unsettled = bool(record.get("has_unsettled_tasks"))
+            summary = self._compute_disk_summary(record, check_legacy_untracked=False)
             record["title"] = summary["title"]
             record["progress_summary"] = dict(summary["progress"])
             record["frames_total"] = summary["progress"]["frames_total"]
@@ -4182,12 +4220,18 @@ class Jobs:
             record["cost_cny"] = summary["cost_cny"]
             record["has_unsettled_tasks"] = summary["has_unsettled_tasks"]
             state_unreadable = bool(summary["state_unreadable"])
+            check_missing = bool(require_state_file or (prev_has_unsettled and not summary["has_unsettled_tasks"]))
             if (
-                require_state_file
+                check_missing
                 and not state_unreadable
                 and not record.get("demo")
                 and record.get("output_dir")
-                and _missing_expected_state_file(Path(record["output_dir"]), record) is not None
+                and _missing_expected_state_file(
+                    Path(record["output_dir"]),
+                    record,
+                    require_operation_files=bool(require_state_file or prev_has_unsettled),
+                )
+                is not None
             ):
                 state_unreadable = True
             record["state_unreadable"] = state_unreadable
@@ -4218,7 +4262,10 @@ class Jobs:
         try:
             if request.get("_restore_operation") and record.get("output_dir"):
                 self._restore_drain_operation_if_needed(Path(record["output_dir"]), record, request)
-            self._persist_settled_summary_fields(record)
+            self._persist_settled_summary_fields(
+                record,
+                require_state_file=bool(child is not None or record.get("state_seeded")),
+            )
             try:
                 self.save(record)
             except OSError:
@@ -4297,7 +4344,7 @@ class Jobs:
                 if st_path is None:
                     raise OSError("Unsafe state.json path")
                 st_doc, st_bad = _safe_read_state_json_dict(st_path)
-                if st_bad:
+                if st_bad or (not request["demo"] and st_doc is None):
                     raise OSError("Unreadable state.json")
                 st_doc = st_doc or {}
                 if st_doc.get("frame_failures"):

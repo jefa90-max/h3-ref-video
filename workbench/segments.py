@@ -1263,6 +1263,10 @@ def prepare_regeneration(request, number, version, *, prompt=None, prompt_format
     if not (out / 'inputs' / 'assembly.json').exists() and not assembly_status(request)['pending']:
         record_assembly(request)
     write_json(out / 'inputs' / 'segment-edit.json', preparation)
+    staged_state = control.safe_staged_state_path(out, preparation['revision'])
+    if staged_state is not None and not staged_state.exists():
+        staged_state.parent.mkdir(parents=True, exist_ok=True)
+        write_json(staged_state, {'frames': {}, 'segs': {}})
     return preparation['revision']
 
 
