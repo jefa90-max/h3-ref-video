@@ -619,3 +619,84 @@ test("PR 1 legacy-UI adapter handles stopped stage, errorless submission_unknown
   assert.equal(select("resume-hint").textContent, enMessages.resumeBlockedHint);
 });
 
+test("common.js rejects non-empty non-JSON HTTP 200 to keep polling alive and canGenerateVideo allows paused/stopped can_continue jobs", async () => {
+  const enMessages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  const byId = new Map();
+  function element(tag, className = "") {
+    const node = {
+      tagName: String(tag).toUpperCase(), className, textContent: "", value: "",
+      hidden: false, disabled: false, dataset: {}, children: [], events: {}, style: {},
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute(k, v) { this[k] = v; },
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      addEventListener(name, fn) { this.events[name] = fn; },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      scrollIntoView() {},
+    };
+    nodes.push(node);
+    return node;
+  }
+  function select(id) {
+    if (!byId.has(id)) {
+      const node = element("div");
+      node.id = id;
+      if (id === "results-page") node.dataset.jobId = "j-poll";
+      byId.set(id, node);
+    }
+    return byId.get(id);
+  }
+  let scheduledPolls = 0;
+  const context = vm.createContext({
+    URL,
+    localStorage: { getItem: () => "en", setItem() {} },
+    window: { location: { href: "http://127.0.0.1:7860/jobs/j-poll" } },
+    document: {
+      documentElement: { lang: "en" },
+      title: "",
+      getElementById: select,
+      createElement: element,
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((n) => n.className.split(" ").includes(selector.slice(1))),
+    },
+    setTimeout: () => { scheduledPolls += 1; return scheduledPolls; },
+    clearTimeout: () => {},
+    fetch: async (url) => {
+      if (url === "/api/jobs/j-poll") return { ok: true, status: 200, text: async () => "<html>proxy glitch</html>" };
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+    initializeVideoSegments() {}, renderVideoSegments() {}, renderResultTabs() {},
+    initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+  });
+  for (const script of ["common.js", "frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  const state = vm.runInContext("state", context);
+  state.messages = enMessages;
+  state.selectedJob = { id: "j-poll", status: "running" };
+  scheduledPolls = 0;
+
+  // 1. Non-empty non-JSON HTTP 200 throws instead of returning {}, preserving running state & polling retry.
+  await assert.rejects(
+    () => context.request("/api/jobs/j-poll"),
+    (err) => err.status === 200 && err.message.includes("proxy glitch")
+  );
+  await context.refreshJob();
+  assert.equal(state.selectedJob.status, "running");
+  assert.equal(scheduledPolls, 1);
+
+  // 2. canGenerateVideo allows paused and stopped jobs when backend sets can_continue=true, and still rejects running/failed.
+  const readyBase = {
+    can_continue: true,
+    review: { kind: "frames", version: "v1", total: 1 },
+    storyboard: [{ key: "s1-1", url: "/frames/s1-1.png" }],
+  };
+  assert.equal(context.canGenerateVideo({ ...readyBase, status: "succeeded" }), true);
+  assert.equal(context.canGenerateVideo({ ...readyBase, status: "paused" }), true);
+  assert.equal(context.canGenerateVideo({ ...readyBase, status: "stopped" }), true);
+  assert.equal(context.canGenerateVideo({ ...readyBase, status: "running" }), false);
+  assert.equal(context.canGenerateVideo({ ...readyBase, status: "failed" }), false);
+});
+
