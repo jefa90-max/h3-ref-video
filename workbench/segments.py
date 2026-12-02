@@ -1540,19 +1540,22 @@ def _ensure_no_locked_segments(request, context, *, target_number=None):
             raise InputError('segment_locked', number=other_num)
 
 
-_PROMPT_REWRITE_JSON_MAX_BYTES = control.SAFE_JSON_MAX_BYTES - 65536
+def _prompt_rewrite_json_max_bytes() -> int:
+    limit = control.SAFE_JSON_MAX_BYTES
+    return max(1, limit - min(65536, limit // 16))
 
 
 def _validate_rewrite_json_size(payload: dict, *, field: str = 'prompt') -> None:
+    max_bytes = _prompt_rewrite_json_max_bytes()
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
-    if len(encoded) > _PROMPT_REWRITE_JSON_MAX_BYTES:
+    if len(encoded) > max_bytes:
         raise InputError(
             'invalid',
             field=field,
             value=str(len(encoded)),
             reason='number',
             low=0,
-            high=_PROMPT_REWRITE_JSON_MAX_BYTES,
+            high=max_bytes,
         )
 
 

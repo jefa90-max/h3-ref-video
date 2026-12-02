@@ -139,7 +139,11 @@ class RunState:
 SUBMISSION_STOP_GRACE_MAX_SECONDS = 10.0
 SUBMISSION_STOP_GRACE_SECONDS = 2.5
 SUBMISSION_STOP_GRACE_ASYNC_SECONDS = SUBMISSION_STOP_GRACE_SECONDS
-_EDIT_JSON_MAX_BYTES = control.SAFE_JSON_MAX_BYTES - 65536
+
+
+def _edit_json_max_bytes() -> int:
+    limit = control.SAFE_JSON_MAX_BYTES
+    return max(1, limit - min(65536, limit // 16))
 
 
 def _missing_expected_state_file(out_dir: Path, record: dict) -> str | None:
@@ -2808,7 +2812,7 @@ class Jobs:
                 pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
                            "character_reference_paths": characters, "reference_paths": reference_paths,
                            "previous": previous, "task": None, "applied": False}
-                _validate_json_payload_size(pending, field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
+                _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
                 _validate_request_json_size(request)
                 preflight(request, env)
                 if active_pending.get("key") and active_pending.get("key") != key:
@@ -3068,11 +3072,11 @@ class Jobs:
             if operation == "segment":
                 request["segment"] = number
                 request["_segment_preparation"] = segments.regeneration_plan(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
-                _validate_json_payload_size(request["_segment_preparation"], field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
+                _validate_json_payload_size(request["_segment_preparation"], field="prompt", max_bytes=_edit_json_max_bytes())
             elif operation == "rewrite_segment":
                 request["segment"] = number
                 if isinstance(prompt, str):
-                    _validate_json_payload_size({"prompt": prompt}, field="prompt", max_bytes=_EDIT_JSON_MAX_BYTES)
+                    _validate_json_payload_size({"prompt": prompt}, field="prompt", max_bytes=_edit_json_max_bytes())
             elif operation == "rewrite_prompts":
                 request.pop("segment", None)
                 request["rewrite_scope"] = scope
