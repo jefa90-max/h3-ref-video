@@ -9408,14 +9408,36 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
                     headers=headers,
                 )
             self.assertEqual(resp.status_code, 400, resp.get_data(as_text=True))
+            self.assertEqual(resp.get_json().get("code"), "invalid")
+            self.assertEqual(resp.get_json().get("field"), "prompt")
             m_launch.assert_not_called()
             self.assertFalse((out / "inputs" / "prompt-rewrite.json").exists())
             self.assertTrue((out / "inputs" / "segment-edit.json").exists())
 
-            # Direct prepare_rewrite_prompts batch size cap check must also fail before unlinking segment-edit.json.
-            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 64):
-                with self.assertRaises(inputs_mod.InputError):
+            # Direct prepare_rewrite_prompts batch size cap check (cap > state.json & segment-edit.json)
+            # must reject with InputError('invalid', field='prompt') BEFORE unlinking segment-edit.json.
+            min_readable = max(
+                (out / "state.json").stat().st_size,
+                (out / "inputs" / "segment-edit.json").stat().st_size,
+            ) + 64
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", min_readable):
+                with self.assertRaises(inputs_mod.InputError) as batch_ctx:
                     seg_mod.prepare_rewrite_prompts(req, scope="all")
+            self.assertEqual(batch_ctx.exception.key, "invalid")
+            self.assertEqual(batch_ctx.exception.values.get("field"), "prompt")
+            self.assertFalse((out / "inputs" / "prompt-rewrite.json").exists())
+            self.assertTrue((out / "inputs" / "segment-edit.json").exists())
+
+            # Direct prepare_rewrite_segment check: prompt fits single-prompt cap alone, but prompt + baseline
+            # exceeds _prompt_rewrite_json_max_bytes() -> rejects with invalid/prompt before unlinking segment-edit.json.
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", min_readable + 256):
+                small_ok_prompt = "P" * max(1, seg_mod._single_segment_prompt_max_bytes() - 16)
+                with self.assertRaises(inputs_mod.InputError) as single_ctx:
+                    seg_mod.prepare_rewrite_segment(
+                        req, 1, prompt=small_ok_prompt, prompt_format="source", prompt_version=pver, edited=True
+                    )
+            self.assertEqual(single_ctx.exception.key, "invalid")
+            self.assertEqual(single_ctx.exception.values.get("field"), "prompt")
             self.assertFalse((out / "inputs" / "prompt-rewrite.json").exists())
             self.assertTrue((out / "inputs" / "segment-edit.json").exists())
 
@@ -9503,14 +9525,18 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
             self.assertEqual(ctx_alive.exception.key, "alive")
             self.assertIn("sjr1", runner._uncleaned_worker_locks)
 
-            # 2. Once orphan exits, read-only probe (mutate_stale=False) must return False WITHOUT mutating _uncleaned_worker_locks.
+            # 2. Once orphan exits, read-only probe (mutate_stale=False) releases our dead fd to probe worker.lock
+            #    authoritatively while leaving record metadata (cleanup_failed/pid) unmutated on disk.
             live_child.poll.return_value = 0
             with mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False), \
                  mock.patch.object(jobs_mod, "process_alive", return_value=False):
                 owned_ro, _ = runner._record_owns_live_process(rec, mutate_stale=False)
                 self.assertFalse(owned_ro)
-                self.assertIn("sjr1", runner._uncleaned_worker_locks)
+                self.assertTrue(rec.get("cleanup_failed"))
+                self.assertIn("pid", rec)
 
+                # Re-attach a retained handle to exercise direct same-job resume reaping inside _acquire_job_posix_lock.
+                runner._uncleaned_worker_locks["sjr1"] = jobs_mod._acquire_posix_worker_lock(out)
                 # 3. Direct same-job resume (without calling available() first!) must reap the dead handle and succeed.
                 with mock.patch.object(runner, "launch") as m_launch:
                     snap = runner.resume("sjr1", {})
@@ -9575,11 +9601,19 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
                 "segs": {"0": {"zh": "orig", "h3": "h3 orig", "h3_source": "orig", "file": str(out / "clips/seg1.mp4"), "cny": 0.1}},
             }), encoding="utf-8")
 
-            big_source = "A" * (2_800_000)
             ctx0 = seg_mod.read_context(req)
             cards0 = seg_mod.view(req, [], ctx0)
             pver = cards0[0]["prompt_version"]
             cver = cards0[0]["version"]
+
+            # Oversized >=2.8 MiB segment prompt is rejected upfront so 3x state persistence cannot lock out follow-ups.
+            with self.assertRaises(Exception) as over_ctx:
+                seg_mod.prepare_regeneration(req, 1, cver, prompt="A" * 2_800_000, prompt_format="source", prompt_version=pver)
+            self.assertEqual(getattr(over_ctx.exception, "key", None), "invalid")
+
+            # Accepted large prompt (1.5 MiB) stays within SAFE_JSON_MAX_BYTES in applied segment-edit.json
+            # AND never locks out follow-up regenerate, rewrite_segment, or batch rewrite_prompts.
+            big_source = "A" * 1_500_000
             rev = seg_mod.prepare_regeneration(req, 1, cver, prompt=big_source, prompt_format="source", prompt_version=pver)
             req["segment_revision"] = rev
 
@@ -9607,6 +9641,17 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
             self.assertEqual(set(parsed["active"].keys()), {"revision", "file"})
             ctx_after = seg_mod.read_context(req)
             self.assertFalse(ctx_after["state_unreadable"])
+
+            # Follow-up regenerate, rewrite_segment, and batch rewrite_prompts must all succeed without lockout.
+            cards1 = seg_mod.view(req, [], ctx_after)
+            pver1 = cards1[0]["prompt_version"]
+            cver1 = cards1[0]["version"]
+            plan2 = seg_mod.regeneration_plan(req, 1, cver1, prompt="tiny prompt", prompt_format="source", prompt_version=pver1)
+            self.assertEqual(plan2["prompt"], "tiny prompt")
+            rw_single_rev = seg_mod.prepare_rewrite_segment(req, 1, prompt="tiny prompt", prompt_format="source", prompt_version=pver1, edited=True)
+            self.assertTrue(rw_single_rev)
+            rw_batch_rev = seg_mod.prepare_rewrite_prompts(req, scope="all")
+            self.assertTrue(rw_batch_rev)
 
     # Value: protects=pre-mutation _validate_request_json_size across edit_frame, continue_film, start_video_operation, and resume so oversized request.json never commits partial disk mutations; fails_when=restart() raises InputError only after _commit_* has already written review.json, frame-edit.json, or unlinked pending files; why_new=prior tests only verified Jobs.create() request size cap, not pre-commit checks in restart callers; seam=none; no_claim=live worker launch
     def test_oversized_request_json_rejected_before_disk_mutations(self):
@@ -9676,6 +9721,220 @@ class ShipPass1SecurityAndRedTeamRegressionsTest(unittest.TestCase):
                 with self.assertRaises(inputs_mod.InputError):
                     runner.start_video_operation("pmcap1", "rewrite_prompts", {}, scope="all")
                 self.assertFalse((out / "inputs" / "prompt-rewrite.json").exists())
+
+
+class ShipPass2CriticalBlockersRegressionsTest(unittest.TestCase):
+    """Regressions for Step 9 Pass 2 blocking security and red-team findings."""
+
+    # Value: protects=cleanup_failed resolution in Jobs.__init__ and _record_owns_live_process preserving has_unsettled_tasks/state_unreadable across _persist_settled_summary_fields so missing state/staged-state files still block unforced DELETE and resume; fails_when=popping has_unsettled_tasks/state_unreadable before _persist_settled_summary_fields wipes both flags to False and permits unforced DELETE/resume when state files vanished; why_new=prior tests never combined cleanup_failed resolution with vanished state.json or staged state.json; seam=none; no_claim=live OS process crash
+    def test_cleanup_failed_resolution_preserves_missing_expected_state_guard(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+
+            # Case 1: Startup recovery (Jobs.__init__) resolves cleanup_failed when staged state.json vanished.
+            out_boot = root / "boot-missing-staged"
+            (out_boot / "inputs").mkdir(parents=True)
+            (out_boot / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_boot / "inputs" / "segment-edit.json").write_text(
+                json.dumps({"number": 1, "revision": "revcf1", "applied": False, "prompt": "p", "prompt_format": "source"}),
+                encoding="utf-8",
+            )
+            boot_rec = {
+                "id": "cfboot1", "kind": "film", "demo": False, "output_dir": str(out_boot),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                "lang": "en", "operation": "segment", "operation_id": "op-cfboot1",
+                "cleanup_failed": True, "pid": 999998, "has_unsettled_tasks": True, "state_unreadable": False,
+            }
+            (storage / "jobs" / "cfboot1.json").write_text(json.dumps(boot_rec), encoding="utf-8")
+
+            with mock.patch.object(jobs_mod, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "process_alive", return_value=False):
+                runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            self.assertFalse(runner.records["cfboot1"]["cleanup_failed"])
+            self.assertTrue(runner.records["cfboot1"]["state_unreadable"])
+            self.assertTrue(runner.records["cfboot1"]["has_unsettled_tasks"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError) as del_ctx:
+                runner.delete("cfboot1", force=False, acknowledge_unsettled=False)
+            self.assertTrue(any(b.get("state") == "state_missing" for b in del_ctx.exception.blocking_items))
+
+            # Case 2: Live _record_owns_live_process(mutate_stale=True) via delete() with vanished root state.json.
+            out_live = root / "live-missing-root-state"
+            (out_live / "inputs").mkdir(parents=True)
+            live_rec = {
+                "id": "cflive1", "kind": "film", "demo": False, "output_dir": str(out_live),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                "lang": "en", "operation": "pipeline", "operation_id": "op-cflive1",
+                "cleanup_failed": True, "pid": 999997, "has_unsettled_tasks": True, "state_unreadable": False,
+            }
+            runner.records["cflive1"] = live_rec
+            runner.save(live_rec)
+            with mock.patch.object(jobs_mod, "worker_locked", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "process_alive", return_value=False):
+                with self.assertRaises(jobs_mod.DeleteBlockedError) as del_ctx2:
+                    runner.delete("cflive1", force=False, acknowledge_unsettled=False)
+            self.assertTrue(any(b.get("state") == "state_missing" for b in del_ctx2.exception.blocking_items))
+            self.assertTrue(runner.records["cflive1"]["state_unreadable"])
+            self.assertTrue(runner.records["cflive1"]["has_unsettled_tasks"])
+
+    # Value: protects=has_active_work() and has_active_video_work() detecting a surviving detached POSIX descendant holding inherited worker.lock after leader exits; fails_when=_record_owns_live_process(mutate_stale=False) skips probe_worker_lock via dead_self_uncleaned_lock and lets /api/runtime/stop tear down an active GPU runtime; why_new=prior tests never spawned a detached start_new_session grandchild inheriting worker.lock alongside _uncleaned_worker_locks; seam=none; no_claim=Windows Job Object semantics (POSIX-only)
+    @unittest.skipIf(os.name == "nt", "POSIX flock & setsid semantics only")
+    def test_has_active_work_still_probes_worker_lock_when_detached_descendant_survives(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "detached-grandchild"
+            (out / "inputs").mkdir(parents=True)
+            lh = jobs_mod._acquire_posix_worker_lock(out)
+            pid_file = root / "grandchild.pid"
+            # Leader spawns a detached grandchild inheriting the locked fd, writes grandchild PID, then exits immediately.
+            leader_code = (
+                "import os, subprocess, sys; "
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                f"start_new_session=True, pass_fds=({lh.fileno()},)); "
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
+            )
+            leader = subprocess.Popen([sys.executable, "-c", leader_code], pass_fds=(lh.fileno(),))
+            leader.wait(timeout=10)
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            try:
+                rec = {
+                    "id": "dg1", "kind": "film", "demo": False, "output_dir": str(out),
+                    "created_at": "2026-12-01T00:00:00+0000", "status": "failed", "error": "cleanup failed",
+                    "lang": "en", "operation": "pipeline", "operation_id": "op-dg1",
+                    "cleanup_failed": True, "pid": leader.pid,
+                }
+                runner.records["dg1"] = rec
+                runner._uncleaned_children["dg1"] = leader
+                runner._uncleaned_worker_locks["dg1"] = lh
+                # Leader has exited (poll()==0), yet detached grandchild still holds worker.lock -> must report active!
+                self.assertTrue(runner.has_active_work())
+                self.assertTrue(runner.has_active_video_work())
+                # Record on disk/memory stays unmutated by read-only probes.
+                self.assertTrue(rec.get("cleanup_failed"))
+            finally:
+                try:
+                    os.kill(gc_pid, 9)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and jobs_mod.probe_worker_lock(out) == "held":
+                    time.sleep(0.02)
+            self.assertFalse(runner.has_active_work())
+            self.assertFalse(runner.has_active_video_work())
+
+    # Value: protects=edit_frame single-frame prompt cap (preventing moderation-recovery deadlock) and aggregate projected state.json / demo-frames.json budgets across frame and segment edits; fails_when=a 5.3 MiB frame edit passes and locks out follow-up edits, demo-frames.json overflows 10 MiB, or cumulative edits push state.json past effective_state_json_max_bytes(); why_new=prior tests checked only individual edit file size without aggregate state.json/demo-frames.json budgets or frame moderation 2x amplification; seam=none; no_claim=live Apimart/RunningHub generation
+    def test_frame_and_multi_item_edits_cannot_lock_out_or_brick_state_json(self):
+        from h3ref import control
+        from workbench import inputs as inputs_mod
+        from workbench import jobs as jobs_mod
+        from workbench import segments as seg_mod
+        from workbench import storyboard as sb_mod
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            script = _sample_film(root, shots=2)
+            out = root / "frame-budget"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            for key in ("s1-1", "s1-2"):
+                Image.new("RGB", (64, 64), "#556677").save(out / "frames" / f"{key}.png")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out / "inputs" / "demo-film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": True, "operation": "pipeline", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec = {
+                "id": "fbud1", "kind": "film", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-fbud1",
+            }
+            runner.records["fbud1"] = rec
+            runner.save(rec)
+
+            # 1. Single frame prompt > _single_frame_prompt_max_bytes() (e.g. 5.3 MiB) is rejected upfront.
+            with self.assertRaises(inputs_mod.InputError) as over_fr:
+                runner.edit_frame("fbud1", "s1-1", "F" * 5_300_000, {}, character_reference_paths=None)
+            self.assertEqual(over_fr.exception.key, "invalid")
+            self.assertEqual(over_fr.exception.values.get("field"), "prompt")
+            self.assertFalse((out / "inputs" / "frame-edit.json").exists())
+
+            # 2. Accepted 2.0 MiB prompt + moderation failure (saving both prompt & failed_prompt)
+            #    still allows follow-up recovery edit without locking out frame-edit.json!
+            (out / "inputs" / "demo-frames.json").write_text(
+                json.dumps({"frames": {"s1-1": {"prompt": "P" * 2_000_000, "failed_prompt": "Q" * 2_000_000, "moderation_error": "policy", "error": "mod"}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(runner, "launch") as m_launch:
+                snap_recov = runner.edit_frame("fbud1", "s1-1", "tiny recovery prompt", {}, character_reference_paths=None)
+            self.assertEqual(snap_recov["status"], "queued")
+            m_launch.assert_called_once()
+            leftover = runner._pending_worker_locks.pop("fbud1", None)
+            if leftover is not None:
+                leftover.close()
+            rec.update(status="succeeded", operation="pipeline")
+            runner.save(rec)
+            (out / "inputs" / "frame-edit.json").unlink(missing_ok=True)
+
+            # 3. Demo mode aggregate demo-frames.json cap: if demo-frames.json is near SAFE_JSON_MAX_BYTES,
+            #    a 2.0 MiB edit on s1-2 must be rejected BEFORE mutating frame-edit.json.
+            (out / "inputs" / "demo-frames.json").write_text(
+                json.dumps({"frames": {"s1-1": {"prompt": "D" * 9_000_000}}}), encoding="utf-8"
+            )
+            with self.assertRaises(inputs_mod.InputError) as demo_agg:
+                runner.edit_frame("fbud1", "s1-2", "E" * 2_000_000, {}, character_reference_paths=None)
+            self.assertEqual(demo_agg.exception.key, "invalid")
+            self.assertEqual(demo_agg.exception.values.get("field"), "prompt")
+            self.assertFalse((out / "inputs" / "frame-edit.json").exists())
+
+            # 4. Non-demo aggregate state.json cap: patch effective_state_json_max_bytes small enough that
+            #    cur state.json + new frame/segment prompt delta exceeds budget, verifying rejection upfront.
+            (out / "inputs" / "demo-frames.json").unlink(missing_ok=True)
+            req_live = {**req, "demo": False}
+            (out / "inputs" / "request.json").write_text(json.dumps(req_live), encoding="utf-8")
+            rec.update(demo=False, status="succeeded", operation="pipeline")
+            runner.save(rec)
+            st_size = (out / "state.json").stat().st_size
+            with mock.patch.object(control, "effective_state_json_max_bytes", return_value=st_size + 1024):
+                with self.assertRaises(inputs_mod.InputError) as live_fr_agg:
+                    runner.edit_frame("fbud1", "s1-1", "G" * 2048, {"APIMART_API_KEY": "sk-test"}, character_reference_paths=None)
+            self.assertEqual(live_fr_agg.exception.key, "invalid")
+            self.assertEqual(live_fr_agg.exception.values.get("field"), "prompt")
+            self.assertFalse((out / "inputs" / "frame-edit.json").exists())
+
+            # Segment aggregate state.json check via regeneration_plan also rejects when state.json would overflow.
+            (out / "clips").mkdir(parents=True, exist_ok=True)
+            (out / "clips" / "seg1.mp4").write_bytes(b"clip")
+            (out / "state.json").write_text(
+                json.dumps({"frames": {}, "segs": {"0": {"zh": "ok", "h3": "h3", "h3_source": "ok", "file": str(out / "clips/seg1.mp4")}}}),
+                encoding="utf-8",
+            )
+            ctx_seg = seg_mod.read_context(req_live)
+            card0 = seg_mod.view(req_live, [], ctx_seg)[0]
+            st_size_seg = (out / "state.json").stat().st_size
+            with mock.patch.object(control, "effective_state_json_max_bytes", return_value=st_size_seg + 1024):
+                with self.assertRaises(inputs_mod.InputError) as seg_agg:
+                    seg_mod.regeneration_plan(
+                        req_live, 1, card0["version"],
+                        prompt="S" * 512, prompt_format="source", prompt_version=card0["prompt_version"],
+                    )
+            self.assertEqual(seg_agg.exception.key, "invalid")
+            self.assertEqual(seg_agg.exception.values.get("field"), "prompt")
 
 
 if __name__ == "__main__":
