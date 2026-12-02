@@ -146,6 +146,49 @@ def _edit_json_max_bytes() -> int:
     return max(1, limit - min(65536, limit // 16))
 
 
+def _single_frame_prompt_max_bytes() -> int:
+    # Frame records can persist both prompt and failed_prompt (2x), and a subsequent
+    # frame-edit.json embeds previous (2x) plus the new prompt (1x) = 3x. Bounding a
+    # single prompt to 1/4 of the edit cap prevents follow-up & moderation-recovery lockouts.
+    return max(1, _edit_json_max_bytes() // 4)
+
+
+def _validate_projected_frame_storage_size(out: Path, prompt: str, *, demo: bool) -> None:
+    prompt_bytes = len(json.dumps(prompt, ensure_ascii=False).encode("utf-8"))
+    single_cap = _single_frame_prompt_max_bytes()
+    if prompt_bytes > single_cap:
+        raise InputError(
+            "invalid",
+            field="prompt",
+            value=str(prompt_bytes),
+            reason="number",
+            low=0,
+            high=single_cap,
+        )
+    # Moderation failure (save_frame_failure) stores failed_prompt alongside existing prompt,
+    # so worst-case growth on top of the current file is prompt_bytes + metadata overhead.
+    delta = prompt_bytes + 4096
+    if demo:
+        target = control.safe_inputs_child(out, "demo-frames.json")
+        cur_bytes = target.stat().st_size if target is not None and target.is_file() else 0
+        budget = _edit_json_max_bytes()
+    else:
+        target = control.safe_output_child(out, "state.json")
+        cur_bytes = target.stat().st_size if target is not None and target.is_file() else 0
+        state_cap = control.effective_state_json_max_bytes()
+        budget = max(1, state_cap - min(65536, state_cap // 16))
+    projected = cur_bytes + delta
+    if projected > budget:
+        raise InputError(
+            "invalid",
+            field="prompt",
+            value=str(projected),
+            reason="number",
+            low=0,
+            high=budget,
+        )
+
+
 def _missing_expected_state_file(out_dir: Path, record: dict) -> str | None:
     """Return the path of a missing expected state/pending file when prior state is known, else None."""
     safe_st = control.safe_output_child(out_dir, "state.json")
@@ -996,7 +1039,7 @@ class Jobs:
                         record.pop("pid_identity", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
-                        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                        for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
                         self._persist_settled_summary_fields(record)
                         dirty = True
@@ -1008,7 +1051,7 @@ class Jobs:
                         record.pop("pid_identity", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
-                        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                        for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
                         self._persist_settled_summary_fields(record)
                         dirty = True
@@ -2405,7 +2448,6 @@ class Jobs:
         if os.name != "nt":
             out_dir = record.get("output_dir")
             reused = _pid_reused(pid, record.get("pid_identity"))
-            dead_self_uncleaned_lock = False
             if uncleaned_lock is not None:
                 child_alive = False
                 if uncleaned is not None and callable(getattr(uncleaned, "poll", None)):
@@ -2418,10 +2460,7 @@ class Jobs:
                 )
                 if child_alive or group_or_pid_alive:
                     return True, pid or jid
-                if mutate_stale:
-                    self._release_uncleaned_worker_lock(jid)
-                else:
-                    dead_self_uncleaned_lock = True
+                self._release_uncleaned_worker_lock(jid)
             skip_self_lock = False
             if _held_lock_dir is not None and out_dir and worker_locked is _DEFAULT_WORKER_LOCKED:
                 try:
@@ -2430,7 +2469,7 @@ class Jobs:
                     )
                 except OSError:
                     skip_self_lock = False
-            if skip_self_lock or dead_self_uncleaned_lock:
+            if skip_self_lock:
                 lock_state = "unlocked"
             elif worker_locked is _DEFAULT_WORKER_LOCKED:
                 lock_state = probe_worker_lock(out_dir)
@@ -2482,7 +2521,7 @@ class Jobs:
             if cleanup_failed:
                 record["cleanup_failed"] = False
                 record["cleanup_resolved"] = True
-                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                for stale_key in ("progress_summary", "cost_cny"):
                     record.pop(stale_key, None)
                 self._persist_settled_summary_fields(record)
                 changed = True
@@ -2812,6 +2851,7 @@ class Jobs:
                 pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
                            "character_reference_paths": characters, "reference_paths": reference_paths,
                            "previous": previous, "task": None, "applied": False}
+                _validate_projected_frame_storage_size(out, prompt, demo=bool(request.get("demo")))
                 _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
                 _validate_request_json_size(request)
                 preflight(request, env)
@@ -3076,7 +3116,7 @@ class Jobs:
             elif operation == "rewrite_segment":
                 request["segment"] = number
                 if isinstance(prompt, str):
-                    _validate_json_payload_size({"prompt": prompt}, field="prompt", max_bytes=_edit_json_max_bytes())
+                    segments._validate_single_segment_prompt_size(prompt, field="prompt")
             elif operation == "rewrite_prompts":
                 request.pop("segment", None)
                 request["rewrite_scope"] = scope

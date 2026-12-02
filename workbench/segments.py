@@ -1215,6 +1215,10 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
         if issues:
             raise InputError('segment_h3_invalid', field='prompt', detail='; '.join(issues)[:250])
         prompt = film.rewrite.strip_h3_wrappers(prompt)
+    if edited and isinstance(prompt, str):
+        _validate_single_segment_prompt_size(prompt, field='prompt')
+    if isinstance(prompt, str):
+        _validate_projected_state_json_size(out, _projected_segment_state_delta(prompt, previous), field='prompt')
     clean_previous = {k: v for k, v in previous.items() if k not in ('unapplied_edit', 'attempt_blocked')}
     n_pics = len(automatic['pictures'])
     preserve_paired_source = bool(
@@ -1545,6 +1549,52 @@ def _prompt_rewrite_json_max_bytes() -> int:
     return max(1, limit - min(65536, limit // 16))
 
 
+def _single_segment_prompt_max_bytes() -> int:
+    # Segment records persist up to 3x copies (zh, h3_source, prompt_override.text) plus
+    # optional unapplied_edit.prompt (4x), and a follow-up segment-edit.json or
+    # prompt-rewrite.json embeds previous + the new prompt (5x). Capping one prompt to
+    # 1/6 of the edit cap ensures accepted prompts never lock out follow-up edits/rewrites.
+    return max(1, _prompt_rewrite_json_max_bytes() // 6)
+
+
+def _validate_single_segment_prompt_size(prompt_text: str, *, field: str = 'prompt') -> None:
+    max_bytes = _single_segment_prompt_max_bytes()
+    encoded_len = len(json.dumps(prompt_text, ensure_ascii=False).encode('utf-8'))
+    if encoded_len > max_bytes:
+        raise InputError(
+            'invalid',
+            field=field,
+            value=str(encoded_len),
+            reason='number',
+            low=0,
+            high=max_bytes,
+        )
+
+
+def _validate_projected_state_json_size(out: Path, delta_bytes: int, *, field: str = 'prompt') -> None:
+    st_path = control.safe_output_child(out, 'state.json')
+    cur_bytes = st_path.stat().st_size if st_path is not None and st_path.is_file() else 0
+    state_cap = control.effective_state_json_max_bytes()
+    budget = max(1, state_cap - min(65536, state_cap // 16))
+    projected = cur_bytes + max(0, int(delta_bytes))
+    if projected > budget:
+        raise InputError(
+            'invalid',
+            field=field,
+            value=str(projected),
+            reason='number',
+            low=0,
+            high=budget,
+        )
+
+
+def _projected_segment_state_delta(prompt_text: str, previous: dict | None) -> int:
+    prompt_bytes = len(json.dumps(prompt_text, ensure_ascii=False).encode('utf-8'))
+    prev_bytes = len(json.dumps(previous, ensure_ascii=False).encode('utf-8')) if previous else 0
+    # Worst case covers zh, h3_source, prompt_override.text, h3/clip_prompts, and unapplied_edit.
+    return max(0, 5 * prompt_bytes + 8192 - prev_bytes)
+
+
 def _validate_rewrite_json_size(payload: dict, *, field: str = 'prompt') -> None:
     max_bytes = _prompt_rewrite_json_max_bytes()
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
@@ -1598,6 +1648,9 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
         source_text = effective_default.strip()
         if not source_text:
             raise InputError('segment_prompt', number=number)
+    if is_edited:
+        _validate_single_segment_prompt_size(source_text, field='prompt')
+    _validate_projected_state_json_size(out, _projected_segment_state_delta(source_text, previous), field='prompt')
     revision = uuid.uuid4().hex
     _validate_rewrite_json_size({
         'mode': 'single',
@@ -1710,15 +1763,21 @@ def prepare_rewrite_prompts(request, scope='missing'):
         out, request, base_records=preview_records, archive_single_except=0,
     )
     preview_ctx = {**context, 'records': preview_records, 'pending': {}, 'prompt_rewrite': {}}
+    preview_targets = _collect_batch_targets(preview_ctx)
     _validate_rewrite_json_size({
         'mode': 'batch',
         'scope': scope,
         'revision': revision,
-        'targets': _collect_batch_targets(preview_ctx),
+        'targets': preview_targets,
         'completed': [],
         'errors': {},
         'applied': False,
     }, field='prompt')
+    batch_delta = sum(
+        _projected_segment_state_delta(item['prompt'], preview_ctx['records'].get(str(item['number'] - 1)))
+        for item in preview_targets
+    )
+    _validate_projected_state_json_size(out, batch_delta, field='prompt')
     if raw_pending and not raw_pending.get('applied'):
         reconcile_pending_segment(out, keep_pending=False, supersede=False)
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
