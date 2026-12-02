@@ -1419,7 +1419,7 @@ def create_app(storage=None, env_path=None):
                         context={"job_id": identifier, "file": "inputs/request.json"},
                         recovery={"action": "ask_human", "side_effects": "none"},
                     )
-                saved = json.loads(raw_bytes.decode("utf-8"))
+                saved = json.loads(raw_bytes.decode("utf-8-sig"))
         except json.JSONDecodeError as exc:
             return job_problem(
                 "job_prefill_corrupt",

@@ -1116,9 +1116,6 @@ class ColabRuntimeManager:
             truncated = bool(st.logs_truncated or len(st.logs) > cap or byte_trimmed)
             return trimmed, truncated
 
-    def _logs_tail(self, slot: str = "primary", environ=None) -> list[str]:
-        return self._bounded_logs_tail(slot, environ)[0]
-
     def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
         cleaned = line.rstrip("\r\n")
         if not cleaned:

@@ -1037,16 +1037,17 @@ class Jobs:
                         lock_held = lock_busy
                     locked = lock_busy or (not reused and _posix_group_alive(pid))
                 if not locked:
+                    prev_status = record["status"]
                     record.pop("pid", None)
                     record.pop("pid_identity", None)
                     record.pop("stop_requested", None)
-                    if record["status"] == "stopping":
+                    if prev_status == "stopping":
                         record.update(status="stopped", error=None)
                     else:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                     if out_dir:
                         self._restore_drain_operation_if_needed(out_dir, record)
-                    self._persist_settled_summary_fields(record, require_state_file=True)
+                    self._persist_settled_summary_fields(record, require_state_file=bool(pid or prev_status != "queued"))
                 elif record["status"] == "stopping":
                     if os.name == "nt":
                         verified_stop = bool(pid_id and _pid_identity_matches(pid, pid_id))
@@ -2792,6 +2793,8 @@ class Jobs:
             output.mkdir(parents=True, exist_ok=True)
             (output / "inputs").mkdir()
             write_json(output / "inputs" / "request.json", request)
+            if not request["demo"]:
+                write_json(output / "state.json", {"frames": {}, "segs": {}} if request["kind"] == "film" else {})
             if request["kind"] == "film":
                 write_json(output / "inputs" / "film.json", request["film"])
                 if snapshot is not None:
