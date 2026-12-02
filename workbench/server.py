@@ -139,7 +139,7 @@ def create_app(storage=None, env_path=None):
     app = Flask(__name__, static_folder="static")
     app.config.update(MAX_CONTENT_LENGTH=32 * 1024 * 1024, TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"])
     jobs = Jobs(root, storage)
-    runtime = colab_runtime.ColabRuntimeManager(storage)
+    runtime = colab_runtime.ColabRuntimeManager(storage, redactor=jobs.redact)
     folder_picker_lock = threading.Lock()
     env_path = Path(env_path or root / ".env")
     app.extensions["jobs"] = jobs
@@ -1220,7 +1220,8 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
         if is_win:
-            if _has_unsafe_windows_reparse_ancestor(raw_out) or control.is_reparse_or_symlink(raw_out):
+            abs_raw_out = Path(os.path.abspath(raw_str))
+            if _has_unsafe_windows_reparse_ancestor(abs_raw_out) or control.is_reparse_or_symlink(abs_raw_out):
                 return job_problem(
                     "open_folder_unsafe_target",
                     message("open_folder_unsafe_target", lang, path=raw_str),
@@ -1520,7 +1521,10 @@ def create_app(storage=None, env_path=None):
         saved, req_bad = control.safe_read_json(req_path, require_dict=True) if req_path is not None else (None, True)
         if req_bad or saved is None:
             raise InputError("film_invalid", detail="unreadable request.json")
-        references = character_references(saved, identifier)
+        if not isinstance(saved.get("output_dir"), str) or not saved["output_dir"].strip():
+            raise InputError("film_invalid", detail="invalid request.json")
+        safe_saved = {**saved, "output_dir": str(out), "demo": bool(saved.get("demo"))}
+        references = character_references(safe_saved, identifier)
         if index >= len(references) or not references[index]["url"]:
             raise InputError("not_found", value=index)
         path = Path(references[index]["path"])
@@ -1528,7 +1532,7 @@ def create_app(storage=None, env_path=None):
 
     @app.get("/api/jobs/<identifier>/frames/<key>/references/<int:index>")
     def frame_reference(identifier, key, index):
-        from .storyboard import _film_source_name, frame_records, load_film_safe, read_json
+        from .storyboard import _film_source_name, frame_records, load_film_safe
         with jobs.lock:
             record = jobs.find(identifier)
             if record["kind"] != "film":
@@ -1542,8 +1546,15 @@ def create_app(storage=None, env_path=None):
         saved, req_bad = control.safe_read_json(req_path, require_dict=True) if req_path is not None else (None, True)
         if req_bad or saved is None:
             raise InputError("film_invalid", detail="unreadable request.json")
+        if (
+            not isinstance(saved.get("output_dir"), str)
+            or not saved["output_dir"].strip()
+            or saved.get("frames") not in ("shot", "first", "none")
+        ):
+            raise InputError("film_invalid", detail="invalid request.json")
+        safe_saved = {**saved, "output_dir": str(out), "demo": bool(saved.get("demo"))}
         try:
-            source_name = _film_source_name(out, bool(saved.get("demo")))
+            source_name = _film_source_name(out, bool(safe_saved["demo"]))
             script = load_film_safe(out, source_name, check_images=False, normalized_times=True)
         except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
             raise InputError("film_invalid", detail=str(exc)) from exc
@@ -1551,7 +1562,7 @@ def create_app(storage=None, env_path=None):
         if not (0 <= seg_idx < len(planned)):
             raise InputError("not_found", value=f"{key}/{index}")
         segment = planned[seg_idx]
-        if not any(p["kind"] == "frame" and p["shot"] == shot_idx for p in film.refs(script, segment, saved["frames"])):
+        if not any(p["kind"] == "frame" and p["shot"] == shot_idx for p in film.refs(script, segment, safe_saved["frames"])):
             raise InputError("not_found", value=f"{key}/{index}")
         allowed = {Path(c["picture"]).resolve() for c in script.get("cast") or [] if c.get("picture")}
         if script.get("board"):
@@ -1561,12 +1572,12 @@ def create_app(storage=None, env_path=None):
         fe_path = control.safe_inputs_child(out, "frame-edit.json")
         if fe_path is None:
             raise InputError("film_invalid", detail="unsafe frame-edit.json")
-        try:
-            pending_frame = read_json(fe_path, {})
-        except OSError as exc:
-            raise InputError("film_invalid", detail=str(exc)) from exc
+        pending_frame, fe_bad = control.safe_read_json(fe_path, require_dict=True)
+        if fe_bad:
+            raise InputError("film_invalid", detail="invalid frame-edit.json")
+        pending_frame = pending_frame or {}
         active_pending = pending_frame if pending_frame and not pending_frame.get("applied") and pending_frame.get("key") == key else {}
-        raw_characters = active_pending.get("character_reference_paths") if "character_reference_paths" in active_pending else frame_records(saved).get(key, {}).get("character_reference_paths", default_char_paths)
+        raw_characters = active_pending.get("character_reference_paths") if "character_reference_paths" in active_pending else frame_records(safe_saved).get(key, {}).get("character_reference_paths", default_char_paths)
         characters = film.deduplicate_paths(raw_characters)
         ref_paths = ([script["board"]] if script.get("board") else []) + list(characters)
         if not (0 <= index < len(ref_paths)):

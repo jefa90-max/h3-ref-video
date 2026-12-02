@@ -802,6 +802,7 @@ class ColabRuntimeManager:
         keepalive_retry_cooldown_sec: float = KERNEL_KEEPALIVE_RETRY_COOLDOWN_SEC,
         clock=time.monotonic,
         on_ephemeral_url_change=None,
+        redactor=None,
     ):
         self.storage = Path(storage)
         self.drive_auth_timeout = float(drive_auth_timeout)
@@ -816,6 +817,7 @@ class ColabRuntimeManager:
         self.keepalive_retry_cooldown_sec = float(keepalive_retry_cooldown_sec)
         self._clock = clock
         self._on_ephemeral_url_change = on_ephemeral_url_change
+        self._redactor = redactor
         self._lock = threading.RLock()
         now_init = float(self._clock())
         self._slots: dict[str, _SlotState] = {
@@ -1103,6 +1105,10 @@ class ColabRuntimeManager:
                 self._append_log(f"[nodes] URL sync callback error: {type(exc).__name__}: {exc}", slot=slot_name)
         return old_url, new_url
 
+    def _redact_text(self, text: str) -> str:
+        redactor = self._redactor
+        return str(redactor(text)) if callable(redactor) else text
+
     def _bounded_logs_tail(self, slot: str = "primary", environ=None) -> tuple[list[str], bool]:
         st = self._slot(slot)
         with self._lock:
@@ -1112,12 +1118,13 @@ class ColabRuntimeManager:
             else:
                 cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
             raw = list(st.logs)[-cap:]
-            trimmed, byte_trimmed = _trim_logs_to_byte_budget(raw, STATUS_LOG_SLOT_MAX_BYTES)
-            truncated = bool(st.logs_truncated or len(st.logs) > cap or byte_trimmed)
-            return trimmed, truncated
+            had_truncated = bool(st.logs_truncated or len(st.logs) > cap)
+        redacted = [self._redact_text(str(item)) for item in raw]
+        trimmed, byte_trimmed = _trim_logs_to_byte_budget(redacted, STATUS_LOG_SLOT_MAX_BYTES)
+        return trimmed, bool(had_truncated or byte_trimmed)
 
     def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
-        cleaned = line.rstrip("\r\n")
+        cleaned = self._redact_text(line.rstrip("\r\n"))
         if not cleaned:
             return
         if len(cleaned) > MAX_READER_LINE_BYTES:
@@ -1367,10 +1374,8 @@ class ColabRuntimeManager:
             s_active = "stopping" if self._is_stopping(s_slot) else s_slot.active_state
             p_auth_url, p_error, p_logs_raw = p_slot.auth_url, p_slot.last_error, list(p_slot.logs)[-log_cap:]
             s_auth_url, s_error, s_logs_raw = s_slot.auth_url, s_slot.last_error, list(s_slot.logs)[-log_cap:]
-            p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(p_logs_raw, STATUS_LOG_SLOT_MAX_BYTES)
-            s_logs, s_byte_trimmed = _trim_logs_to_byte_budget(s_logs_raw, STATUS_LOG_SLOT_MAX_BYTES)
-            p_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap or p_byte_trimmed)
-            s_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap or s_byte_trimmed)
+            p_had_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap)
+            s_had_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap)
             p_alert_seq, p_alert_counts = p_slot.log_tracker.seq, p_slot.log_tracker.counts
             s_alert_seq, s_alert_counts = s_slot.log_tracker.seq, s_slot.log_tracker.counts
             cli_auth_id = self._cli_auth.auth_id
@@ -1379,6 +1384,17 @@ class ColabRuntimeManager:
             cli_auth_error = self._cli_auth.error
             cli_auth_keyring_warning = self._cli_auth.keyring_warning
             cli_auth_hint_initial = self._cli_auth_required_hint
+
+        p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(
+            [self._redact_text(str(item)) for item in p_logs_raw],
+            STATUS_LOG_SLOT_MAX_BYTES,
+        )
+        s_logs, s_byte_trimmed = _trim_logs_to_byte_budget(
+            [self._redact_text(str(item)) for item in s_logs_raw],
+            STATUS_LOG_SLOT_MAX_BYTES,
+        )
+        p_truncated = bool(p_had_truncated or p_byte_trimmed)
+        s_truncated = bool(s_had_truncated or s_byte_trimmed)
 
         primary_url = self._primary_url(settings, sec_url)
         p_node = probed_by_url.get(primary_url) if primary_url else None

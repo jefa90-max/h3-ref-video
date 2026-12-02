@@ -412,7 +412,13 @@ def estimate_cny(seconds: float) -> float:
     return 0.0
 
 
-def submit(g: dict, *, base_url: str | None = None, api_key: str | None = None) -> str:
+def submit(
+    g: dict,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    should_pause=None,
+) -> str:
     base, key = _resolve_endpoint(base_url, api_key)
     try:
         out = http.request(
@@ -422,6 +428,7 @@ def submit(g: dict, *, base_url: str | None = None, api_key: str | None = None) 
             timeout=90,
             tries=1,
             extra_headers=_headers(),
+            should_pause=should_pause,
         )
     except http.HTTPResponseError as exc:
         if _is_ngrok_offline_error(exc):
@@ -473,8 +480,16 @@ def submit_with_retry(
         raise
     try:
         if base_url is None and api_key is None:
-            return submit(g)
-        return submit(g, base_url=base_url, api_key=api_key)
+            if checker is None:
+                return submit(g)
+            return submit(g, should_pause=checker)
+        if checker is None:
+            return submit(g, base_url=base_url, api_key=api_key)
+        return submit(g, base_url=base_url, api_key=api_key, should_pause=checker)
+    except control.JobPaused:
+        if record_submission:
+            record_submission(False)
+        raise
     except RuntimeError as exc:
         if (isinstance(exc, SubmissionRejected) or _is_tunnel_offline_error(exc)) and record_submission:
             record_submission(False)

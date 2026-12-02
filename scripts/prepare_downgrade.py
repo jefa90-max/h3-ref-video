@@ -204,7 +204,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                                     if lock_state == "unreadable":
                                         blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
                                         continue
-                if os.name != "nt" and status == "interrupted" and not pid_reused and _posix_group_alive(pid):
+                if os.name != "nt" and pid and not pid_reused and _posix_group_alive(pid):
                     blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
                     continue
                 skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or had_posix_lock)
@@ -250,8 +250,13 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                                 status != "succeeded"
                                 and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
                             )
+                            check_ops = bool(
+                                record.get("has_unsettled_tasks")
+                                or record.get("state_unreadable")
+                                or legacy_untracked
+                            )
                             if (
-                                (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
+                                check_ops
                                 and (safe_st is None or not safe_st.exists())
                             ):
                                 blockers.append(
@@ -259,24 +264,24 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                                 )
                                 continue
                             if (
-                                record.get("has_unsettled_tasks")
+                                check_ops
                                 and record.get("operation") == "frame"
                                 and (safe_fe is None or not safe_fe.exists())
                             ):
                                 blockers.append(
-                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/frame-edit.json while record flags unsettled frame task; inspect before downgrading"
+                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/frame-edit.json while record flags unsettled or unreadable frame state; inspect before downgrading"
                                 )
                                 continue
                             if (
-                                record.get("has_unsettled_tasks")
+                                check_ops
                                 and record.get("operation") == "segment"
                                 and (safe_se is None or not safe_se.exists())
                             ):
                                 blockers.append(
-                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/segment-edit.json while record flags unsettled segment task; inspect before downgrading"
+                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/segment-edit.json while record flags unsettled or unreadable segment state; inspect before downgrading"
                                 )
                                 continue
-                            if record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
+                            if check_ops and safe_se is not None and safe_se.exists():
                                 seg_edit, se_bad = _safe_read_json_dict(safe_se)
                                 if se_bad:
                                     blockers.append(
@@ -288,21 +293,48 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                                     staged_p = control.safe_staged_state_path(out_dir, rev)
                                     if staged_p is None or not staged_p.exists():
                                         blockers.append(
-                                            f"job {jid}: inputs/segment-{rev}/state.json is missing while record flags unsettled segment task; inspect before downgrading"
+                                            f"job {jid}: inputs/segment-{rev}/state.json is missing while record flags unsettled or unreadable segment state; inspect before downgrading"
                                         )
                                         continue
 
+                restore_req: tuple[Path, dict] | None = None
+                if status in ("paused", "stopped") and record.get("kind") == "film" and out_dir is not None and out_state == "dir":
+                    req_path = control.safe_inputs_child(out_dir, "request.json")
+                    if req_path is None:
+                        blockers.append(
+                            f"job {jid}: inputs/request.json is unsafe; inspect before downgrading"
+                        )
+                        continue
+                    req_doc, req_bad = _safe_read_json_dict(req_path)
+                    if req_bad:
+                        blockers.append(
+                            f"job {jid}: inputs/request.json is unreadable; inspect before downgrading"
+                        )
+                        continue
+                    if isinstance(req_doc, dict) and req_doc.get("_restore_operation") == "frame":
+                        restore_req = (req_path, req_doc)
+
                 if status in ("paused", "stopped"):
-                    candidates.append((path, record))
+                    candidates.append((path, record, restore_req))
 
             if blockers:
                 return 0, [], blockers
 
             converted_ids: list[str] = []
-            for path, record in candidates:
+            for path, record, restore_req in candidates:
                 updated = dict(record)
                 updated["status"] = "interrupted"
                 updated.pop("pid", None)
+                if restore_req is not None:
+                    req_path, req_doc = restore_req
+                    updated["operation"] = "frame"
+                    if not dry_run:
+                        restored = dict(req_doc)
+                        restored["operation"] = "frame"
+                        restored.pop("_restore_operation", None)
+                        restored.pop("drain_only", None)
+                        restored.pop("drain_no_assemble", None)
+                        write_json(req_path, restored)
                 if not dry_run:
                     write_json(path, updated)
                 converted_ids.append(str(updated.get("id") or path.stem))

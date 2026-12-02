@@ -12,7 +12,7 @@ Object.assign(state, {
 });
 
 function canGenerateVideo(job) {
-  if (!job?.can_continue || job.status !== "succeeded" || !job.review?.version) return false;
+  if (!job?.can_continue || !["succeeded", "paused", "stopped"].includes(job.status) || !job.review?.version) return false;
   const frames = job.storyboard || [];
   return job.review.kind === "script" || (frames.length === job.review.total && frames.every((frame) => frame.url));
 }
