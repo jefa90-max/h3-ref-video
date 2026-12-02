@@ -1561,6 +1561,31 @@ class ColabRuntimeTest(unittest.TestCase):
             self.assertIn("LATEST_PRIMARY_LINE", st["logs"][-1])
             self.assertIn("LATEST_SECONDARY_LINE", st["managed_nodes"][1]["logs"][-1])
 
+    # Value: protects=ColabRuntimeManager.status single-line byte budget suffix truncation when latest CJK log line exceeds 128 KiB JSON; fails_when=_trim_logs_to_byte_budget drops the lone oversized line, overflows STATUS_LOG_SLOT_MAX_BYTES, or slices prefix instead of tail; why_new=test_status_enforces_total_log_byte_budget only uses 48 KiB lines plus a short latest line so the if-not-kept binary search never runs; seam=none; no_claim=real Colab stdout streaming or terminal encoding (unit test via ColabRuntimeManager.status with mocked probe_comfyui)
+    def test_status_truncates_single_oversized_unicode_log_line_to_budget(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            mgr._append_log("OLDER_SHORT_LINE", slot="primary")
+            # 40,000 CJK chars stays under _MAX_COLAB_LINE_CHARS (65,536) yet JSON-escapes to ~240 KiB (> 128 KiB slot budget).
+            oversized_cjk = ("中" * 40000) + "TAIL_END_MARKER"
+            mgr._append_log(oversized_cjk, slot="primary")
+            env = {"COMFYUI_URL": "https://demo.trycloudflare.com", "COLAB_BIN": ""}
+            with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+                 patch.object(colab_runtime, "find_colab_bin", return_value=None):
+                st = mgr.status(env)
+            self.assertTrue(st["logs_truncated"])
+            self.assertTrue(st["managed_nodes"][0]["logs_truncated"])
+            self.assertEqual(len(st["logs"]), 1)
+            kept_line = st["logs"][0]
+            self.assertTrue(kept_line.startswith("[...truncated...] "))
+            self.assertTrue(kept_line.endswith("TAIL_END_MARKER"))
+            self.assertLessEqual(
+                len(json.dumps(kept_line, ensure_ascii=True)) + 2,
+                colab_runtime.STATUS_LOG_SLOT_MAX_BYTES,
+            )
+            self.assertEqual(st["managed_nodes"][0]["logs"], st["logs"])
+
 
 if __name__ == "__main__":
     unittest.main()

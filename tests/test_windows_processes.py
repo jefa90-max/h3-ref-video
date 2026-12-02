@@ -312,6 +312,34 @@ class WindowsJobOwnership(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 processes.windows_terminate_verified_pid(4321, None)
 
+    # Value: protects=workbench/processes.py windows_terminate_verified_pid fail-closed on ERROR_ACCESS_DENIED ('inaccessible'); fails_when='inaccessible' is treated as PID exit/mismatch before or after TerminateProcess failure; why_new=prior test only checked matched and mismatched FILETIME identities, not 'inaccessible'; seam=none; no_claim=real Win32 kernel32 execution (mocked WinDLL)
+    def test_windows_terminate_verified_pid_fails_closed_on_inaccessible(self):
+        expected = "win:8589939252"
+        # 1. Pre-check returns 'inaccessible' -> must raise PermissionError, not silently return None.
+        with patch.object(processes, "windows_process_create_time", return_value="inaccessible"):
+            with self.assertRaises(PermissionError):
+                processes.windows_terminate_verified_pid(4321, expected)
+
+        # 2. TerminateProcess fails and post-check returns 'inaccessible' -> must raise WinError, not return None.
+        fake_kernel = Mock()
+        fake_kernel.OpenProcess.return_value = 0x556
+        fake_kernel.CloseHandle.return_value = 1
+        fake_kernel.TerminateProcess.return_value = 0
+
+        def _fill_times(_h, created_ptr, _ex, _kt, _ut):
+            created_ptr._obj.dwLowDateTime = 0x00001234
+            created_ptr._obj.dwHighDateTime = 0x00000002
+            return 1
+
+        fake_kernel.GetProcessTimes.side_effect = _fill_times
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=fake_kernel), \
+             patch.object(processes.ctypes, "get_last_error", create=True, return_value=5), \
+             patch.object(processes.ctypes, "WinError", create=True, side_effect=lambda c: OSError(c, f"WinError {c}")), \
+             patch.object(processes, "windows_process_create_time", side_effect=[expected, "inaccessible"]):
+            with self.assertRaisesRegex(OSError, "WinError 5"):
+                processes.windows_terminate_verified_pid(4321, expected)
+        fake_kernel.CloseHandle.assert_called_once_with(0x556)
+
 
 
 @unittest.skipIf(os.name == "nt", "requires POSIX process groups")
