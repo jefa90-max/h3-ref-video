@@ -8550,6 +8550,54 @@ class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCas
                     self.assertEqual(resp.get_json()["code"], "open_folder_unsafe_target")
                 run_spy.assert_not_called()
 
+    # Value: protects=workbench/server.py Windows local NTFS ancestor junction allowlisting and h3ref/control.py _normalize_platform_root_alias host-OS isolation; fails_when=POSIX _has_symlink_ancestor blocks valid Windows local ancestor junctions or mocked sys.platform='darwin' rewrites Linux /tmp to nonexistent /private/tmp; why_new=prior tests used unresolved macOS /var paths that hid Windows branch clash and did not assert non-Darwin /tmp preservation under mocked sys.platform='darwin'; seam=none; no_claim=real Win32 kernel NTFS reparse points
+    def test_open_folder_windows_resolved_local_junction_and_host_alias_isolation(self):
+        from h3ref import control
+        from workbench.server import create_app
+
+        # 1. On non-Darwin hosts, mocking sys.platform='darwin' must NOT rewrite /tmp to /private/tmp.
+        with mock.patch.object(control, "_HOST_IS_DARWIN", False), \
+             mock.patch.object(control.sys, "platform", "darwin"):
+            norm = control._normalize_platform_root_alias(Path("/tmp/h3ref_linux_case/job"))
+            self.assertEqual(norm, Path("/tmp/h3ref_linux_case/job"))
+
+        # 2. Windows /open-folder allows a resolved local verbatim ancestor junction, while still rejecting '..'.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            local_parent = root / "win_junc"
+            local_child = local_parent / "job_local"
+            local_child.mkdir(parents=True)
+            app = create_app(storage=root / "wb", env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            for jid, out_val in (
+                ("win_ok", str(local_child)),
+                ("win_dd", os.path.join(str(local_parent), "..", "win_junc", "job_local")),
+            ):
+                rec = {
+                    "id": jid, "kind": "film", "demo": False, "output_dir": out_val,
+                    "created_at": "2026-12-01T00:00:00+0000", "status": "succeeded", "error": None,
+                    "lang": "en", "operation": "pipeline",
+                }
+                runner.records[jid] = rec
+                runner.save(rec)
+            client = app.test_client()
+            hdrs = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+            real_readlink = os.readlink
+            with mock.patch("workbench.server._is_windows", return_value=True), \
+                 mock.patch.object(control, "is_reparse_or_symlink", side_effect=lambda p: Path(p) == local_parent), \
+                 mock.patch(
+                     "workbench.server.os.readlink",
+                     side_effect=lambda p: "\\\\?\\C:\\Users\\alice\\real_work" if Path(p) == local_parent else real_readlink(p),
+                 ), \
+                 mock.patch("workbench.server.os.startfile", create=True) as m_start:
+                r_ok = client.post("/api/jobs/win_ok/open-folder", headers=hdrs)
+                self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
+                m_start.assert_called_once()
+                r_dd = client.post("/api/jobs/win_dd/open-folder", headers=hdrs)
+                self.assertEqual(r_dd.status_code, 400)
+                self.assertEqual(r_dd.get_json()["code"], "open_folder_unsafe_target")
+
 
 if __name__ == "__main__":
     unittest.main()
