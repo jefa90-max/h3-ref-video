@@ -146,13 +146,21 @@ def is_reparse_or_symlink(path: Path | str) -> bool:
     return False
 
 
+_HOST_IS_DARWIN = sys.platform == "darwin"
+
+
 def _normalize_platform_root_alias(path: Path) -> Path:
     """Map macOS top-level OS aliases (/var, /tmp, /etc -> /private/...) without resolving user symlinks."""
     raw = os.path.normpath(os.path.abspath(os.fspath(path)))
-    if sys.platform == "darwin":
+    if _HOST_IS_DARWIN:
         for alias in ("/var", "/tmp", "/etc"):
             if raw == alias or raw.startswith(alias + "/"):
-                return Path("/private" + raw)
+                try:
+                    target = os.readlink(alias)
+                except OSError:
+                    continue
+                if target in (f"private{alias}", f"/private{alias}"):
+                    return Path("/private" + raw)
     return Path(raw)
 
 

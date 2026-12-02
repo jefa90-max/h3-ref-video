@@ -1196,6 +1196,15 @@ def create_app(storage=None, env_path=None):
             )
         raw_out = Path(raw_str)
         is_win = _is_windows()
+        if "\x00" in raw_str or ".." in raw_out.parts:
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=raw_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=raw_str),
+                context={"path": raw_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
         if is_win and raw_str.replace("/", "\\").startswith("\\\\"):
             return job_problem(
                 "open_folder_unsafe_target",
@@ -1205,16 +1214,17 @@ def create_app(storage=None, env_path=None):
                 context={"path": raw_str},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        if is_win and _has_unsafe_windows_reparse_ancestor(raw_out):
-            return job_problem(
-                "open_folder_unsafe_target",
-                message("open_folder_unsafe_target", lang, path=raw_str),
-                400,
-                fix=message("open_folder_manual_fix", lang, path=raw_str),
-                context={"path": raw_str},
-                recovery={"action": "ask_human", "side_effects": "none"},
-            )
-        if control._has_symlink_ancestor(raw_out) or control.is_reparse_or_symlink(raw_out):
+        if is_win:
+            if _has_unsafe_windows_reparse_ancestor(raw_out) or control.is_reparse_or_symlink(raw_out):
+                return job_problem(
+                    "open_folder_unsafe_target",
+                    message("open_folder_unsafe_target", lang, path=raw_str),
+                    400,
+                    fix=message("open_folder_manual_fix", lang, path=raw_str),
+                    context={"path": raw_str},
+                    recovery={"action": "ask_human", "side_effects": "none"},
+                )
+        elif control._has_symlink_ancestor(raw_out) or control.is_reparse_or_symlink(raw_out):
             return job_problem(
                 "open_folder_unsafe_target",
                 message("open_folder_unsafe_target", lang, path=raw_str),
