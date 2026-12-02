@@ -141,18 +141,29 @@ SUBMISSION_STOP_GRACE_SECONDS = 2.5
 SUBMISSION_STOP_GRACE_ASYNC_SECONDS = SUBMISSION_STOP_GRACE_SECONDS
 
 
-def _validate_request_json_size(request: dict) -> None:
-    """Ensure persisted inputs/request.json stays within SAFE_JSON_MAX_BYTES and projected state.json within SAFE_STATE_JSON_MAX_BYTES."""
-    encoded = json.dumps(request, ensure_ascii=False, indent=2).encode("utf-8")
-    if len(encoded) > control.SAFE_JSON_MAX_BYTES:
+def _validate_json_payload_size(
+    payload: dict,
+    *,
+    field: str,
+    max_bytes: int = control.SAFE_JSON_MAX_BYTES,
+) -> bytes:
+    """Ensure a persisted JSON object does not exceed its reader byte budget."""
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(encoded) > max_bytes:
         raise InputError(
             "invalid",
-            field="request",
+            field=field,
             value=str(len(encoded)),
             reason="number",
             low=0,
-            high=control.SAFE_JSON_MAX_BYTES,
+            high=max_bytes,
         )
+    return encoded
+
+
+def _validate_request_json_size(request: dict) -> None:
+    """Ensure persisted inputs/request.json stays within SAFE_JSON_MAX_BYTES and projected state.json within SAFE_STATE_JSON_MAX_BYTES."""
+    encoded = _validate_json_payload_size(request, field="request", max_bytes=control.SAFE_JSON_MAX_BYTES)
     if request.get("kind") == "film" and isinstance(request.get("film"), dict):
         film_doc = request["film"]
         shots = film_doc.get("shots") if isinstance(film_doc.get("shots"), list) else []
@@ -464,6 +475,19 @@ def worker_locked(output_dir):
 
 
 _DEFAULT_WORKER_LOCKED = worker_locked
+
+
+def _probe_output_dir_state(path: Path) -> str:
+    """Return 'dir', 'missing', or 'unreadable' without swallowing EACCES/ELOOP/EIO like Path.is_dir()."""
+    if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(path):
+        return "unreadable"
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return "dir" if stat.S_ISDIR(st.st_mode) else "missing"
 
 
 def _acquire_posix_worker_lock(output_dir):
@@ -838,6 +862,7 @@ class Jobs:
         self.records = {}
         self.children = {}
         self._uncleaned_children = {}
+        self._uncleaned_worker_locks = {}
         self._pending_worker_locks = {}
         self._run_states = {}
         self._log_trackers = {}
@@ -1643,12 +1668,9 @@ class Jobs:
                 return result
         from . import segments
         out = Path(record["output_dir"])
-        dir_bad = False
-        try:
-            out_is_dir = out.is_dir()
-        except OSError:
-            out_is_dir = False
-            dir_bad = True
+        dir_state = _probe_output_dir_state(out)
+        out_is_dir = dir_state == "dir"
+        dir_bad = dir_state == "unreadable"
         context = segments.read_context({"output_dir": record["output_dir"]}) if out_is_dir else {
             "pending_stamp": (None, None), "state": {}, "records": {}, "pending": {}, "prompt_rewrite": {}, "state_unreadable": dir_bad,
         }
@@ -2122,40 +2144,45 @@ class Jobs:
         clips_done = 0
         cost_cny = 0.0
         dir_bad = req_path is None
-        if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(out):
-            out_exists = False
+        dir_state = _probe_output_dir_state(out)
+        out_exists = dir_state == "dir"
+        if dir_state == "unreadable":
             dir_bad = True
-        else:
-            try:
-                out_exists = out.is_dir()
-            except OSError:
-                out_exists = False
-                dir_bad = True
         if out_exists:
             frames_dir = out / "frames"
             try:
                 if control.is_reparse_or_symlink(frames_dir):
                     dir_bad = True
-                elif frames_dir.is_dir():
-                    frames_done = sum(
-                        1 for p in frames_dir.iterdir()
-                        if not p.name.startswith(".")
-                        and p.suffix.lower() in ARTIFACT_TYPES
-                        and not control.is_reparse_or_symlink(p)
-                    )
+                else:
+                    try:
+                        fst = os.stat(frames_dir)
+                    except (FileNotFoundError, NotADirectoryError):
+                        fst = None
+                    if fst is not None and stat.S_ISDIR(fst.st_mode):
+                        frames_done = sum(
+                            1 for p in frames_dir.iterdir()
+                            if not p.name.startswith(".")
+                            and p.suffix.lower() in ARTIFACT_TYPES
+                            and not control.is_reparse_or_symlink(p)
+                        )
             except OSError:
                 dir_bad = True
             clips_dir = out / "clips"
             try:
                 if control.is_reparse_or_symlink(clips_dir):
                     dir_bad = True
-                elif clips_dir.is_dir():
-                    clips_done = sum(
-                        1 for p in clips_dir.iterdir()
-                        if not p.name.startswith(".")
-                        and p.suffix.lower() == ".mp4"
-                        and not control.is_reparse_or_symlink(p)
-                    )
+                else:
+                    try:
+                        cst = os.stat(clips_dir)
+                    except (FileNotFoundError, NotADirectoryError):
+                        cst = None
+                    if cst is not None and stat.S_ISDIR(cst.st_mode):
+                        clips_done = sum(
+                            1 for p in clips_dir.iterdir()
+                            if not p.name.startswith(".")
+                            and p.suffix.lower() == ".mp4"
+                            and not control.is_reparse_or_symlink(p)
+                        )
             except OSError:
                 dir_bad = True
             try:
@@ -2323,6 +2350,16 @@ class Jobs:
                 results.append(dict(summary))
         return results
 
+    def _release_uncleaned_worker_lock(self, identifier):
+        if not identifier:
+            return
+        handle = self._uncleaned_worker_locks.pop(identifier, None)
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
     def _record_owns_live_process(self, record, *, mutate_stale=True, _held_lock_dir=None):
         """Verified cross-platform process ownership check shared by available(), runtime guards, and delete()."""
         jid = record.get("id")
@@ -2334,11 +2371,25 @@ class Jobs:
         cleanup_failed = bool(record.get("cleanup_failed"))
         may_have_posix_lock = os.name != "nt" and bool(record.get("output_dir"))
         uncleaned = self._uncleaned_children.get(jid) if jid else None
-        if not pid and not cleanup_failed and not may_have_posix_lock and uncleaned is None:
+        uncleaned_lock = self._uncleaned_worker_locks.get(jid) if jid else None
+        if not pid and not cleanup_failed and not may_have_posix_lock and uncleaned is None and uncleaned_lock is None:
             return False, None
         if os.name != "nt":
             out_dir = record.get("output_dir")
             reused = _pid_reused(pid, record.get("pid_identity"))
+            if uncleaned_lock is not None:
+                child_alive = False
+                if uncleaned is not None and callable(getattr(uncleaned, "poll", None)):
+                    try:
+                        child_alive = uncleaned.poll() is None
+                    except OSError:
+                        child_alive = True
+                group_or_pid_alive = bool(
+                    pid and not reused and (_posix_group_alive(pid) or (pid != os.getpid() and process_alive(pid)))
+                )
+                if child_alive or group_or_pid_alive:
+                    return True, pid or jid
+                self._release_uncleaned_worker_lock(jid)
             skip_self_lock = False
             if _held_lock_dir is not None and out_dir and worker_locked is _DEFAULT_WORKER_LOCKED:
                 try:
@@ -2359,6 +2410,7 @@ class Jobs:
                 is_archived_settled = (
                     record.get("status") in SETTLED_STATUSES
                     and not cleanup_failed
+                    and not record.get("stop_requested")
                     and not pid
                     and uncleaned is None
                 )
@@ -2452,6 +2504,44 @@ class Jobs:
             owned, owner_id = self._record_owns_live_process(record, mutate_stale=True, _held_lock_dir=_held_lock_dir)
             if owned:
                 raise InputError("alive", pid=owner_id)
+
+    def _check_not_busy(self, *, _allow_probing=False):
+        if (
+            self.closing
+            or (self._probing_launch and not _allow_probing)
+            or self.children
+            or any(r["status"] in ACTIVE_STATUSES for r in self.records.values())
+        ):
+            raise InputError("busy")
+
+    def _acquire_job_posix_lock(self, record, *, error_code="resume"):
+        """Acquire exclusive POSIX worker.lock on record's output_dir before mutating disk state.
+
+        Fails closed on BlockingIOError (InputError('alive')) and any OSError (symlink/FIFO/EACCES).
+        """
+        if os.name == "nt" or worker_locked is not _DEFAULT_WORKER_LOCKED:
+            return None, None
+        out_raw = record.get("output_dir")
+        if not out_raw:
+            return None, None
+        out0 = Path(out_raw)
+        out_state = _probe_output_dir_state(out0)
+        if out_state == "missing":
+            return None, None
+        if out_state == "unreadable":
+            raise InputError(error_code)
+        inputs_state = _probe_output_dir_state(out0 / "inputs")
+        if inputs_state == "missing":
+            return None, None
+        if inputs_state == "unreadable":
+            raise InputError(error_code)
+        try:
+            handle = _acquire_posix_worker_lock(out0)
+        except BlockingIOError as exc:
+            raise InputError("alive", pid=record.get("pid") or record.get("id")) from exc
+        except OSError as exc:
+            raise InputError(error_code) from exc
+        return handle, out0
 
     def _probe_before_video_launch(self, probe_request, env):
         """Run before_video_launch outside self.lock while _probing_launch is reserved.
@@ -2575,129 +2665,150 @@ class Jobs:
         from .inputs import array, invalid, text, verify_image
         from .storyboard import can_edit_frames, frame_edit_task_pending, frame_records, plan, read_json, unsubmitted_frame_pending
         with self.lock:
-            self.available()
+            self._check_not_busy()
             record = self.find(identifier)
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("frame_operation")
-            snapshot = self.snapshot(identifier, include_logs=False)
-            if snapshot.get("state_unreadable"):
-                raise InputError("frame_operation")
-            out = Path(record["output_dir"])
-            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
-            if req_bad or request is None:
-                raise InputError("frame_operation")
-            if not can_edit_frames(request, record["status"]):
-                raise InputError("frame_operation")
+            lock_handle, held_dir = self._acquire_job_posix_lock(record, error_code="frame_operation")
             try:
-                script, planned_segments, _, descriptions = plan(request, check_images=False)
-                description = next((item for item in descriptions if item["key"] == key), None)
-            except (SystemExit, FilmValidationError) as exc:
-                raise InputError("film_invalid", detail=str(exc)) from exc
-            pending_frame, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json")
-            if fe_bad:
-                raise InputError("frame_operation")
-            active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
-            if active_pending.get("submission_unknown") and not active_pending.get("task"):
-                raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
-            if frame_edit_task_pending(active_pending):
-                raise InputError("frame_task_pending", task=active_pending["task"])
-            previous = frame_records(request).get(key, {})
-            if not isinstance(previous, dict):
-                raise InputError("frame_operation")
-            if previous.get("submission_unknown") and not previous.get("task"):
-                raise InputError("frame_submission_unknown", path=str(out / "state.json"))
-            if frames.task_pending(previous):
-                raise InputError("frame_task_pending", task=previous["task"])
-            pending_for_key = active_pending if active_pending.get("key") == key else {}
-            has_frame_failure = bool(
-                previous.get("error") or previous.get("moderation_error")
-                or pending_for_key.get("error") or pending_for_key.get("moderation_error")
-                or unsubmitted_frame_pending(pending_for_key)
-            )
-            if record["status"] != "succeeded" and request.get("operation") in ("frames", "frame") and not has_frame_failure:
-                raise InputError("frame_operation")
-            if not description or not (Path(description["path"]).is_file() or has_frame_failure):
-                raise InputError("not_found", value=key)
-            seg_context = segments.read_context({"output_dir": str(out)})
-            if seg_context.get("state_unreadable"):
-                raise InputError("frame_operation")
-            seg_pending = seg_context["pending"]
-            if seg_pending and not seg_pending.get("applied"):
-                pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
-                if (seg_pending.get("publishing") or seg_pending.get("generated")
-                        or segments.staged_clip_ready(pend_seg, pending_staged)
-                        or segments.task_unresolved(pending_staged)
-                        or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
-                    raise InputError("segment_locked", number=seg_pending.get("number"))
-            affected = ({description["segment"]} if request["frames"] == "shot"
-                        else {s["idx"] + 1 for s in planned_segments if s["idx"] + 1 >= description["segment"]})
-            for seg_num in sorted(affected):
-                _, staged_seg = segments.attempt_record(request, seg_context, seg_num)
-                seg_rec = staged_seg or seg_context["records"].get(str(seg_num - 1), {})
-                if (seg_rec.get("submission_unknown") and not seg_rec.get("task")) or segments.task_unresolved(seg_rec):
-                    raise InputError("segment_locked", number=seg_num)
-            prompt = text(frames.without_anchor_reference(text(prompt, "prompt")), "prompt")
-            moderation_prompt = (pending_for_key.get("prompt") if pending_for_key.get("moderation_error")
-                                 else (previous.get("failed_prompt") or previous.get("prompt", "")) if previous.get("moderation_error") else None)
-            if moderation_prompt is not None and prompt == frames.without_anchor_reference(moderation_prompt).strip():
-                raise InputError("frame_prompt_unchanged")
-            current_characters = [r["path"] for r in description["references"] if r["kind"] == "character"]
-            characters = current_characters if character_reference_paths is None else array(character_reference_paths, "character_reference_paths")
-            allowed = {Path(c["picture"]).resolve() for c in script.get("cast") or []}
-            characters = [str(Path(text(p, "character_reference_paths")).resolve()) for p in characters]
-            if len(characters) != len(set(characters)):
-                invalid("character_reference_paths", characters, "choice")
-            for path in map(Path, characters):
-                if path not in allowed:
-                    invalid("character_reference_paths", str(path), "choice")
-            reference_paths = [r["path"] for r in description["references"] if r["kind"] == "board"] + characters
-            if len(reference_paths) > config.MAX_IMAGES:
-                raise InputError("too_many_references", count=len(reference_paths), limit=config.MAX_IMAGES)
-            for path in map(Path, reference_paths):
-                if not path.is_file():
-                    raise InputError("missing_image", path=str(path))
-                verify_image(path)
-            request.update(operation="frame")
-            request.pop("drain_only", None)
-            request.pop("drain_no_assemble", None)
-            request.pop("_restore_operation", None)
-            request.pop("_reconciled_segs", None)
-            request.pop("_segment_preparation", None)
-            preflight(request, env)
-            if active_pending.get("key") and active_pending.get("key") != key:
-                if active_pending.get("task_failed") or active_pending.get("moderation_error"):
-                    from .storyboard import save_frame_failure
-                    mod_err = active_pending.get("moderation_error")
-                    err_text = active_pending.get("error") or (
-                        str(frames.ContentPolicyError(mod_err)) if mod_err
-                        else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
-                    )
-                    save_frame_failure(request, dict(active_pending), err_text, mod_err)
-                elif active_pending.get("error") and not active_pending.get("task"):
-                    prev_other = active_pending.get("previous") or {}
-                    has_valid_other = (
-                        (out / "frames" / f"{active_pending['key']}.png").is_file()
-                        and not prev_other.get("error") and not prev_other.get("moderation_error")
-                    )
-                    if not has_valid_other:
-                        from h3ref import film
-                        film.Job(out).put(
-                            "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
-                            error=active_pending["error"], task=None, task_failed=False, moderation_error=None,
+                self.available(_held_lock_dir=held_dir)
+                snapshot = self.snapshot(identifier, include_logs=False)
+                if snapshot.get("state_unreadable"):
+                    raise InputError("frame_operation")
+                out = Path(record["output_dir"])
+                request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+                if req_bad or request is None:
+                    raise InputError("frame_operation")
+                if not can_edit_frames(request, record["status"]):
+                    raise InputError("frame_operation")
+                try:
+                    script, planned_segments, _, descriptions = plan(request, check_images=False)
+                    description = next((item for item in descriptions if item["key"] == key), None)
+                except (SystemExit, FilmValidationError) as exc:
+                    raise InputError("film_invalid", detail=str(exc)) from exc
+                pending_frame, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json")
+                if fe_bad:
+                    raise InputError("frame_operation")
+                active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
+                if active_pending.get("submission_unknown") and not active_pending.get("task"):
+                    raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
+                if frame_edit_task_pending(active_pending):
+                    raise InputError("frame_task_pending", task=active_pending["task"])
+                previous = frame_records(request).get(key, {})
+                if not isinstance(previous, dict):
+                    raise InputError("frame_operation")
+                if previous.get("submission_unknown") and not previous.get("task"):
+                    raise InputError("frame_submission_unknown", path=str(out / "state.json"))
+                if frames.task_pending(previous):
+                    raise InputError("frame_task_pending", task=previous["task"])
+                pending_for_key = active_pending if active_pending.get("key") == key else {}
+                has_frame_failure = bool(
+                    previous.get("error") or previous.get("moderation_error")
+                    or pending_for_key.get("error") or pending_for_key.get("moderation_error")
+                    or unsubmitted_frame_pending(pending_for_key)
+                )
+                if record["status"] != "succeeded" and request.get("operation") in ("frames", "frame") and not has_frame_failure:
+                    raise InputError("frame_operation")
+                if not description or not (Path(description["path"]).is_file() or has_frame_failure):
+                    raise InputError("not_found", value=key)
+                seg_context = segments.read_context({"output_dir": str(out)})
+                if seg_context.get("state_unreadable"):
+                    raise InputError("frame_operation")
+                seg_pending = seg_context["pending"]
+                if seg_pending and not seg_pending.get("applied"):
+                    pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
+                    if (seg_pending.get("publishing") or seg_pending.get("generated")
+                            or segments.staged_clip_ready(pend_seg, pending_staged)
+                            or segments.task_unresolved(pending_staged)
+                            or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
+                        raise InputError("segment_locked", number=seg_pending.get("number"))
+                affected = ({description["segment"]} if request["frames"] == "shot"
+                            else {s["idx"] + 1 for s in planned_segments if s["idx"] + 1 >= description["segment"]})
+                for seg_num in sorted(affected):
+                    _, staged_seg = segments.attempt_record(request, seg_context, seg_num)
+                    seg_rec = staged_seg or seg_context["records"].get(str(seg_num - 1), {})
+                    if (seg_rec.get("submission_unknown") and not seg_rec.get("task")) or segments.task_unresolved(seg_rec):
+                        raise InputError("segment_locked", number=seg_num)
+                prompt = text(frames.without_anchor_reference(text(prompt, "prompt")), "prompt")
+                moderation_prompt = (pending_for_key.get("prompt") if pending_for_key.get("moderation_error")
+                                     else (previous.get("failed_prompt") or previous.get("prompt", "")) if previous.get("moderation_error") else None)
+                if moderation_prompt is not None and prompt == frames.without_anchor_reference(moderation_prompt).strip():
+                    raise InputError("frame_prompt_unchanged")
+                current_characters = [r["path"] for r in description["references"] if r["kind"] == "character"]
+                characters = current_characters if character_reference_paths is None else array(character_reference_paths, "character_reference_paths")
+                allowed = {Path(c["picture"]).resolve() for c in script.get("cast") or []}
+                characters = [str(Path(text(p, "character_reference_paths")).resolve()) for p in characters]
+                if len(characters) != len(set(characters)):
+                    invalid("character_reference_paths", characters, "choice")
+                for path in map(Path, characters):
+                    if path not in allowed:
+                        invalid("character_reference_paths", str(path), "choice")
+                reference_paths = [r["path"] for r in description["references"] if r["kind"] == "board"] + characters
+                if len(reference_paths) > config.MAX_IMAGES:
+                    raise InputError("too_many_references", count=len(reference_paths), limit=config.MAX_IMAGES)
+                for path in map(Path, reference_paths):
+                    if not path.is_file():
+                        raise InputError("missing_image", path=str(path))
+                    verify_image(path)
+                request.update(operation="frame")
+                request.pop("drain_only", None)
+                request.pop("drain_no_assemble", None)
+                request.pop("_restore_operation", None)
+                request.pop("_reconciled_segs", None)
+                request.pop("_segment_preparation", None)
+                pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
+                           "character_reference_paths": characters, "reference_paths": reference_paths,
+                           "previous": previous, "task": None, "applied": False}
+                _validate_json_payload_size(pending, field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
+                preflight(request, env)
+                if active_pending.get("key") and active_pending.get("key") != key:
+                    if active_pending.get("task_failed") or active_pending.get("moderation_error"):
+                        from .storyboard import save_frame_failure
+                        mod_err = active_pending.get("moderation_error")
+                        err_text = active_pending.get("error") or (
+                            str(frames.ContentPolicyError(mod_err)) if mod_err
+                            else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
                         )
-            pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
-                       "character_reference_paths": characters, "reference_paths": reference_paths,
-                       "previous": previous, "task": None, "applied": False}
-            segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
-            write_json(out / "inputs" / "frame-edit.json", pending)
-            return self.restart(record, request, env)
+                        save_frame_failure(request, dict(active_pending), err_text, mod_err)
+                    elif active_pending.get("error") and not active_pending.get("task"):
+                        prev_other = active_pending.get("previous") or {}
+                        has_valid_other = (
+                            (out / "frames" / f"{active_pending['key']}.png").is_file()
+                            and not prev_other.get("error") and not prev_other.get("moderation_error")
+                        )
+                        if not has_valid_other:
+                            from h3ref import film
+                            film.Job(out).put(
+                                "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
+                                error=active_pending["error"], task=None, task_failed=False, moderation_error=None,
+                            )
+                segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
+                write_json(out / "inputs" / "frame-edit.json", pending)
+                if lock_handle is not None:
+                    self._pending_worker_locks[identifier] = lock_handle
+                    lock_handle = None
+                try:
+                    return self.restart(record, request, env)
+                finally:
+                    leftover = self._pending_worker_locks.pop(identifier, None)
+                    if leftover is not None:
+                        try:
+                            leftover.close()
+                        except OSError:
+                            pass
+            finally:
+                if lock_handle is not None:
+                    try:
+                        lock_handle.close()
+                    except OSError:
+                        pass
 
     def continue_film(self, identifier, env, confirmation=None):
         from . import segments
         from .storyboard import frame_edit_task_pending, read_json, review_state
 
-        def _prepare_continue(check_env, *, allow_probing=False):
-            self.available(_allow_probing=allow_probing)
+        def _prepare_continue(check_env, *, allow_probing=False, held_lock_dir=None):
+            self.available(_allow_probing=allow_probing, _held_lock_dir=held_lock_dir)
             record = self.find(identifier)
             snapshot = self.snapshot(identifier)
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict) or not snapshot["can_continue"]:
@@ -2768,33 +2879,71 @@ class Jobs:
                 request.pop("_reconciled_segs", None)
             return record, snapshot, out, request, seg_pending, affected, probe_req
 
-        def _commit_continue(record, snapshot, out, request, seg_pending, affected, launch_env):
-            if confirmation:
-                review = review_state(out)
-                review["confirmed_version"] = snapshot["review"]["version"]
-                write_json(out / "inputs" / "review.json", review)
-            if seg_pending and not seg_pending.get("applied"):
-                in_affected = seg_pending.get("number") in affected
-                segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected)
-            segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
-            return self.restart(record, request, launch_env)
+        def _commit_continue(record, snapshot, out, request, seg_pending, affected, launch_env, *, lock_handle=None):
+            if lock_handle is not None:
+                self._pending_worker_locks[identifier] = lock_handle
+            try:
+                if confirmation:
+                    review = review_state(out)
+                    review["confirmed_version"] = snapshot["review"]["version"]
+                    write_json(out / "inputs" / "review.json", review)
+                if seg_pending and not seg_pending.get("applied"):
+                    in_affected = seg_pending.get("number") in affected
+                    segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected)
+                segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
+                return self.restart(record, request, launch_env)
+            finally:
+                leftover = self._pending_worker_locks.pop(identifier, None)
+                if leftover is not None:
+                    try:
+                        leftover.close()
+                    except OSError:
+                        pass
+
+        def _try_acquire_continue_lock(*, allow_probing=False):
+            self._check_not_busy(_allow_probing=allow_probing)
+            rec0 = self.find(identifier)
+            return self._acquire_job_posix_lock(rec0, error_code="continue_operation")
 
         probing = False
         try:
             with self.lock:
                 if self.env_provider is not None:
                     env = dict(self.env_provider())
-                record, snapshot, out, request, seg_pending, affected, probe_request = _prepare_continue(env)
-                if self.before_video_launch is not None and not request["demo"]:
-                    self._probing_launch = True
-                    probing = True
-                else:
-                    return _commit_continue(record, snapshot, out, request, seg_pending, affected, env)
+                lock_handle, held_dir = _try_acquire_continue_lock()
+                try:
+                    record, snapshot, out, request, seg_pending, affected, probe_request = _prepare_continue(env, held_lock_dir=held_dir)
+                    if self.before_video_launch is not None and not request["demo"]:
+                        if lock_handle is not None:
+                            lock_handle.close()
+                            lock_handle = None
+                        self._probing_launch = True
+                        probing = True
+                    else:
+                        handed = lock_handle
+                        lock_handle = None
+                        return _commit_continue(record, snapshot, out, request, seg_pending, affected, env, lock_handle=handed)
+                finally:
+                    if lock_handle is not None:
+                        try:
+                            lock_handle.close()
+                        except OSError:
+                            pass
             env = self._probe_before_video_launch(probe_request, env)
             with self.lock:
                 env = self._refresh_env_under_lock(probe_request, env)
-                record, snapshot, out, request, seg_pending, affected, _ = _prepare_continue(env, allow_probing=True)
-                return _commit_continue(record, snapshot, out, request, seg_pending, affected, env)
+                lock_handle, held_dir = _try_acquire_continue_lock(allow_probing=True)
+                try:
+                    record, snapshot, out, request, seg_pending, affected, _ = _prepare_continue(env, allow_probing=True, held_lock_dir=held_dir)
+                    handed = lock_handle
+                    lock_handle = None
+                    return _commit_continue(record, snapshot, out, request, seg_pending, affected, env, lock_handle=handed)
+                finally:
+                    if lock_handle is not None:
+                        try:
+                            lock_handle.close()
+                        except OSError:
+                            pass
         finally:
             if probing:
                 with self.lock:
@@ -2810,6 +2959,7 @@ class Jobs:
             out = Path(record["output_dir"])
             write_json(out / "inputs" / "review.json", review_state(out, strict=True))
         write_json(Path(record["output_dir"]) / "inputs" / "request.json", request)
+        self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
         if popped_uncleaned is not None:
             win_job = getattr(popped_uncleaned, "windows_job", None)
@@ -2836,8 +2986,8 @@ class Jobs:
     def start_video_operation(self, identifier, operation, env, version=None, number=None, *, prompt=None, prompt_format=None, prompt_version=None, scope=None, edited=None):
         from . import segments
 
-        def _prepare_video_op(check_env, *, allow_probing=False):
-            self.available(_allow_probing=allow_probing)
+        def _prepare_video_op(check_env, *, allow_probing=False, held_lock_dir=None):
+            self.available(_allow_probing=allow_probing, _held_lock_dir=held_lock_dir)
             record = self.find(identifier)
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("segment_operation")
@@ -2867,6 +3017,7 @@ class Jobs:
             if operation == "segment":
                 request["segment"] = number
                 request["_segment_preparation"] = segments.regeneration_plan(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
+                _validate_json_payload_size(request["_segment_preparation"], field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
             elif operation == "rewrite_segment":
                 request["segment"] = number
             elif operation == "rewrite_prompts":
@@ -2879,33 +3030,73 @@ class Jobs:
                 request.pop("_segment_preparation", None)
             return record, request, probe_req
 
-        def _commit_video_op(record, request, launch_env):
-            if operation == "segment":
-                request["segment_revision"] = segments.prepare_regeneration(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
-            elif operation == "rewrite_segment":
-                request["segment_revision"] = segments.prepare_rewrite_segment(request, number, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version, edited=edited)
-            elif operation == "rewrite_prompts":
-                request["segment_revision"] = segments.prepare_rewrite_prompts(request, scope=scope)
-            else:
-                segments.prepare_assembly(request, version)
-            return self.restart(record, request, launch_env)
+        def _commit_video_op(record, request, launch_env, *, lock_handle=None):
+            if lock_handle is not None:
+                self._pending_worker_locks[identifier] = lock_handle
+            try:
+                if operation == "segment":
+                    request["segment_revision"] = segments.prepare_regeneration(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
+                elif operation == "rewrite_segment":
+                    request["segment_revision"] = segments.prepare_rewrite_segment(request, number, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version, edited=edited)
+                elif operation == "rewrite_prompts":
+                    request["segment_revision"] = segments.prepare_rewrite_prompts(request, scope=scope)
+                else:
+                    segments.prepare_assembly(request, version)
+                return self.restart(record, request, launch_env)
+            finally:
+                leftover = self._pending_worker_locks.pop(identifier, None)
+                if leftover is not None:
+                    try:
+                        leftover.close()
+                    except OSError:
+                        pass
+
+        def _try_acquire_video_lock(*, allow_probing=False):
+            self._check_not_busy(_allow_probing=allow_probing)
+            rec0 = self.find(identifier)
+            if rec0["kind"] != "film" or rec0["status"] not in SETTLED_STATUSES:
+                raise InputError("segment_operation")
+            return self._acquire_job_posix_lock(rec0, error_code="segment_operation")
 
         probing = False
         try:
             with self.lock:
                 if self.env_provider is not None:
                     env = dict(self.env_provider())
-                record, request, probe_request = _prepare_video_op(env)
-                if self.before_video_launch is not None and not request["demo"] and operation == "segment":
-                    self._probing_launch = True
-                    probing = True
-                else:
-                    return _commit_video_op(record, request, env)
+                lock_handle, held_dir = _try_acquire_video_lock()
+                try:
+                    record, request, probe_request = _prepare_video_op(env, held_lock_dir=held_dir)
+                    if self.before_video_launch is not None and not request["demo"] and operation == "segment":
+                        if lock_handle is not None:
+                            lock_handle.close()
+                            lock_handle = None
+                        self._probing_launch = True
+                        probing = True
+                    else:
+                        handed = lock_handle
+                        lock_handle = None
+                        return _commit_video_op(record, request, env, lock_handle=handed)
+                finally:
+                    if lock_handle is not None:
+                        try:
+                            lock_handle.close()
+                        except OSError:
+                            pass
             env = self._probe_before_video_launch(probe_request, env)
             with self.lock:
                 env = self._refresh_env_under_lock(probe_request, env)
-                record, request, _ = _prepare_video_op(env, allow_probing=True)
-                return _commit_video_op(record, request, env)
+                lock_handle, held_dir = _try_acquire_video_lock(allow_probing=True)
+                try:
+                    record, request, _ = _prepare_video_op(env, allow_probing=True, held_lock_dir=held_dir)
+                    handed = lock_handle
+                    lock_handle = None
+                    return _commit_video_op(record, request, env, lock_handle=handed)
+                finally:
+                    if lock_handle is not None:
+                        try:
+                            lock_handle.close()
+                        except OSError:
+                            pass
         finally:
             if probing:
                 with self.lock:
@@ -3181,11 +3372,8 @@ class Jobs:
             ):
                 raise JobControlStateError("job_delete_active")
             out_dir = Path(record["output_dir"])
-            try:
-                out_is_dir = out_dir.is_dir()
-            except OSError:
-                out_is_dir = False
-            if out_is_dir:
+            dir_state = _probe_output_dir_state(out_dir)
+            if dir_state == "dir":
                 blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
                 legacy_untracked = "has_unsettled_tasks" not in record or "state_unreadable" not in record
                 if (
@@ -3204,6 +3392,15 @@ class Jobs:
                         missing_file = str(out_dir / "inputs" / "frame-edit.json")
                     elif record.get("has_unsettled_tasks") and record.get("operation") == "segment" and (safe_se is None or not safe_se.exists()):
                         missing_file = str(out_dir / "inputs" / "segment-edit.json")
+                    elif record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
+                        seg_edit, se_bad = _safe_read_json_dict(safe_se)
+                        if se_bad:
+                            missing_file = str(out_dir / "inputs" / "segment-edit.json")
+                        elif seg_edit and not seg_edit.get("applied"):
+                            rev = seg_edit.get("revision")
+                            staged_p = control.safe_staged_state_path(out_dir, rev)
+                            if staged_p is None or not staged_p.exists():
+                                missing_file = str(out_dir / "inputs" / f"segment-{rev}" / "state.json")
                     if missing_file is not None:
                         unreadable = True
                         blocking.append({
@@ -3214,6 +3411,20 @@ class Jobs:
                             "task_id": None,
                             "file": missing_file,
                         })
+            elif dir_state == "unreadable":
+                blocking = []
+                if record.get("demo"):
+                    unreadable = False
+                else:
+                    unreadable = True
+                    blocking.append({
+                        "kind": record["kind"],
+                        "key_or_number": identifier,
+                        "provider": "unknown",
+                        "state": "state_unreadable",
+                        "task_id": None,
+                        "file": str(out_dir),
+                    })
             else:
                 blocking = []
                 if record.get("demo"):
@@ -3592,18 +3803,7 @@ class Jobs:
                 raise OperationMismatchError(operation_id, rec0.get("operation_id"), rec0["status"])
             if rec0["status"] in ACTIVE_STATUSES:
                 raise InputError("resume")
-            if os.name == "nt" or worker_locked is not _DEFAULT_WORKER_LOCKED:
-                return None, None
-            out0 = Path(rec0["output_dir"])
-            if not (out0.is_dir() and (out0 / "inputs").is_dir()):
-                return None, None
-            try:
-                handle = _acquire_posix_worker_lock(out0)
-            except BlockingIOError as exc:
-                raise InputError("alive", pid=rec0.get("pid") or identifier) from exc
-            except OSError:
-                return None, None
-            return handle, out0
+            return self._acquire_job_posix_lock(rec0, error_code="resume")
 
         def _commit_resume(record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, launch_env, *, lock_handle=None):
             if lock_handle is not None:
@@ -3784,7 +3984,12 @@ class Jobs:
             self.children.pop(identifier, None)
         if cleanup_failed and child is not None:
             self._uncleaned_children[identifier] = child
+        if cleanup_failed and worker_lock_handle is not None:
+            self._release_uncleaned_worker_lock(identifier)
+            self._uncleaned_worker_locks[identifier] = worker_lock_handle
+            worker_lock_handle = None
         elif not cleanup_failed:
+            self._release_uncleaned_worker_lock(identifier)
             self._uncleaned_children.pop(identifier, None)
             record.pop("pid", None)
             record.pop("pid_identity", None)
@@ -4110,8 +4315,16 @@ class Jobs:
         with self.lock:
             self.closing = True
             children = list({id(c): c for c in (*self.children.values(), *self._uncleaned_children.values())}.values())
+            lock_handles = list(self._uncleaned_worker_locks.values()) + list(self._pending_worker_locks.values())
+            self._uncleaned_worker_locks.clear()
+            self._pending_worker_locks.clear()
         for child in children:
             try:
                 stop_child(child)
             except Exception:
+                pass
+        for handle in lock_handles:
+            try:
+                handle.close()
+            except OSError:
                 pass

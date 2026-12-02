@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -19,7 +20,20 @@ if str(ROOT) not in sys.path:
 
 from h3ref import config, control  # noqa: E402
 from workbench.instance import single_instance  # noqa: E402
-from workbench.jobs import ACTIVE_STATUSES, _pid_reused, _posix_group_alive, _safe_read_json_dict, _safe_read_state_json_dict, process_alive, worker_locked, write_json  # noqa: E402
+from workbench.jobs import (  # noqa: E402
+    ACTIVE_STATUSES,
+    _DEFAULT_WORKER_LOCKED,
+    _acquire_posix_worker_lock,
+    _pid_reused,
+    _posix_group_alive,
+    _probe_output_dir_state,
+    _safe_read_json_dict,
+    _safe_read_state_json_dict,
+    probe_worker_lock,
+    process_alive,
+    worker_locked,
+    write_json,
+)
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -86,133 +100,219 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
     storage = Path(storage).resolve()
     jobs_dir = storage / "jobs"
     with single_instance(storage):
-        if not jobs_dir.is_dir():
+        if control._has_symlink_ancestor(jobs_dir) or control.is_reparse_or_symlink(jobs_dir):
+            return 0, [], [f"{jobs_dir}: symlinked or unsafe jobs metadata directory; inspect before downgrading"]
+        try:
+            jobs_st = os.stat(jobs_dir)
+        except FileNotFoundError:
             return 0, [], []
+        except OSError as exc:
+            return 0, [], [f"{jobs_dir}: cannot inspect jobs metadata directory ({type(exc).__name__}: {exc})"]
+        if not stat.S_ISDIR(jobs_st.st_mode):
+            return 0, [], [f"{jobs_dir}: jobs metadata path is not a directory"]
+
+        try:
+            with os.scandir(jobs_dir) as it:
+                json_paths = sorted(
+                    (Path(entry.path) for entry in it if entry.name.endswith(".json")),
+                    key=lambda p: p.name,
+                )
+        except OSError as exc:
+            return 0, [], [f"{jobs_dir}: cannot list jobs metadata directory ({type(exc).__name__}: {exc})"]
 
         candidates: list[tuple[Path, dict]] = []
         blockers: list[str] = []
+        held_locks: list = []
+        locked_dirs: set[str] = set()
 
-        for path in sorted(jobs_dir.glob("*.json")):
-            record, bad = _safe_read_json_dict(path)
-            if bad or record is None:
-                blockers.append(f"{path.name}: corrupt or unreadable job metadata")
-                continue
-            jid = str(record.get("id") or path.stem)
-            status = record.get("status")
-            out_raw = record.get("output_dir")
-            if out_raw is not None and not isinstance(out_raw, str):
-                blockers.append(f"job {jid}: invalid non-string output_dir in job metadata")
-                continue
-            out_dir = Path(out_raw) if out_raw else None
+        try:
+            for path in json_paths:
+                record, bad = _safe_read_json_dict(path)
+                if bad or record is None:
+                    blockers.append(f"{path.name}: corrupt or unreadable job metadata")
+                    continue
+                jid = str(record.get("id") or path.stem)
+                status = record.get("status")
+                out_raw = record.get("output_dir")
+                if out_raw is not None and not isinstance(out_raw, str):
+                    blockers.append(f"job {jid}: invalid non-string output_dir in job metadata")
+                    continue
+                out_dir = Path(out_raw) if out_raw else None
 
-            if status in ACTIVE_STATUSES:
-                blockers.append(
-                    f"job {jid}: still active (status={status}); pause/stop and wait for settlement first"
-                )
-                continue
-            if record.get("cleanup_failed"):
-                blockers.append(
-                    f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
-                )
-                continue
-            pid = record.get("pid")
-            pid_reused = _pid_reused(pid, record.get("pid_identity"))
-            if out_dir and os.name != "nt" and worker_locked(str(out_dir)):
-                blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
-                continue
-            if os.name != "nt" and status == "interrupted" and not pid_reused and _posix_group_alive(pid):
-                blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
-                continue
-            has_posix_lock = bool(os.name != "nt" and out_dir and (out_dir / "inputs" / "worker.lock").exists())
-            skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or has_posix_lock)
-            if not skip_posix_pid and not pid_reused and pid and pid != os.getpid() and process_alive(pid):
-                blockers.append(f"job {jid}: worker pid={pid} is still alive")
-                continue
-
-            if record.get("kind") == "film":
-                try:
-                    out_is_dir = bool(out_dir is not None and out_dir.is_dir())
-                except OSError:
-                    out_is_dir = False
-                if not out_is_dir:
-                    missing_flags = (
-                        not record.get("demo")
-                        and status != "succeeded"
-                        and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+                if status in ACTIVE_STATUSES:
+                    blockers.append(
+                        f"job {jid}: still active (status={status}); pause/stop and wait for settlement first"
                     )
-                    if (
-                        status in ("paused", "stopped")
-                        or record.get("has_unsettled_tasks")
-                        or record.get("state_unreadable")
-                        or missing_flags
-                    ):
-                        blockers.append(
-                            f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"
-                        )
-                        continue
-                else:
-                    frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
-                    if unreadable:
-                        blockers.append(
-                            f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
-                        )
-                        continue
-                    if frame_blockers:
-                        blockers.append(
-                            f"job {jid}: has errorless pending frame task(s) [{', '.join(frame_blockers)}] "
-                            "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
-                        )
-                        continue
-                    if not record.get("demo"):
-                        safe_st = control.safe_output_child(out_dir, "state.json")
-                        safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
-                        safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
-                        legacy_untracked = (
-                            status != "succeeded"
+                    continue
+                if record.get("cleanup_failed"):
+                    blockers.append(
+                        f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
+                    )
+                    continue
+                pid = record.get("pid")
+                pid_reused = _pid_reused(pid, record.get("pid_identity"))
+                out_state = _probe_output_dir_state(out_dir) if out_dir is not None else "missing"
+                if out_dir is not None and out_state == "unreadable":
+                    blockers.append(
+                        f"job {jid}: output_dir is unreadable or symlinked ({out_raw or ''}); inspect before downgrading"
+                    )
+                    continue
+                had_posix_lock = bool(
+                    os.name != "nt"
+                    and out_dir
+                    and out_state == "dir"
+                    and (out_dir / "inputs" / "worker.lock").exists()
+                )
+                if out_dir and os.name != "nt":
+                    if worker_locked is not _DEFAULT_WORKER_LOCKED:
+                        if worker_locked(str(out_dir)):
+                            blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                            continue
+                    elif dry_run:
+                        lock_state = probe_worker_lock(str(out_dir))
+                        if lock_state == "held":
+                            blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                            continue
+                        if lock_state == "unreadable":
+                            blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                            continue
+                    elif out_state == "dir":
+                        inputs_state = _probe_output_dir_state(out_dir / "inputs")
+                        if inputs_state == "unreadable":
+                            blockers.append(f"job {jid}: inputs directory is unreadable or symlinked in {out_dir}")
+                            continue
+                        if inputs_state == "dir":
+                            dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir)))
+                            if dir_key not in locked_dirs:
+                                if status in ("paused", "stopped") or had_posix_lock:
+                                    try:
+                                        lock_handle = _acquire_posix_worker_lock(out_dir)
+                                    except BlockingIOError:
+                                        blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                                        continue
+                                    except OSError:
+                                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                                        continue
+                                    if lock_handle is not None:
+                                        held_locks.append(lock_handle)
+                                        locked_dirs.add(dir_key)
+                                else:
+                                    lock_state = probe_worker_lock(str(out_dir))
+                                    if lock_state == "held":
+                                        blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                                        continue
+                                    if lock_state == "unreadable":
+                                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                                        continue
+                if os.name != "nt" and status == "interrupted" and not pid_reused and _posix_group_alive(pid):
+                    blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
+                    continue
+                skip_posix_pid = os.name != "nt" and (status in ("interrupted", "stopped") or had_posix_lock)
+                if not skip_posix_pid and not pid_reused and pid and pid != os.getpid() and process_alive(pid):
+                    blockers.append(f"job {jid}: worker pid={pid} is still alive")
+                    continue
+
+                if record.get("kind") == "film":
+                    if out_state != "dir":
+                        missing_flags = (
+                            not record.get("demo")
+                            and status != "succeeded"
                             and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
                         )
                         if (
-                            (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
-                            and (safe_st is None or not safe_st.exists())
+                            status in ("paused", "stopped")
+                            or record.get("has_unsettled_tasks")
+                            or record.get("state_unreadable")
+                            or missing_flags
                         ):
                             blockers.append(
-                                f"job {jid}: output_dir exists ({out_dir}) without state.json while record flags unsettled or unreadable state; inspect before downgrading"
+                                f"job {jid}: output_dir is missing or offline ({out_raw or ''}); cannot verify pending frames before downgrading"
                             )
                             continue
-                        if (
-                            record.get("has_unsettled_tasks")
-                            and record.get("operation") == "frame"
-                            and (safe_fe is None or not safe_fe.exists())
-                        ):
+                    else:
+                        frame_blockers, unreadable = _find_errorless_pending_frames(out_dir)
+                        if unreadable:
                             blockers.append(
-                                f"job {jid}: output_dir exists ({out_dir}) without inputs/frame-edit.json while record flags unsettled frame task; inspect before downgrading"
+                                f"job {jid}: state.json or inputs/frame-edit.json is unreadable; inspect before downgrading"
                             )
                             continue
-                        if (
-                            record.get("has_unsettled_tasks")
-                            and record.get("operation") == "segment"
-                            and (safe_se is None or not safe_se.exists())
-                        ):
+                        if frame_blockers:
                             blockers.append(
-                                f"job {jid}: output_dir exists ({out_dir}) without inputs/segment-edit.json while record flags unsettled segment task; inspect before downgrading"
+                                f"job {jid}: has errorless pending frame task(s) [{', '.join(frame_blockers)}] "
+                                "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
                             )
                             continue
+                        if not record.get("demo"):
+                            safe_st = control.safe_output_child(out_dir, "state.json")
+                            safe_fe = control.safe_inputs_child(out_dir, "frame-edit.json")
+                            safe_se = control.safe_inputs_child(out_dir, "segment-edit.json")
+                            legacy_untracked = (
+                                status != "succeeded"
+                                and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
+                            )
+                            if (
+                                (record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked)
+                                and (safe_st is None or not safe_st.exists())
+                            ):
+                                blockers.append(
+                                    f"job {jid}: output_dir exists ({out_dir}) without state.json while record flags unsettled or unreadable state; inspect before downgrading"
+                                )
+                                continue
+                            if (
+                                record.get("has_unsettled_tasks")
+                                and record.get("operation") == "frame"
+                                and (safe_fe is None or not safe_fe.exists())
+                            ):
+                                blockers.append(
+                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/frame-edit.json while record flags unsettled frame task; inspect before downgrading"
+                                )
+                                continue
+                            if (
+                                record.get("has_unsettled_tasks")
+                                and record.get("operation") == "segment"
+                                and (safe_se is None or not safe_se.exists())
+                            ):
+                                blockers.append(
+                                    f"job {jid}: output_dir exists ({out_dir}) without inputs/segment-edit.json while record flags unsettled segment task; inspect before downgrading"
+                                )
+                                continue
+                            if record.get("has_unsettled_tasks") and safe_se is not None and safe_se.exists():
+                                seg_edit, se_bad = _safe_read_json_dict(safe_se)
+                                if se_bad:
+                                    blockers.append(
+                                        f"job {jid}: inputs/segment-edit.json is unreadable; inspect before downgrading"
+                                    )
+                                    continue
+                                if seg_edit and not seg_edit.get("applied"):
+                                    rev = seg_edit.get("revision")
+                                    staged_p = control.safe_staged_state_path(out_dir, rev)
+                                    if staged_p is None or not staged_p.exists():
+                                        blockers.append(
+                                            f"job {jid}: inputs/segment-{rev}/state.json is missing while record flags unsettled segment task; inspect before downgrading"
+                                        )
+                                        continue
 
-            if status in ("paused", "stopped"):
-                candidates.append((path, record))
+                if status in ("paused", "stopped"):
+                    candidates.append((path, record))
 
-        if blockers:
-            return 0, [], blockers
+            if blockers:
+                return 0, [], blockers
 
-        converted_ids: list[str] = []
-        for path, record in candidates:
-            updated = dict(record)
-            updated["status"] = "interrupted"
-            updated.pop("pid", None)
-            if not dry_run:
-                write_json(path, updated)
-            converted_ids.append(str(updated.get("id") or path.stem))
-        return len(converted_ids), converted_ids, []
+            converted_ids: list[str] = []
+            for path, record in candidates:
+                updated = dict(record)
+                updated["status"] = "interrupted"
+                updated.pop("pid", None)
+                if not dry_run:
+                    write_json(path, updated)
+                converted_ids.append(str(updated.get("id") or path.stem))
+            return len(converted_ids), converted_ids, []
+        finally:
+            for handle in held_locks:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:
