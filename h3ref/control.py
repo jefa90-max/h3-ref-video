@@ -490,7 +490,7 @@ def safe_staged_state_path(out_dir: Path | str, revision) -> Path | None:
 
 def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
     root = Path(job_dir)
-    if is_reparse_or_symlink(root):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
         raise OSError(f"Refusing symlinked job directory: {root}")
     root_resolved = root.resolve()
     inputs_dir = root / "inputs"
@@ -545,7 +545,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
 def unlink_control_file(job_dir: Path | str) -> None:
     root = Path(job_dir)
     inputs_dir = root / "inputs"
-    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         return
     try:
         root_resolved = root.resolve()

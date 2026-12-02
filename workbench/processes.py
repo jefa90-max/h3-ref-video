@@ -87,6 +87,8 @@ def windows_terminate_verified_pid(pid, expected_identity, timeout=5.0):
     actual = windows_process_create_time(pid)
     if actual is None:
         return
+    if actual == "inaccessible":
+        raise PermissionError(f"Refusing to treat inaccessible Windows pid={pid} as exited")
     if actual != expected_identity:
         return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -126,7 +128,8 @@ def windows_terminate_verified_pid(pid, expected_identity, timeout=5.0):
             return
         if not kernel.TerminateProcess(handle, 1):
             error = ctypes.get_last_error()
-            if windows_process_create_time(pid) != expected_identity:
+            recheck = windows_process_create_time(pid)
+            if recheck is None or (recheck != "inaccessible" and recheck != expected_identity):
                 return
             raise ctypes.WinError(error)
         wait_res = kernel.WaitForSingleObject(handle, int(max(timeout, 0.1) * 1000))

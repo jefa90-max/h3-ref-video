@@ -181,7 +181,7 @@ def is_safe_output_artifact_path(out: Path | str, name: str) -> Path | None:
     if not is_safe_artifact_name(name):
         return None
     root = Path(out)
-    if control.is_reparse_or_symlink(root):
+    if control._has_symlink_ancestor(root) or control.is_reparse_or_symlink(root):
         return None
     try:
         root_resolved = root.resolve()

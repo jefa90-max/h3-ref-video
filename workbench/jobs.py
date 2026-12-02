@@ -158,8 +158,10 @@ def _validate_request_json_size(request: dict) -> None:
         shots = film_doc.get("shots") if isinstance(film_doc.get("shots"), list) else []
         if shots:
             shared_bytes = (
-                len((film_doc.get("style") or "").encode("utf-8"))
-                + len((film_doc.get("setting") or "").encode("utf-8"))
+                sum(
+                    len(str(film_doc.get(k) or "").encode("utf-8"))
+                    for k in ("look", "style", "setting", "speech")
+                )
                 + sum(
                     len(json.dumps(c, ensure_ascii=False).encode("utf-8"))
                     for c in (film_doc.get("cast") or [])
@@ -375,9 +377,17 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
 
         windows_terminate_verified_pid(pid, expected_identity, timeout=5.0)
         return
+
+    def _lock_busy() -> bool:
+        return bool(out_dir and probe_worker_lock(out_dir) != "unlocked")
+
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        if _lock_busy():
+            raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
         return
     if _pid_reused(pid, expected_identity):
+        if _lock_busy():
+            raise TimeoutError(f"Orphan worker lock still held or unreadable after pid={pid} reuse")
         return
     getpgrp = getattr(os, "getpgrp", None)
     own_pgrp = getpgrp() if callable(getpgrp) else None
@@ -385,14 +395,18 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
     leader_verified = False
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if _pid_reused(pid, expected_identity):
+            if _lock_busy():
+                raise TimeoutError(f"Orphan worker lock still held or unreadable after pid={pid} reuse")
             return
-        lock_held = bool(out_dir and probe_worker_lock(out_dir) == "held")
+        lock_state = probe_worker_lock(out_dir) if out_dir else "unlocked"
+        lock_held = lock_state == "held"
+        lock_busy = lock_state != "unlocked"
         leader_alive = process_alive(pid)
         group_alive = _posix_group_alive(pid)
         if not leader_alive and not group_alive:
-            if not lock_held:
+            if not lock_busy:
                 return
-            raise TimeoutError(f"Orphan worker lock still held for pid={pid}")
+            raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
         if leader_alive:
             if not _pid_identity_matches(pid, expected_identity):
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
@@ -405,16 +419,16 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
             else:
                 os.kill(pid, sig)
         except ProcessLookupError:
+            if _lock_busy():
+                raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
             return
         deadline = time.monotonic() + (2.0 if sig == signal.SIGTERM else 3.0)
         while time.monotonic() < deadline:
             if not _posix_group_alive(pid) and not process_alive(pid):
-                if not out_dir or probe_worker_lock(out_dir) != "held":
+                if not _lock_busy():
                     return
             time.sleep(0.05)
-    if (not _pid_reused(pid, expected_identity) and (_posix_group_alive(pid) or process_alive(pid))) or (
-        out_dir and probe_worker_lock(out_dir) == "held"
-    ):
+    if (not _pid_reused(pid, expected_identity) and (_posix_group_alive(pid) or process_alive(pid))) or _lock_busy():
         raise TimeoutError(f"Orphan worker pid={pid} did not terminate")
 
 
@@ -591,7 +605,7 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
     blocking: list[dict] = []
     unreadable = False
 
-    if control.is_reparse_or_symlink(out):
+    if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(out):
         return [], True
 
     state_path = control.safe_output_child(out, "state.json")
@@ -1318,7 +1332,7 @@ class Jobs:
         result = []
         from . import segments
         context = context or segments.read_context({"output_dir": str(out)})
-        if control.is_reparse_or_symlink(out):
+        if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(out):
             context["state_unreadable"] = True
             return []
         try:
@@ -1646,9 +1660,22 @@ class Jobs:
             else:
                 try:
                     file_size = os.fstat(fd).st_size
-                    start_pos = max(0, file_size - 100000)
-                    raw_bytes = self._fd_read_at(fd, start_pos, file_size - start_pos)
-                    result["logs"] = self.redact(raw_bytes.decode("utf-8", errors="replace"))
+                    tail_cap = 100000
+                    start_pos = max(0, file_size - tail_cap)
+                    if start_pos == 0:
+                        raw_bytes = self._fd_read_at(fd, 0, file_size)
+                        result["logs"] = self.redact(raw_bytes.decode("utf-8", errors="replace"))
+                    else:
+                        prev_byte = self._fd_read_at(fd, start_pos - 1, 1)
+                        raw_bytes = self._fd_read_at(fd, start_pos, file_size - start_pos)
+                        if prev_byte == b"\n":
+                            result["logs"] = self.redact(raw_bytes.decode("utf-8", errors="replace"))
+                        else:
+                            first_nl = raw_bytes.find(b"\n")
+                            if first_nl != -1:
+                                result["logs"] = self.redact(raw_bytes[first_nl + 1:].decode("utf-8", errors="replace"))
+                            else:
+                                result["logs"] = f"[line truncated: >{tail_cap} bytes]\n"
                 finally:
                     os.close(fd)
         else:
@@ -2059,9 +2086,11 @@ class Jobs:
         recovery_action, blocking_target = self._compute_recovery_action(record, result, saved, context, active_frame)
         result["recovery_action"] = recovery_action
         result["blocking_target"] = blocking_target
+        seg_edit_path = control.safe_inputs_child(out, "segment-edit.json")
+        rw_path = control.safe_inputs_child(out, "prompt-rewrite.json")
         current_stamp = (
-            segments.clip_version(out / 'inputs' / 'segment-edit.json', out),
-            segments.clip_version(out / 'inputs' / 'prompt-rewrite.json', out),
+            segments.clip_version(seg_edit_path, out) if seg_edit_path is not None else None,
+            segments.clip_version(rw_path, out) if rw_path is not None else None,
         )
         if current_stamp != context['pending_stamp']:
             return None
@@ -2093,7 +2122,7 @@ class Jobs:
         clips_done = 0
         cost_cny = 0.0
         dir_bad = req_path is None
-        if control.is_reparse_or_symlink(out):
+        if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(out):
             out_exists = False
             dir_bad = True
         else:
@@ -2943,6 +2972,8 @@ class Jobs:
                 if not owned:
                     record.pop("stop_requested", None)
                     record.update(status="stopped", error=None)
+                    if record.get("output_dir"):
+                        self._restore_drain_operation_if_needed(Path(record["output_dir"]), record)
                     self._persist_settled_summary_fields(record)
                     try:
                         self.save(record)
@@ -3556,9 +3587,13 @@ class Jobs:
             return record, out_dir, request, original_operation, remaining_frames, remaining_pipeline, has_inflight_segments, unblock_pipeline, preserve_frame_edit_draft, probe_req
 
         def _try_acquire_resume_lock():
+            rec0 = self.find(identifier)
+            if operation_id is not None and rec0.get("operation_id") != operation_id:
+                raise OperationMismatchError(operation_id, rec0.get("operation_id"), rec0["status"])
+            if rec0["status"] in ACTIVE_STATUSES:
+                raise InputError("resume")
             if os.name == "nt" or worker_locked is not _DEFAULT_WORKER_LOCKED:
                 return None, None
-            rec0 = self.find(identifier)
             out0 = Path(rec0["output_dir"])
             if not (out0.is_dir() and (out0 / "inputs").is_dir()):
                 return None, None

@@ -27,7 +27,7 @@ def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
     blockers: list[str] = []
     unreadable = False
 
-    if control.is_reparse_or_symlink(out_dir):
+    if control._has_symlink_ancestor(out_dir) or control.is_reparse_or_symlink(out_dir):
         return [], True
 
     state_path = control.safe_output_child(out_dir, "state.json")
