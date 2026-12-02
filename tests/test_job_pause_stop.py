@@ -8493,6 +8493,63 @@ class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCas
             self.assertNotIn("drain_only", saved_req)
             self.assertNotIn("_restore_operation", saved_req)
 
+    # Value: protects=h3ref/control.py _has_symlink_ancestor / open_safe_inputs_file against '<symlink>/..' lexical collapse and workbench/server.py /open-folder against POSIX symlinked ancestor bypass; fails_when=normpath collapses '<symlink>/..' before symlink check or POSIX /open-folder allows symlinked output_dir ancestor; why_new=prior ancestor tests did not traverse '<symlink>/..' or call /open-folder on a symlinked ancestor; seam=none; no_claim=NTFS junction traversal on Windows (POSIX symlink test)
+    @unittest.skipIf(os.name == "nt", "requires POSIX symlinks")
+    def test_dotdot_symlink_collapse_and_posix_open_folder_ancestor_rejected(self):
+        from h3ref import control
+        from workbench import segments as seg_mod
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            safe = root / "safe"
+            safe.mkdir()
+            victim = root / "victim"
+            (victim / "sub").mkdir(parents=True)
+            (victim / "job" / "inputs").mkdir(parents=True)
+            (victim / "job" / "report.md").write_text("VICTIM_REPORT", encoding="utf-8")
+            (victim / "job" / "inputs" / "request.json").write_text('{"kind":"film"}', encoding="utf-8")
+            victim_ctrl = victim / "job" / "inputs" / "control.json"
+            victim_ctrl.write_text('{"action":"keep"}', encoding="utf-8")
+
+            link_sub = safe / "link_to_victim_sub"
+            os.symlink(victim / "sub", link_sub)
+            dotdot_out = Path(os.path.join(str(link_sub), "..", "job"))
+
+            # 1. '<symlink>/..' must be rejected by _has_symlink_ancestor, control write/unlink, open_safe_inputs_file, and artifact path.
+            self.assertTrue(control._has_symlink_ancestor(dotdot_out))
+            self.assertIsNone(seg_mod.is_safe_output_artifact_path(dotdot_out, "report.md"))
+            with self.assertRaises(OSError):
+                control.write_control_file(dotdot_out, {"action": "pause"})
+            control.unlink_control_file(dotdot_out)
+            self.assertTrue(victim_ctrl.is_file())
+            with self.assertRaises(PermissionError):
+                control.open_safe_inputs_file(dotdot_out, "request.json")
+
+            # 2. POSIX /api/jobs/<id>/open-folder rejects both direct symlinked ancestor and '<symlink>/..' without running subprocess.
+            link_parent = root / "link_parent"
+            os.symlink(victim, link_parent)
+            app = create_app(storage=root / "wb", env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            runner = app.extensions["jobs"]
+            for jid, out_val in (("of_anc", str(link_parent / "job")), ("of_dd", str(dotdot_out))):
+                rec = {
+                    "id": jid, "kind": "film", "demo": False, "output_dir": out_val,
+                    "created_at": "2026-12-01T00:00:00+0000", "status": "succeeded", "error": None,
+                    "lang": "en", "operation": "pipeline",
+                }
+                runner.records[jid] = rec
+                runner.save(rec)
+            client = app.test_client()
+            hdrs = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+            with mock.patch("workbench.server.subprocess.run") as run_spy:
+                for jid in ("of_anc", "of_dd"):
+                    resp = client.post(f"/api/jobs/{jid}/open-folder", headers=hdrs)
+                    self.assertEqual(resp.status_code, 400, f"{jid}: {resp.get_json()}")
+                    self.assertEqual(resp.mimetype, "application/problem+json")
+                    self.assertEqual(resp.get_json()["code"], "open_folder_unsafe_target")
+                run_spy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
