@@ -620,7 +620,7 @@ class ColabRuntimeTest(unittest.TestCase):
                  patch.object(mgr, "_run_command", return_value=(1, "WebSocket timeout")) as fail_cmd:
                 self.assertFalse(mgr.maybe_send_kernel_keepalive(env))
                 self.assertEqual(fail_cmd.call_count, 1)
-                self.assertTrue(any("keepalive" in line.lower() and "failed" in line.lower() for line in mgr._logs_tail()))
+                self.assertTrue(any("keepalive" in line.lower() and "failed" in line.lower() for line in mgr._bounded_logs_tail()[0]))
                 # Within cooldown (60s), does not hammer failed keepalive
                 clock_state["now"] += 30.0
                 self.assertFalse(mgr.maybe_send_kernel_keepalive(env))
@@ -675,14 +675,14 @@ class ColabRuntimeTest(unittest.TestCase):
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": True}):
                     self.assertTrue(mgr.maybe_send_kernel_keepalive(env, local_busy=True))
                 self.assertEqual(len(calls), 1)
-                self.assertIn("local_active", mgr._logs_tail()[-1])
+                self.assertIn("local_active", mgr._bounded_logs_tail()[0][-1])
 
                 # 2. Local job finishes; user reviews frames for 16 min (within 45 min grace) -> still keeps warm
                 clock_state["now"] += 960.0
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": True}):
                     self.assertTrue(mgr.maybe_send_kernel_keepalive(env, local_busy=False))
                 self.assertEqual(len(calls), 2)
-                self.assertIn("idle_grace", mgr._logs_tail()[-1])
+                self.assertIn("idle_grace", mgr._bounded_logs_tail()[0][-1])
 
                 # 3. If ComfyUI is actually offline during grace window -> never calls colab exec
                 clock_state["now"] += 480.0
@@ -926,7 +926,7 @@ class ColabRuntimeTest(unittest.TestCase):
             self.assertEqual(new_envs, ["0", "0", "0", "0"])
             self.assertEqual(query_record_flags, [False])
             self.assertIsNone(mgr._last_error)
-            self.assertTrue(any("503 Service Unavailable" in line for line in mgr._logs_tail()))
+            self.assertTrue(any("503 Service Unavailable" in line for line in mgr._bounded_logs_tail()[0]))
 
             # 2. Persistent 503 inside Rich traceback (whose source frame shows `except TooManyAssignmentsError:`)
             # MUST still be recognized as retryable 503 and exhaust all 6 attempts (1 initial + 5 retries)
@@ -1500,7 +1500,7 @@ class ColabRuntimeTest(unittest.TestCase):
                 mgr._append_log("Traceback (most recent call last):", slot="primary")
                 mgr._append_log("  File 'a.py', line 1, in <module>", slot="primary")
                 mgr._append_log("RuntimeError: boom", slot="primary")
-                self.assertEqual(len(mgr._logs_tail("primary")), 25)
+                self.assertEqual(len(mgr._bounded_logs_tail("primary")[0]), 25)
                 env = {"COMFYUI_URL": "https://demo.trycloudflare.com", "COLAB_BIN": ""}
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
                      patch.object(colab_runtime, "find_colab_bin", return_value=None):
@@ -1535,7 +1535,7 @@ class ColabRuntimeTest(unittest.TestCase):
                 "https://tail-ok-1.trycloudflare.com",
             )
             # Stored slot log line was capped <= 64KB + marker.
-            for entry in mgr._logs_tail("secondary"):
+            for entry in mgr._bounded_logs_tail("secondary")[0]:
                 self.assertLessEqual(len(entry), 65536 + 64)
 
     # Value: protects=ColabRuntimeManager.status() against multi-ten-MiB JSON response blowup from large ASCII/Unicode slot logs and duplicated primary logs; fails_when=200 lines x 64KB across two slots serializes to >20 MiB per status poll; why_new=prior log cap test only checked 25 short lines, never large multi-KB lines across both slots; seam=none; no_claim=real Colab runtime output

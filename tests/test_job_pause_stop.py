@@ -10616,5 +10616,324 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
                 m_launch.assert_not_called()
 
 
+class ShipStep7AuditCoverageGapsTest(unittest.TestCase):
+    """Targeted coverage for h3ref/control.py safe_read_text_bounded and UTF-8 BOM safe_read_json paths."""
+
+    # Value: protects=control.safe_read_text_bounded 2 MiB cap, invalid UTF-8 fallback, symlink/FIFO fail-closed, and Jobs.snapshot bounded redacted report.md; fails_when=Jobs.snapshot reverts to unbounded read_text, leaks symlinked report.md, blocks on FIFO report.md, or exposes secrets in bounded report; why_new=no existing test calls safe_read_text_bounded or verifies oversized, invalid-UTF-8, symlinked, or FIFO report.md in Jobs.snapshot; seam=none; no_claim=Windows NTFS junction/named-pipe kernel semantics (POSIX symlink/FIFO subtests skipped on Windows, unit test only)
+    def test_safe_read_text_bounded_caps_report_and_blocks_symlink_fifo_in_snapshot(self):
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Direct bounded read: caps bytes, tolerates invalid UTF-8, returns "" for missing/dir.
+            big_txt = root / "bounded.txt"
+            big_txt.write_text("HEAD_MARKER-" + ("A" * 2048) + "-TAIL_BEYOND_CAP", encoding="utf-8")
+            got = control.safe_read_text_bounded(big_txt, max_bytes=1024)
+            self.assertEqual(len(got.encode("utf-8")), 1024)
+            self.assertTrue(got.startswith("HEAD_MARKER-"))
+            self.assertNotIn("TAIL_BEYOND_CAP", got)
+
+            bad_utf8 = root / "bad-utf8.txt"
+            bad_utf8.write_bytes(b"prefix-\xff\xfe-suffix")
+            decoded = control.safe_read_text_bounded(bad_utf8, max_bytes=1024)
+            self.assertIn("prefix-", decoded)
+            self.assertIn("\ufffd", decoded)
+            self.assertIn("-suffix", decoded)
+
+            self.assertEqual(control.safe_read_text_bounded(root / "missing.txt"), "")
+            subdir = root / "adir"
+            subdir.mkdir()
+            self.assertEqual(control.safe_read_text_bounded(subdir), "")
+
+            # 2. POSIX symlink and FIFO fail closed immediately without blocking or leaking.
+            if os.name != "nt":
+                secret_target = root / "external-secret.txt"
+                secret_target.write_text("TOP_SECRET_EXTERNAL", encoding="utf-8")
+                sym = root / "sym-report.md"
+                sym.symlink_to(secret_target)
+                self.assertEqual(control.safe_read_text_bounded(sym), "")
+
+                fifo = root / "fifo-report.md"
+                os.mkfifo(fifo)
+                self.assertEqual(control.safe_read_text_bounded(fifo), "")
+
+            # 3. End-to-end Jobs.snapshot() bounds >2 MiB report.md and redacts secrets.
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            secret_tok = "sk-report-secret-1234567890"
+            runner.remember_secrets({"APIMART_API_KEY": secret_tok})
+            out = root / "big-report-job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": True, "output_dir": str(out), "lang": "en"}),
+                encoding="utf-8",
+            )
+            (out / "state.json").write_text(json.dumps({}), encoding="utf-8")
+            report_path = out / "report.md"
+            payload_2m = f"Report token={secret_tok}\n" + ("R" * (2 * 1024 * 1024)) + "\nBEYOND_2MIB_MARKER\n"
+            report_path.write_text(payload_2m, encoding="utf-8")
+            rec = {
+                "id": "bigrep1", "kind": "one", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-br1",
+            }
+            runner.records["bigrep1"] = rec
+            runner.save(rec)
+
+            snap = runner.snapshot("bigrep1", include_logs=False)
+            self.assertLessEqual(len(snap["report"].encode("utf-8")), 2 * 1024 * 1024)
+            self.assertIn("[REDACTED]", snap["report"])
+            self.assertNotIn(secret_tok, snap["report"])
+            self.assertNotIn("BEYOND_2MIB_MARKER", snap["report"])
+
+            if os.name != "nt":
+                ext_rep = root / "outside-report.md"
+                ext_rep.write_text("OUTSIDE_REPORT_SECRET", encoding="utf-8")
+                report_path.unlink()
+                report_path.symlink_to(ext_rep)
+                snap_sym = runner.snapshot("bigrep1", include_logs=False)
+                self.assertEqual(snap_sym["report"], "")
+                self.assertNotIn("OUTSIDE_REPORT_SECRET", snap_sym["report"])
+
+    # Value: protects=control.safe_read_json and storyboard.load_film_safe UTF-8 BOM decoding across state.json, request.json, and inputs/film.json; fails_when=utf-8-sig decoding reverts to utf-8 so BOM-prefixed JSON returns unreadable=True and locks jobs out via state_unreadable=True; why_new=only JS create.js tests UTF-8 BOM parsing, zero Python tests write BOM-prefixed JSON files to control.safe_read_json or Jobs.snapshot; seam=none; no_claim=UTF-16/UTF-32 BOM encodings or Windows Notepad runtime I/O (unit test writing real UTF-8 BOM bytes to temp files)
+    def test_safe_read_json_and_storyboard_load_accept_utf8_bom_files(self):
+        from PIL import Image
+        from h3ref import control
+        from workbench import server as srv_mod
+        from workbench import storyboard as sb_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Direct control.safe_read_json with UTF-8 BOM dict, non-dict, and max_bytes boundary.
+            bom_dict = root / "bom-dict.json"
+            bom_dict.write_bytes(b"\xef\xbb\xbf" + json.dumps({"ok": True, "title": "测试"}, ensure_ascii=False).encode("utf-8"))
+            parsed, bad = control.safe_read_json(bom_dict)
+            self.assertFalse(bad)
+            self.assertEqual(parsed, {"ok": True, "title": "测试"})
+
+            bom_list = root / "bom-list.json"
+            bom_list.write_bytes(b"\xef\xbb\xbf[1, 2, 3]")
+            self.assertEqual(control.safe_read_json(bom_list, require_dict=True), (None, True))
+            self.assertEqual(control.safe_read_json(bom_list, require_dict=False), ([1, 2, 3], False))
+
+            self.assertEqual(control.safe_read_json(bom_dict, max_bytes=8), (None, True))
+
+            # 2. End-to-end film job with UTF-8 BOM film.json, request.json, and state.json.
+            app = srv_mod.create_app(storage=root / ".workbench", env_path=root / ".env")
+            runner = app.extensions["jobs"]
+            self.addCleanup(runner.close)
+            client = app.test_client()
+            host = {"Host": "127.0.0.1:7860"}
+
+            out = root / "bom-film-job"
+            (out / "inputs").mkdir(parents=True)
+            cast_img = root / "bom-cast.png"
+            Image.new("RGB", (32, 32), "#336699").save(cast_img)
+            script = _sample_film(root, shots=1)
+            script["title"] = "BOM Film"
+            script["cast"] = [{"name": "Hero", "look": "blue coat", "picture": str(cast_img)}]
+            script["shots"][0]["action"] = "Hero walks forward"
+            req = {
+                "kind": "film", "demo": False, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "film.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(script, ensure_ascii=False).encode("utf-8"))
+            (out / "inputs" / "request.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(req, ensure_ascii=False).encode("utf-8"))
+            (out / "state.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"frames": {}, "segs": {}}).encode("utf-8"))
+
+            loaded = sb_mod.load_film_safe(out, "film.json", check_images=False, normalized_times=True)
+            self.assertEqual(loaded["title"], "BOM Film")
+
+            rec = {
+                "id": "bomfilm1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-bom1",
+            }
+            runner.records["bomfilm1"] = rec
+            runner.save(rec)
+
+            snap = runner.snapshot("bomfilm1", include_logs=False)
+            self.assertFalse(snap["state_unreadable"])
+            self.assertEqual(len(snap["storyboard"]), 1)
+            self.assertEqual(snap["review"]["total"], 1)
+
+            r_char = client.get("/api/jobs/bomfilm1/characters/0", headers=host)
+            try:
+                self.assertEqual(r_char.status_code, 200)
+            finally:
+                r_char.close()
+            r_ref = client.get("/api/jobs/bomfilm1/frames/s1-1/references/0", headers=host)
+            try:
+                self.assertEqual(r_ref.status_code, 200)
+            finally:
+                r_ref.close()
+            r_prefill = client.get("/api/jobs/bomfilm1/prefill", headers=host)
+            self.assertEqual(r_prefill.status_code, 200)
+            self.assertEqual(r_prefill.get_json()["film"]["title"], "BOM Film")
+
+
+class ShipPass1ReviewFixesRegressionsTest(unittest.TestCase):
+    """Regressions for Pass 1 pre-landing review fixes (seeded state.json, queued recovery, one-sided delete guard)."""
+
+    # Value: protects=Jobs.create() seeding initial state.json for non-demo jobs and Jobs.__init__ queued-without-pid recovery without bricking live pre-write jobs; fails_when=startup recovery sets state_unreadable=True on live jobs created via Jobs.create() or pre-fix queued records with pid=None, permanently blocking resume and unforced delete; why_new=prior startup-recovery tests only tested manually constructed running records without state.json, never real Jobs.create() pre-write crash recovery or queued-without-pid upgrade recovery; seam=none; no_claim=live OS worker crash timing (unit test simulating persisted pre-write state)
+    def test_create_seeds_state_json_and_queued_without_pid_recovers_cleanly(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+
+            out_one = root / "live-one"
+            out_film = root / "live-film"
+            ref_img = root / "ref.png"
+            from PIL import Image
+            Image.new("RGB", (16, 16), "#335577").save(ref_img)
+            script = _sample_film(root, shots=1)
+
+            with mock.patch("workbench.jobs.preflight"), mock.patch.object(runner, "launch"):
+                snap_one = runner.create(
+                    {
+                        "kind": "one",
+                        "demo": False,
+                        "prompt": "A person walks in the rain.",
+                        "output_dir": str(out_one),
+                        "seconds": 5,
+                        "aspect": "9:16",
+                        "images": [str(ref_img)],
+                    },
+                    {"RUNNINGHUB_API_KEY": "fake-rh"},
+                    "en",
+                )
+                runner.records[snap_one["id"]]["status"] = "succeeded"
+                snap_film = runner.create(
+                    {
+                        "kind": "film",
+                        "demo": False,
+                        "frames": "none",
+                        "output_dir": str(out_film),
+                        "film": script,
+                    },
+                    {"RUNNINGHUB_API_KEY": "fake-rh"},
+                    "en",
+                )
+
+            self.assertEqual(json.loads((out_one / "state.json").read_text(encoding="utf-8")), {})
+            self.assertEqual(
+                json.loads((out_film / "state.json").read_text(encoding="utf-8")),
+                {"frames": {}, "segs": {}},
+            )
+
+            # Simulate crash during pre-rewrite window on the live 'one' job (worker never wrote state.json yet).
+            one_id = snap_one["id"]
+            rec_one = runner.records[one_id]
+            rec_one["status"] = "running"
+            rec_one["pid"] = 999999
+            runner.save(rec_one)
+
+            # Simulate pre-fix queued record with pid=None and no state.json on disk.
+            out_q = root / "legacy-queued"
+            (out_q / "inputs").mkdir(parents=True)
+            (out_q / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "demo": False, "prompt": "hi", "output_dir": str(out_q), "lang": "en"}),
+                encoding="utf-8",
+            )
+            (storage / "jobs" / "legq1.json").write_text(
+                json.dumps({
+                    "id": "legq1", "kind": "one", "demo": False, "status": "queued",
+                    "output_dir": str(out_q), "operation": "pipeline", "operation_id": "op-lq1",
+                    "lang": "en",
+                }),
+                encoding="utf-8",
+            )
+
+            # Re-instantiate Jobs to trigger startup crash recovery.
+            with mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False):
+                restarted = jobs_mod.Jobs(root, storage)
+            self.addCleanup(restarted.close)
+
+            one_after = restarted.snapshot(one_id, include_logs=False)
+            self.assertEqual(one_after["status"], "interrupted")
+            self.assertFalse(one_after["state_unreadable"])
+            self.assertTrue(one_after["can_resume_video"])
+            restarted.delete(one_id)
+            self.assertNotIn(one_id, restarted.records)
+
+            q_after = restarted.snapshot("legq1", include_logs=False)
+            self.assertEqual(q_after["status"], "interrupted")
+            self.assertFalse(q_after["state_unreadable"])
+
+            # Externally deleting state.json on a running paid film job still fails closed on startup recovery.
+            film_id = snap_film["id"]
+            (out_film / "state.json").unlink()
+            rec_film = restarted.records[film_id]
+            rec_film["status"] = "running"
+            rec_film["pid"] = 999998
+            restarted.save(rec_film)
+            with mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                 mock.patch.object(jobs_mod, "_posix_group_alive", return_value=False):
+                restarted2 = jobs_mod.Jobs(root, storage)
+            self.addCleanup(restarted2.close)
+            self.assertTrue(restarted2.records[film_id]["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                restarted2.delete(film_id)
+
+    # Value: protects=two-factor unsettled DELETE guard requiring BOTH force=True AND acknowledge_unsettled=True across Jobs.delete() and HTTP DELETE /api/jobs/<id>; fails_when=either force=True alone or acknowledge_unsettled=True alone deletes an unsettled job record; why_new=prior tests checked force=False+ack=False and non-bool string 'true' rejected by server.py before Jobs.delete(), leaving one-sided confirmation combinations untested; seam=none; no_claim=UI modal interaction (unit + Flask test client only)
+    def test_delete_unsettled_requires_both_force_and_literal_true_ack(self):
+        from workbench import jobs as jobs_mod
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("", encoding="utf-8")
+            storage = root / "storage"
+            app = create_app(storage=storage, env_path=root / ".env")
+            runner = app.extensions["jobs"]
+            self.addCleanup(runner.close)
+            client = app.test_client()
+            headers = {"Host": "127.0.0.1", "X-Workbench": "1"}
+
+            out = root / "unsettled-one-sided"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "film", "demo": False, "output_dir": str(out), "lang": "en"}),
+                encoding="utf-8",
+            )
+            (out / "state.json").write_text(
+                json.dumps({"frames": {"s1-1": {"task": "t-live-9", "task_pending": True}}, "segs": {}}),
+                encoding="utf-8",
+            )
+            rec = {
+                "id": "onesided1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-os1",
+            }
+            runner.records["onesided1"] = rec
+            runner.save(rec)
+            log_path = storage / "jobs" / "onesided1.log"
+            log_path.write_text("job log line\n", encoding="utf-8")
+
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                runner.delete("onesided1", force=False, acknowledge_unsettled=True)
+            with self.assertRaises(jobs_mod.DeleteBlockedError):
+                runner.delete("onesided1", force=True, acknowledge_unsettled=False)
+
+            for path, payload in (
+                ("/api/jobs/onesided1", {"acknowledge_unsettled": True}),
+                ("/api/jobs/onesided1?force=1", {"acknowledge_unsettled": False}),
+                ("/api/jobs/onesided1?force=1", None),
+            ):
+                resp = client.delete(path, json=payload, headers=headers) if payload is not None else client.delete(path, headers=headers)
+                self.assertEqual(resp.status_code, 400, (path, payload, resp.get_json()))
+                self.assertEqual(resp.get_json().get("code"), "job_delete_unsettled_tasks")
+
+            self.assertIn("onesided1", runner.records)
+            self.assertTrue((storage / "jobs" / "onesided1.json").exists())
+            self.assertTrue(log_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
