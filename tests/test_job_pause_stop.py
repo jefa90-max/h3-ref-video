@@ -9937,5 +9937,684 @@ class ShipPass2CriticalBlockersRegressionsTest(unittest.TestCase):
             self.assertEqual(seg_agg.exception.values.get("field"), "prompt")
 
 
+class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
+    """Regression coverage for Pass 3 read-only review + Step 11 Codex/adversarial blockers and state-matrix cells."""
+
+    # Value: protects=storyboard.plan/character_references/view, server.character_reference/frame_reference, and segments.assembly_status against symlinked/FIFO inputs/film.json and symlinked inputs/ dirs; fails_when=symlinked film.json leaks local images with state_unreadable=False, FIFO film.json deadlocks Jobs.lock, or symlinked inputs/ is followed by assembly_status/frame-edit; why_new=prior tests never replaced inputs/film.json with a symlink or FIFO or symlinked inputs/ for assembly_status; seam=none; no_claim=Windows named pipes (FIFO subtest POSIX-only)
+    @unittest.skipIf(os.name == "nt", "POSIX symlink/FIFO confinement semantics")
+    def test_film_json_symlink_and_fifo_fail_closed_without_deadlocking_jobs_lock(self):
+        from PIL import Image
+        from workbench import inputs as inputs_mod
+        from workbench import jobs as jobs_mod
+        from workbench import segments as seg_mod
+        from workbench import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = srv_mod.create_app(storage=root / ".workbench", env_path=root / ".env")
+            runner = app.extensions["jobs"]
+            self.addCleanup(runner.close)
+            client = app.test_client()
+            host = {"Host": "127.0.0.1:7860"}
+
+            secret_img = root / "secret.png"
+            Image.new("RGB", (32, 32), "#ff0000").save(secret_img)
+            ext_film = root / "external-film.json"
+            ext_script = _sample_film(root, shots=1)
+            ext_script["cast"] = [{"name": "Secret", "look": "red", "picture": str(secret_img)}]
+            ext_film.write_text(json.dumps(ext_script), encoding="utf-8")
+
+            out = root / "job-sym-film"
+            (out / "inputs").mkdir(parents=True)
+            req = {
+                "kind": "film", "demo": False, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": _sample_film(root, shots=1), "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out / "inputs" / "film.json").symlink_to(ext_film)
+            rec = {
+                "id": "symfilm1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-sf1",
+            }
+            runner.records["symfilm1"] = rec
+            runner.save(rec)
+
+            snap = runner.snapshot("symfilm1", include_logs=False)
+            self.assertTrue(snap["state_unreadable"])
+            self.assertFalse(snap["can_resume_video"])
+            r_char = client.get("/api/jobs/symfilm1/characters/0", headers=host)
+            self.assertEqual(r_char.status_code, 400)
+            r_ref = client.get("/api/jobs/symfilm1/frames/s1-1/references/0", headers=host)
+            self.assertEqual(r_ref.status_code, 400)
+
+            # FIFO at inputs/film.json must fail closed immediately without deadlocking runner.lock.
+            (out / "inputs" / "film.json").unlink()
+            os.mkfifo(out / "inputs" / "film.json")
+            with self.assertRaises(inputs_mod.InputError):
+                runner.resume("symfilm1", {"APIMART_API_KEY": "sk-test"})
+            self.assertTrue(runner.lock.acquire(blocking=False))
+            runner.lock.release()
+
+            # Symlinked inputs/ directory marks assembly_status state_unreadable=True.
+            out_asm = root / "job-sym-inputs"
+            out_asm.mkdir()
+            real_inputs = root / "external-inputs"
+            real_inputs.mkdir()
+            (real_inputs / "assembly.json").write_text(json.dumps({"version": "abc"}), encoding="utf-8")
+            (out_asm / "inputs").symlink_to(real_inputs)
+            ctx = {"state_unreadable": False, "pending": {}, "records": {}, "file_versions": {}}
+            seg_mod.assembly_status({"output_dir": str(out_asm), "film": ext_script}, context=ctx)
+            self.assertTrue(ctx["state_unreadable"])
+
+    # Value: protects=Jobs.artifacts() permission-error detection on chmod 000 frames/clips dirs, TOCTOU file_version reuse, and _snapshot clearing all mutating capability flags when state_unreadable=True; fails_when=chmod 000 frames/ returns state_unreadable=False and allows /resume or leaves can_assemble/can_rewrite_prompts/can_resume_frames/editable True, or unlinked clip crashes artifacts() with FileNotFoundError; why_new=prior tests only checked missing/symlinked frames dirs, never chmod 000 or TOCTOU unlink in Jobs.artifacts(); seam=none; no_claim=Windows NTFS ACLs (POSIX chmod only)
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "POSIX non-root chmod 000 test")
+    def test_artifacts_chmod_000_marks_state_unreadable_and_handles_missing_stat_toctou(self):
+        from PIL import Image
+        from workbench import inputs as inputs_mod
+        from workbench import jobs as jobs_mod
+        from workbench import segments as seg_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "chmod-frames"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            req = {
+                "kind": "film", "demo": False, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            Image.new("RGB", (32, 32), "#112233").save(out / "frames" / "s1-1.png")
+            (out / "clips" / "seg1.mp4").write_bytes(b"mp4")
+            rec = {
+                "id": "chmfr1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-chm1",
+            }
+            runner.records["chmfr1"] = rec
+            runner.save(rec)
+
+            # 1. chmod 000 on out/frames sets state_unreadable=True, clears capability flags, and blocks resume().
+            os.chmod(out / "frames", 0o000)
+            try:
+                snap = runner.snapshot("chmfr1", include_logs=False)
+                self.assertTrue(snap["state_unreadable"])
+                self.assertFalse(snap["can_resume_frames"])
+                self.assertFalse(snap["can_resume_pipeline"])
+                self.assertFalse(snap["can_resume_video"])
+                self.assertFalse(snap["can_assemble"])
+                self.assertFalse(snap["can_rewrite_prompts"])
+                self.assertTrue(all(not c.get("editable") for c in snap["storyboard"]))
+                self.assertTrue(all(not c.get("editable") for c in snap["segments"]))
+                with self.assertRaises(inputs_mod.InputError):
+                    runner.resume("chmfr1", {"APIMART_API_KEY": "sk-test"})
+            finally:
+                os.chmod(out / "frames", 0o755)
+
+            # 2. TOCTOU unlink between visible_file and stat must skip cleanly via file_version returning None.
+            with mock.patch.object(seg_mod, "file_version", return_value=None):
+                ctx = seg_mod.read_context(req)
+                arts = runner.artifacts(rec, context=ctx)
+            self.assertEqual(arts, [])
+
+    # Value: protects=Jobs.__init__ against FIFO/symlink/mismatched/unwritable <storage>/jobs/*.json, crash recovery with missing state.json preserving fail-closed state_unreadable=True, and _compute_disk_summary missing output_dir alignment; fails_when=FIFO hangs startup, symlinked active job crashes startup, crashed paid job without state.json becomes deletable without force+ack, or missing output_dir with has_unsettled_tasks=True reports state_unreadable=False; why_new=prior tests never placed a FIFO or symlinked active record in storage/jobs/ or crashed a paid worker with missing state.json; seam=none; no_claim=Windows named pipes (FIFO subtest POSIX-only)
+    @unittest.skipIf(os.name == "nt", "POSIX FIFO/symlink startup metadata test")
+    def test_jobs_init_skips_bad_metadata_and_recovers_missing_state_fail_closed(self):
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            (storage / "jobs").mkdir(parents=True)
+
+            # Bad entries: FIFO, symlink to active job, stem mismatch, non-string output_dir.
+            os.mkfifo(storage / "jobs" / "fifo1.json")
+            ext_active = root / "ext-active.json"
+            ext_active.write_text(json.dumps({
+                "id": "sym1", "kind": "one", "demo": False, "status": "running", "output_dir": str(root / "o-sym"),
+            }), encoding="utf-8")
+            (storage / "jobs" / "sym1.json").symlink_to(ext_active)
+            (storage / "jobs" / "wrongstem.json").write_text(json.dumps({
+                "id": "realid1", "kind": "one", "demo": True, "status": "succeeded", "output_dir": str(root / "o-mis"),
+            }), encoding="utf-8")
+            (storage / "jobs" / "badout1.json").write_text(json.dumps({
+                "id": "badout1", "kind": "one", "demo": True, "status": "succeeded", "output_dir": 12345,
+            }), encoding="utf-8")
+
+            # Crashed paid worker whose output_dir exists but state.json is missing.
+            out_crash = root / "crashed-no-state"
+            (out_crash / "inputs").mkdir(parents=True)
+            (storage / "jobs" / "crashmiss1.json").write_text(json.dumps({
+                "id": "crashmiss1", "kind": "one", "demo": False, "status": "running",
+                "output_dir": str(out_crash), "operation": "pipeline", "operation_id": "op-cm1",
+            }), encoding="utf-8")
+
+            runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            self.assertNotIn("fifo1", runner.records)
+            self.assertNotIn("sym1", runner.records)
+            self.assertNotIn("realid1", runner.records)
+            self.assertNotIn("badout1", runner.records)
+
+            cm = runner.records["crashmiss1"]
+            self.assertEqual(cm["status"], "interrupted")
+            self.assertTrue(cm["state_unreadable"])
+            with self.assertRaises(jobs_mod.DeleteBlockedError) as del_err:
+                runner.delete("crashmiss1")
+            self.assertTrue(del_err.exception.state_unreadable)
+            self.assertTrue(any(b.get("state") == "state_missing" for b in del_err.exception.blocking_items))
+
+            # _compute_disk_summary when output_dir is missing + has_unsettled_tasks=True + state_unreadable=False.
+            missing_rec = {
+                "id": "missdir1", "kind": "one", "demo": False, "status": "stopped",
+                "output_dir": str(root / "never-existed"),
+                "has_unsettled_tasks": True, "state_unreadable": False,
+            }
+            disk_sum = runner._compute_disk_summary(missing_rec)
+            self.assertTrue(disk_sum["state_unreadable"])
+            self.assertTrue(disk_sum["has_unsettled_tasks"])
+
+    # Value: protects=Jobs.restart() post-launch PermissionError fallback on chmod 000 .log and Jobs.continue_film()/start_video_operation() skipping log reads on symlinked .log; fails_when=resume() launches paid worker then crashes with PermissionError HTTP 500 or continue_film/start_video_operation fail with JobLogUnsafeError on symlinked .log; why_new=prior log tests only checked pause/stop and snapshot, never restart() chmod 000 OSError or continue_film/start_video_operation symlink .log; seam=none; no_claim=Windows ACL semantics (POSIX chmod/symlink only)
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "POSIX non-root chmod/symlink log test")
+    def test_unreadable_log_does_not_500_after_launch_and_video_ops_skip_logs(self):
+        from PIL import Image
+        from workbench import jobs as jobs_mod
+        from workbench import storyboard as sb_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            runner = jobs_mod.Jobs(root, storage)
+            self.addCleanup(runner.close)
+            out = root / "log-resilient"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out / "inputs" / "demo-film.json").write_text(json.dumps(script), encoding="utf-8")
+            Image.new("RGB", (32, 32), "#224466").save(out / "frames" / "s1-1.png")
+            (out / "clips" / "seg1.mp4").write_bytes(b"mp4")
+            req = {
+                "kind": "film", "demo": True, "operation": "frames", "frames": "shot",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec = {
+                "id": "logres1", "kind": "film", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-lr1",
+            }
+            runner.records["logres1"] = rec
+            runner.save(rec)
+            log_file = storage / "jobs" / "logres1.log"
+            log_file.write_text("old log\n", encoding="utf-8")
+
+            # 1. chmod 000 .log must NOT turn post-launch restart() into PermissionError.
+            os.chmod(log_file, 0o000)
+            try:
+                with mock.patch.object(runner, "launch") as m_launch:
+                    res = runner.resume("logres1", {})
+                self.assertEqual(res["status"], "queued")
+                m_launch.assert_called_once()
+                leftover = runner._pending_worker_locks.pop("logres1", None)
+                if leftover is not None:
+                    leftover.close()
+            finally:
+                os.chmod(log_file, 0o644)
+
+            # 2. Symlinked .log must NOT block continue_film() or start_video_operation('assemble').
+            decoy = root / "decoy.log"
+            decoy.write_text("decoy", encoding="utf-8")
+            log_file.unlink()
+            log_file.symlink_to(decoy)
+            rec.update(status="succeeded", operation="frames")
+            runner.save(rec)
+            snap_rev = runner.snapshot("logres1", include_logs=False)
+            ver = snap_rev["review"]["version"]
+            with mock.patch.object(runner, "launch") as m_launch:
+                res_cont = runner.continue_film("logres1", {}, {"approved": True, "review_version": ver})
+            self.assertEqual(res_cont["operation"], "pipeline")
+            m_launch.assert_called_once()
+            leftover = runner._pending_worker_locks.pop("logres1", None)
+            if leftover is not None:
+                leftover.close()
+
+            rec.update(status="succeeded", operation="pipeline")
+            runner.save(rec)
+            asm_ver = runner.snapshot("logres1", include_logs=False)["assembly"]["version"]
+            with mock.patch.object(runner, "launch") as m_launch:
+                res_asm = runner.start_video_operation("logres1", "assemble", {}, version=asm_ver)
+            self.assertEqual(res_asm["operation"], "assemble")
+            m_launch.assert_called_once()
+            leftover = runner._pending_worker_locks.pop("logres1", None)
+            if leftover is not None:
+                leftover.close()
+
+    # Value: protects=Jobs.create() request.json headroom reservation for lifecycle/retrieve_only flags, demo-frames.json 10 MiB creation cap, and dynamic control.safe_read_json() SAFE_JSON_MAX_BYTES lookup; fails_when=near-cap Jobs.create() locks out retrieve_only/continue_film, 100-shot demo with 110 KiB look passes create() then overflows 10 MiB demo-frames.json, or safe_read_json ignores patched SAFE_JSON_MAX_BYTES; why_new=prior size tests only checked exact SAFE_JSON_MAX_BYTES and 64 MiB state.json, never create() headroom or demo-frames.json 10 MiB mismatch; seam=none; no_claim=live worker execution
+    def test_create_reserves_request_headroom_demo_frames_cap_and_dynamic_safe_read_cap(self):
+        from h3ref import control
+        from workbench import inputs as inputs_mod
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+
+            # 1. control.safe_read_json dynamically honors patched control.SAFE_JSON_MAX_BYTES.
+            sample_json = root / "dyn-cap.json"
+            sample_json.write_text(json.dumps({"k": "x" * 300}), encoding="utf-8")
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 128):
+                parsed, bad = control.safe_read_json(sample_json)
+            self.assertIsNone(parsed)
+            self.assertTrue(bad)
+
+            # 2. Jobs.create() reserves headroom below SAFE_JSON_MAX_BYTES so lifecycle flags never overflow.
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 4096):
+                # _edit_json_max_bytes() reserves 256 bytes (4096 // 16) -> cap 3840 bytes; 3900-byte payload rejected.
+                near_cap = {
+                    "kind": "one", "demo": True, "prompt": "A" * 3650,
+                    "seconds": 5, "aspect": "9:16", "images": [],
+                    "output_dir": str(root / "near-cap"),
+                }
+                with self.assertRaises(inputs_mod.InputError) as create_err:
+                    runner.create(near_cap, {}, "en")
+                self.assertEqual(create_err.exception.key, "invalid")
+                self.assertEqual(create_err.exception.values.get("field"), "request")
+
+            # 3. Demo film whose projected demo-frames.json exceeds 10 MiB (100 shots x 110 KiB look) is rejected at create().
+            big_demo_film = {
+                "title": "Demo Overflow", "aspect": "9:16", "look": "L" * 110_000,
+                "setting": "room", "speech": "", "board": None, "cast": [],
+                "shots": [{"start": 0, "end": 1, "camera": "wide", "action": f"shot {i}", "line": ""} for i in range(100)],
+            }
+            with self.assertRaises(inputs_mod.InputError) as demo_err:
+                runner.create({
+                    "kind": "film", "demo": True, "frames": "shot",
+                    "film": big_demo_film, "output_dir": str(root / "demo-overflow"),
+                }, {}, "en")
+            self.assertEqual(demo_err.exception.key, "invalid")
+            self.assertEqual(demo_err.exception.values.get("field"), "request")
+
+    # Value: protects=RunningHub submit_with_retry and APIMart frames.draw pause checks AFTER JSON serialization and immediately before HTTP transport open_fn; fails_when=a pause arriving during workflow/body serialization still dispatches a paid HTTP request or fails to roll back submission_unknown; why_new=prior pause tests set pause=True before calling submit_with_retry/draw, never flipping pause during json.dumps serialization; seam=none; no_claim=kernel TCP send cancellation after socket.connect
+    def test_pause_during_serialization_aborts_runninghub_and_apimart_before_http_send(self):
+        from h3ref import config, control, frames, http, rh
+
+        # 1. RunningHub: pause flips while serializing workflow JSON -> JobPaused, rollback [True, False], zero HTTP open.
+        paused_rh = {"flag": False}
+        recorded_rh = []
+        orig_dumps = rh.json.dumps
+
+        def dumps_and_pause(obj, *args, **kwargs):
+            out = orig_dumps(obj, *args, **kwargs)
+            paused_rh["flag"] = True
+            return out
+
+        with mock.patch.object(config, "rh_key", return_value="rh-test-key"), \
+             mock.patch.object(rh.json, "dumps", side_effect=dumps_and_pause), \
+             mock.patch.object(http, "_open_fn", side_effect=AssertionError("must not open HTTP transport")):
+            with self.assertRaises(control.JobPaused):
+                rh.submit_with_retry(
+                    {"1": {"inputs": {}}}, log=lambda *_: None,
+                    record_submission=recorded_rh.append,
+                    should_pause=lambda: paused_rh["flag"],
+                )
+        self.assertEqual(recorded_rh, [True, False])
+
+        # 2. APIMart frames.draw: pause flips while serializing HTTP request body -> JobPaused, submission_unknown rolled back, zero HTTP send.
+        paused_am = {"flag": False}
+        rec_updates = []
+        orig_http_dumps = http.json.dumps
+
+        def http_dumps_and_pause(obj, *args, **kwargs):
+            out = orig_http_dumps(obj, *args, **kwargs)
+            paused_am["flag"] = True
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(config, "apimart_key", return_value="am-test-key"), \
+                 mock.patch.object(http.json, "dumps", side_effect=http_dumps_and_pause), \
+                 mock.patch.object(http, "_open_fn", return_value=mock.Mock(side_effect=AssertionError("must not send HTTP"))):
+                with self.assertRaises(control.JobPaused):
+                    frames.draw(
+                        "prompt", [], "9:16", Path(tmp) / "f.png",
+                        record=lambda **kw: rec_updates.append(kw),
+                        should_pause=lambda: paused_am["flag"],
+                    )
+        self.assertEqual(rec_updates, [{"submission_unknown": True}, {"submission_unknown": False}])
+
+    # Value: protects=Jobs.delete() holding exclusive POSIX worker.lock across unsettled_tasks scan and metadata unlink to prevent concurrent CLI resume race; fails_when=delete() drops worker.lock before scanning/deleting so a CLI acquires the lock mid-delete; why_new=prior delete tests only checked locked-before-delete, never verifying worker.lock stays exclusively held during unsettled_tasks() and is released afterwards; seam=none; no_claim=Windows lock semantics (POSIX flock only)
+    @unittest.skipIf(os.name == "nt", "POSIX flock race-exclusion test")
+    def test_delete_holds_posix_worker_lock_across_scan_and_unlink(self):
+        import fcntl
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = jobs_mod.Jobs(root, root / "storage")
+            self.addCleanup(runner.close)
+            out = root / "del-lock-job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text(json.dumps({}), encoding="utf-8")
+            rec = {
+                "id": "dellock1", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "stopped", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-dl1",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }
+            runner.records["dellock1"] = rec
+            runner.save(rec)
+
+            observed = {"locked_during_scan": False}
+            orig_unsettled = jobs_mod.unsettled_tasks
+
+            def spy_unsettled(out_dir, kind):
+                fd = control.open_safe_posix_worker_lock(out_dir, create=False)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        observed["locked_during_scan"] = True
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+                return orig_unsettled(out_dir, kind)
+
+            with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=spy_unsettled):
+                res = runner.delete("dellock1")
+            self.assertEqual(res, {"deleted": True, "id": "dellock1"})
+            self.assertTrue(observed["locked_during_scan"])
+            # Lock must be released once delete completes.
+            self.assertEqual(jobs_mod.probe_worker_lock(out), "unlocked")
+
+    # Value: protects=_linux_pgid_only_zombies/_posix_group_alive against zombie-only Linux process groups locking Workbench and control.open_safe_posix_worker_lock O_RDWR opening for Linux NFS LOCK_EX with O_RDONLY fallback; fails_when=zombie pgid stays alive forever or read-only open breaks NFS flock or EACCES read-only lock file fails probe; why_new=prior tests never exercised zombie-only /proc stat groups or O_RDWR->O_RDONLY fallback on open_safe_posix_worker_lock; seam=none; no_claim=real NFS kernel mount (unit test of open flags + /proc parser)
+    @unittest.skipIf(os.name == "nt", "POSIX /proc and open_safe_posix_worker_lock test")
+    def test_linux_pgid_only_zombies_and_nfs_rw_worker_lock_probe(self):
+        import fcntl
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Synthetic /proc tree with only zombie members in pgid 5555 -> True; add sleeping member -> False.
+            proc_dir = root / "proc"
+            (proc_dir / "5555").mkdir(parents=True)
+            (proc_dir / "5556").mkdir(parents=True)
+            (proc_dir / "5555" / "stat").write_text("5555 (python) Z 1 5555 5555 0 -1\n", encoding="utf-8")
+            (proc_dir / "5556" / "stat").write_text("5556 (ffmpeg) Z 1 5555 5555 0 -1\n", encoding="utf-8")
+            self.assertTrue(jobs_mod._linux_pgid_only_zombies(5555, proc_root=proc_dir))
+            (proc_dir / "5557").mkdir(parents=True)
+            (proc_dir / "5557" / "stat").write_text("5557 (ffmpeg) S 1 5555 5555 0 -1\n", encoding="utf-8")
+            self.assertFalse(jobs_mod._linux_pgid_only_zombies(5555, proc_root=proc_dir))
+
+            with mock.patch.object(jobs_mod.os, "killpg", return_value=None), \
+                 mock.patch.object(jobs_mod, "_linux_pgid_only_zombies", return_value=True):
+                self.assertFalse(jobs_mod._posix_group_alive(5555))
+
+            # 2. open_safe_posix_worker_lock(create=False) opens O_RDWR on writable lock file (NFS-safe) and falls back to O_RDONLY on 0o444.
+            out = root / "nfs-job"
+            (out / "inputs").mkdir(parents=True)
+            lock_f = out / "inputs" / "worker.lock"
+            lock_f.write_bytes(b"")
+            fd_rw = control.open_safe_posix_worker_lock(out, create=False)
+            try:
+                mode_flags = fcntl.fcntl(fd_rw, fcntl.F_GETFL)
+                self.assertEqual(mode_flags & os.O_RDWR, os.O_RDWR)
+            finally:
+                os.close(fd_rw)
+
+            if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+                os.chmod(lock_f, 0o444)
+                try:
+                    fd_ro = control.open_safe_posix_worker_lock(out, create=False)
+                    try:
+                        self.assertGreaterEqual(fd_ro, 0)
+                    finally:
+                        os.close(fd_ro)
+                finally:
+                    os.chmod(lock_f, 0o600)
+
+    # Value: protects=ColabRuntime.stop("primary") enforcing STATUS_LOG_SLOT_MAX_BYTES 128 KiB log cap and server.ensure_video_runtime() merging vcfg['comfyui_urls'] when vcfg_invalid+drain_only+needs_pool_url; fails_when=stop() returns >128 KiB unbounded logs per slot or vcfg_invalid drain_only falsely raises comfy_offline despite valid COMFYUI_URL; why_new=prior Colab log-cap tests only exercised status() and prior vcfg_invalid drain tests broke COMFYUI_URL instead of COMFYUI_PRESET; seam=none; no_claim=live Colab VM or ComfyUI network
+    def test_colab_stop_primary_bounds_logs_and_vcfg_invalid_drain_merges_pool(self):
+        from h3ref import colab_runtime
+        from workbench import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = colab_runtime.ColabRuntimeManager(root / "colab")
+            # Fill primary logs with ~400 KiB of lines.
+            for i in range(40):
+                rt._append_log(f"line-{i:02d}-" + ("X" * 10_000), slot="primary")
+            with mock.patch.object(rt, "_query_sessions", return_value={"named": [], "orphans": [], "ok": True, "auth_required": False}), \
+                 mock.patch.object(colab_runtime, "find_colab_bin", return_value="/usr/bin/true"), \
+                 mock.patch.object(rt, "_run_command", return_value=(0, "")), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "nodes": []}):
+                stopped = rt.stop(
+                    environ={"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "http://127.0.0.1:8188"},
+                    slot="primary",
+                    force=True,
+                )
+            st_payload = stopped["status"]
+            self.assertTrue(st_payload["logs_truncated"])
+            top_bytes = len(json.dumps(st_payload["logs"], ensure_ascii=False).encode("utf-8"))
+            self.assertLessEqual(top_bytes, colab_runtime.STATUS_LOG_SLOT_MAX_BYTES + 4096)
+            p_entry = next(m for m in st_payload["managed_nodes"] if m["slot"] == "primary")
+            self.assertTrue(p_entry["logs_truncated"])
+            self.assertEqual(p_entry["logs"], st_payload["logs"])
+
+            # ensure_video_runtime: invalid COMFYUI_PRESET (vcfg_invalid=True) + valid COMFYUI_URL + drain_only + needs_pool_url=True.
+            out = root / "drain-pool-job"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text(
+                json.dumps({"provider": "comfyui", "task": "legacy-comfy-task"}), encoding="utf-8",
+            )
+            env_bad_preset = {
+                "VIDEO_PROVIDER": "comfyui",
+                "COMFYUI_URL": "http://127.0.0.1:8188",
+                "COMFYUI_PRESET": "nonexistent_preset_xyz",
+            }
+            app = srv_mod.create_app(storage=root / ".workbench", env_path=root / ".env")
+            self.addCleanup(app.extensions["jobs"].close)
+            probed_urls = []
+
+            def fake_probe(env_arg):
+                probed_urls.append(env_arg.get("COMFYUI_URL", ""))
+                return {"online": True, "nodes": [{"url": "http://127.0.0.1:8188", "online": True}]}
+
+            with mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe):
+                app.extensions["jobs"].before_video_launch(
+                    {"kind": "one", "demo": False, "drain_only": True, "output_dir": str(out), "lang": "en"},
+                    env_bad_preset,
+                )
+            self.assertTrue(any("127.0.0.1:8188" in u for u in probed_urls))
+
+    # Value: protects=workbench/references.py project_prefill emitting path-free reference_groups for cast sharing a picture so cloning a 10-cast shared-image film stays within the 9-image limit; fails_when=project_prefill drops shared grouping and demo clone creates 10 distinct placeholders failing MAX_IMAGES=9; why_new=prior prefill tests only had 1 cast member and never tested shared-picture grouping or >9 cast round-trip; seam=none; no_claim=frontend JS UI wiring beyond /api/jobs payload contract
+    def test_prefill_preserves_shared_reference_groups_for_10_cast_clone(self):
+        from workbench import references as ref_mod
+        from workbench import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared_pic = str(root / "shared-group-sheet.png")
+            cast = [{"name": f"Role{i}", "look": f"look {i}", "picture": shared_pic} for i in range(10)]
+            shot_action = " ".join(f"Role{i}" for i in range(10)) + " stand together"
+            saved_req = {
+                "kind": "film", "demo": True, "demo_placeholders": True, "frames": "shot",
+                "optimize_storyboard": True,
+                "film": {
+                    "title": "Ten Cast Shared Sheet", "aspect": "9:16", "look": "cinematic",
+                    "setting": "hall", "speech": "", "board": None,
+                    "cast": cast,
+                    "shots": [{"start": 0, "end": 5, "camera": "wide", "action": shot_action, "line": ""}],
+                },
+            }
+            pf = ref_mod.project_prefill(saved_req, lang="en")
+            self.assertEqual(pf["reference_groups"], [[f"cast:{i}" for i in range(10)]])
+            self.assertNotIn("shared-group-sheet.png", json.dumps(pf))
+
+            app = srv_mod.create_app(storage=root / ".workbench", env_path=root / ".env")
+            runner = app.extensions["jobs"]
+            self.addCleanup(runner.close)
+            client = app.test_client()
+            headers = {"X-Workbench": "1", "Host": "127.0.0.1:7860", "Accept-Language": "en"}
+            clone_out = root / "cloned-10-cast"
+            create_payload = {
+                "kind": pf["kind"],
+                "demo": True,
+                "demo_placeholders": True,
+                "frames": pf["frames"],
+                "optimize_storyboard": pf["optimize_storyboard"],
+                "output_dir": str(clone_out),
+                "film": pf["film"],
+                "reference_bindings": {},
+                "reference_groups": pf["reference_groups"],
+            }
+            with mock.patch.object(runner, "launch"):
+                resp = client.post("/api/jobs", json=create_payload, headers=headers)
+            self.assertEqual(resp.status_code, 201, resp.get_data(as_text=True))
+            # All 10 cast entries share 1 placeholder path (passes 9-image limit).
+            created_req = json.loads((clone_out / "inputs" / "request.json").read_text(encoding="utf-8"))
+            distinct_pics = {c["picture"] for c in created_req["film"]["cast"]}
+            self.assertEqual(len(distinct_pics), 1)
+
+    # Value: protects=all untested unsettled_tasks delete matrix cells (frame delete_unforced; frame/segment/frame_edit/segment_edit delete_force_ack) plus script review stale_version and non-boolean approved guard in continue_film; fails_when=delete_unforced allows deleting unsettled frame task, delete_force_ack removes output_dir files or leaves job record behind, or continue_film accepts stale script version / non-True approved flag; why_new=Pass 3 state-machines specialist identified these 6 exact untested matrix cells and the review_request negative-path branch; seam=none; no_claim=live external generation APIs
+    def test_unsettled_delete_and_script_review_state_matrix_cells(self):
+        from workbench import jobs as jobs_mod
+        from workbench import server as srv_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = srv_mod.create_app(storage=root / ".workbench", env_path=root / ".env")
+            runner = app.extensions["jobs"]
+            self.addCleanup(runner.close)
+            client = app.test_client()
+            headers = {"X-Workbench": "1", "Host": "127.0.0.1:7860", "Accept-Language": "en"}
+
+            def seed_settled(jid, out_dir, *, operation="pipeline"):
+                (out_dir / "inputs").mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "id": jid, "kind": "film", "demo": False, "output_dir": str(out_dir),
+                    "created_at": "2026-12-01T00:00:00+0000", "status": "stopped", "error": None,
+                    "lang": "en", "operation": operation, "operation_id": f"op-{jid}",
+                }
+                runner.records[jid] = rec
+                runner.save(rec)
+                (runner.storage / "jobs" / f"{jid}.log").write_text("log\n", encoding="utf-8")
+                return rec
+
+            # 1. frame x delete_unforced + frame x delete_force_ack
+            out_fr = root / "mat-frame"
+            seed_settled("matfr1", out_fr, operation="frames")
+            (out_fr / "state.json").write_text(json.dumps({"frames": {"s1-1": {"task": "am-1", "file": None}}, "segs": {}}), encoding="utf-8")
+            with self.assertRaises(jobs_mod.DeleteBlockedError) as fr_blk:
+                runner.delete("matfr1")
+            self.assertEqual(fr_blk.exception.blocking_items[0]["kind"], "frame")
+            self.assertIn("matfr1", runner.records)
+            self.assertTrue((runner.storage / "jobs" / "matfr1.json").is_file())
+            self.assertTrue((runner.storage / "jobs" / "matfr1.log").is_file())
+            self.assertEqual(runner.delete("matfr1", force=True, acknowledge_unsettled=True), {"deleted": True, "id": "matfr1"})
+            self.assertNotIn("matfr1", runner.records)
+            self.assertFalse((runner.storage / "jobs" / "matfr1.json").exists())
+            self.assertFalse((runner.storage / "jobs" / "matfr1.log").exists())
+            self.assertTrue((out_fr / "state.json").is_file())
+
+            # 2. segment x delete_force_ack
+            out_seg = root / "mat-seg"
+            seed_settled("matseg1", out_seg, operation="pipeline")
+            (out_seg / "state.json").write_text(json.dumps({"frames": {}, "segs": {"0": {"task": "rh-seg-1", "file": None}}}), encoding="utf-8")
+            self.assertEqual(runner.delete("matseg1", force=True, acknowledge_unsettled=True), {"deleted": True, "id": "matseg1"})
+            self.assertNotIn("matseg1", runner.records)
+            self.assertFalse((runner.storage / "jobs" / "matseg1.json").exists())
+            self.assertTrue((out_seg / "state.json").is_file())
+
+            # 3. frame_edit x delete_force_ack
+            out_fe = root / "mat-fe"
+            seed_settled("matfe1", out_fe, operation="frame")
+            (out_fe / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_fe / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "task": "am-edit-1"}), encoding="utf-8")
+            self.assertEqual(runner.delete("matfe1", force=True, acknowledge_unsettled=True), {"deleted": True, "id": "matfe1"})
+            self.assertNotIn("matfe1", runner.records)
+            self.assertFalse((runner.storage / "jobs" / "matfe1.json").exists())
+            self.assertTrue((out_fe / "inputs" / "frame-edit.json").is_file())
+
+            # 4. segment_edit x delete_force_ack
+            out_se = root / "mat-se"
+            seed_settled("matse1", out_se, operation="segment")
+            (out_se / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_se / "inputs" / "segment-edit.json").write_text(json.dumps({"number": 1, "revision": "rev1", "applied": False}), encoding="utf-8")
+            staged_dir = out_se / "inputs" / "segment-rev1"
+            staged_dir.mkdir(parents=True)
+            (staged_dir / "state.json").write_text(json.dumps({"segs": {"0": {"task": "rh-staged-1"}}}), encoding="utf-8")
+            self.assertEqual(runner.delete("matse1", force=True, acknowledge_unsettled=True), {"deleted": True, "id": "matse1"})
+            self.assertNotIn("matse1", runner.records)
+            self.assertFalse((runner.storage / "jobs" / "matse1.json").exists())
+            self.assertTrue((out_se / "inputs" / "segment-edit.json").is_file())
+            self.assertTrue((staged_dir / "state.json").is_file())
+
+            # 5. script x stale_version + continue_film non-True approved guard (review_request)
+            out_sc = root / "mat-script-review"
+            (out_sc / "inputs").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (out_sc / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_sc / "inputs" / "demo-film.json").write_text(json.dumps(script), encoding="utf-8")
+            req_sc = {
+                "kind": "film", "demo": True, "operation": "frames", "frames": "none",
+                "output_dir": str(out_sc), "film": script, "lang": "en",
+            }
+            (out_sc / "inputs" / "request.json").write_text(json.dumps(req_sc), encoding="utf-8")
+            (out_sc / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec_sc = {
+                "id": "matsc1", "kind": "film", "demo": True, "output_dir": str(out_sc),
+                "created_at": "2026-12-01T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-sc1",
+            }
+            runner.records["matsc1"] = rec_sc
+            runner.save(rec_sc)
+            snap_sc = runner.snapshot("matsc1", include_logs=False)
+            self.assertEqual(snap_sc["review"]["kind"], "script")
+            self.assertFalse(snap_sc["review"]["complete"])
+
+            with mock.patch.object(runner, "launch") as m_launch:
+                with self.assertRaises(jobs_mod.InputError) as stale_exc:
+                    runner.continue_film("matsc1", {}, {"approved": True, "review_version": "stale-version"})
+                self.assertEqual(stale_exc.exception.key, "review_changed")
+                r_stale = client.post(
+                    "/api/jobs/matsc1/continue",
+                    json={"approved": True, "review_version": "stale-version"},
+                    headers=headers,
+                )
+            self.assertEqual(r_stale.status_code, 400)
+            self.assertTrue(r_stale.get_json().get("error"))
+            m_launch.assert_not_called()
+            self.assertFalse(runner.snapshot("matsc1", include_logs=False)["review"]["complete"])
+
+            valid_ver = snap_sc["review"]["version"]
+            for bad_approved in (False, "true", 1):
+                with mock.patch.object(runner, "launch") as m_launch:
+                    with self.assertRaises(jobs_mod.InputError) as bad_exc:
+                        runner.continue_film("matsc1", {}, {"approved": bad_approved, "review_version": valid_ver})
+                    self.assertEqual(bad_exc.exception.key, "review_request")
+                    r_bad = client.post(
+                        "/api/jobs/matsc1/continue",
+                        json={"approved": bad_approved, "review_version": valid_ver},
+                        headers=headers,
+                    )
+                self.assertEqual(r_bad.status_code, 400)
+                self.assertTrue(r_bad.get_json().get("error"))
+                m_launch.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
