@@ -765,7 +765,24 @@ def _normalize_record_path(value: str) -> str:
     return os.path.normcase(os.path.normpath(os.fspath(control._normalize_platform_root_alias(Path(value)))))
 
 
-def _validate_and_pin_request(request: dict | None, record: dict, *, check_output_dir: bool = True) -> tuple[dict | None, bool]:
+_VALID_FILM_OPERATIONS = (
+    "pipeline",
+    "frames",
+    "frame",
+    "segment",
+    "assemble",
+    "rewrite_segment",
+    "rewrite_prompts",
+)
+
+
+def _validate_and_pin_request(
+    request: dict | None,
+    record: dict,
+    *,
+    check_output_dir: bool = True,
+    check_operation: bool = True,
+) -> tuple[dict | None, bool]:
     """Validate inputs/request.json identity fields against authoritative record and pin them.
 
     Returns (pinned_dict_or_None, invalid_flag). When request is None, returns (None, False).
@@ -794,10 +811,38 @@ def _validate_and_pin_request(request: dict | None, record: dict, *, check_outpu
     if "demo" in request:
         if not isinstance(request.get("demo"), bool) or request.get("demo") is not rec_demo:
             return None, True
+    if rec_kind == "one":
+        if "operation" in request and request.get("operation") != "pipeline":
+            return None, True
+        pinned_op = "pipeline"
+    else:
+        if "operation" in request:
+            req_op = request.get("operation")
+            if not isinstance(req_op, str) or req_op not in _VALID_FILM_OPERATIONS:
+                return None, True
+        else:
+            req_op = None
+        rec_op = record.get("operation")
+        if rec_op is not None and (not isinstance(rec_op, str) or rec_op not in _VALID_FILM_OPERATIONS):
+            return None, True
+        eff_req_op = req_op if req_op is not None else "pipeline"
+        if check_operation and rec_op is not None:
+            restore_drain_match = bool(
+                rec_op == "frame"
+                and request.get("drain_only") is True
+                and request.get("_restore_operation") == "frame"
+                and eff_req_op in ("pipeline", "frames")
+            )
+            if eff_req_op != rec_op and not restore_drain_match:
+                return None, True
+            pinned_op = rec_op
+        else:
+            pinned_op = eff_req_op
     pinned = dict(request)
     pinned["output_dir"] = rec_out
     pinned["kind"] = rec_kind
     pinned["demo"] = rec_demo
+    pinned["operation"] = pinned_op
     return pinned, False
 
 
@@ -1740,9 +1785,9 @@ class Jobs:
                            "url": f"/api/jobs/{record['id']}/files/{quote(name)}?v={token}"})
         return result
 
-    def snapshot(self, identifier, full=True, include_logs=True):
+    def snapshot(self, identifier, full=True, include_logs=True, *, _held_lock_dir=None):
         for _ in range(3):
-            result = self._snapshot(identifier, full, include_logs=include_logs)
+            result = self._snapshot(identifier, full, include_logs=include_logs, _held_lock_dir=_held_lock_dir)
             if result is not None:
                 return result
         raise InputError('segment_snapshot_changed')
@@ -1955,11 +2000,11 @@ class Jobs:
             return "jump_blocker", blocking_target
         return None, None
 
-    def _snapshot(self, identifier, full=True, include_logs=True):
+    def _snapshot(self, identifier, full=True, include_logs=True, *, _held_lock_dir=None):
         with self.lock:
             live_rec = self.find(identifier)
             if live_rec.get("status") == "interrupted" and live_rec.get("stop_requested"):
-                owned, _ = self._record_owns_live_process(live_rec, mutate_stale=True)
+                owned, _ = self._record_owns_live_process(live_rec, mutate_stale=True, _held_lock_dir=_held_lock_dir)
                 if not owned:
                     live_rec.pop("stop_requested", None)
                     live_rec.update(status="stopped", error=None)
@@ -3053,9 +3098,9 @@ class Jobs:
             }
             if not request["demo"]:
                 record["state_seeded"] = True
+            self.save(record)
             self.records[identifier] = record
             self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
-            self.save(record)
             self.invalidate_summary_cache(identifier)
             self.launch(record, request, launch_env)
             return self.snapshot(identifier)
@@ -3097,7 +3142,7 @@ class Jobs:
             lock_handle, held_dir = self._acquire_job_posix_lock(record, error_code="frame_operation")
             try:
                 self.available(_held_lock_dir=held_dir)
-                snapshot = self.snapshot(identifier, include_logs=False)
+                snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_dir)
                 if snapshot.get("state_unreadable"):
                     raise InputError("frame_operation")
                 out = Path(record["output_dir"])
@@ -3237,7 +3282,7 @@ class Jobs:
         def _prepare_continue(check_env, *, allow_probing=False, held_lock_dir=None):
             self.available(_allow_probing=allow_probing, _held_lock_dir=held_lock_dir)
             record = self.find(identifier)
-            snapshot = self.snapshot(identifier, include_logs=False)
+            snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_lock_dir)
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict) or not snapshot["can_continue"]:
                 raise InputError("continue_operation")
             out = Path(record["output_dir"])
@@ -3378,7 +3423,7 @@ class Jobs:
                     self._probing_launch = False
 
     def restart(self, record, request, env):
-        pinned, req_bad = _validate_and_pin_request(request, record)
+        pinned, req_bad = _validate_and_pin_request(request, record, check_operation=False)
         if req_bad or pinned is None:
             raise InputError("job_prefill_corrupt", detail="request.json does not match job record")
         request = pinned
@@ -3391,11 +3436,19 @@ class Jobs:
             from .storyboard import review_state
             write_json(out_dir / "inputs" / "review.json", review_state(out_dir, strict=True))
         write_json(out_dir / "inputs" / "request.json", request)
+        candidate = dict(record)
         if not record.get("demo"):
             safe_st = control.safe_output_child(out_dir, "state.json")
             if safe_st is not None and not safe_st.exists():
                 write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
-            record["state_seeded"] = True
+            candidate["state_seeded"] = True
+        candidate.pop("cleanup_failed", None)
+        candidate.pop("cleanup_resolved", None)
+        candidate.pop("stop_requested", None)
+        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+            candidate.pop(stale_key, None)
+        candidate.update(status="queued", error=None, operation=op_name, operation_id=uuid.uuid4().hex)
+        self.save(candidate)
         self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
         if popped_uncleaned is not None:
@@ -3405,14 +3458,9 @@ class Jobs:
                     win_job.close_handle()
                 except OSError:
                     pass
-        record.pop("cleanup_failed", None)
-        record.pop("cleanup_resolved", None)
-        record.pop("stop_requested", None)
-        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
-            record.pop(stale_key, None)
-        record.update(status="queued", error=None, operation=op_name, operation_id=uuid.uuid4().hex)
+        record.clear()
+        record.update(candidate)
         self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
-        self.save(record)
         self.invalidate_summary_cache(record["id"])
         self.launch(record, request, env)
         try:
@@ -3428,7 +3476,7 @@ class Jobs:
             record = self.find(identifier)
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("segment_operation")
-            snapshot = self.snapshot(identifier, include_logs=False)
+            snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_lock_dir)
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict):
                 raise InputError("segment_operation")
             out = Path(record["output_dir"])
@@ -3974,7 +4022,7 @@ class Jobs:
             record = self.find(identifier)
             if operation_id is not None and record.get("operation_id") != operation_id:
                 raise OperationMismatchError(operation_id, record.get("operation_id"), record["status"])
-            snapshot = self.snapshot(identifier, include_logs=False)
+            snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_lock_dir)
             remaining_frames = bool(snapshot.get('can_resume_frames'))
             remaining_pipeline = bool(snapshot.get('can_resume_pipeline'))
             has_settled_retrieve = (
@@ -4167,7 +4215,7 @@ class Jobs:
                     request.pop(key, None)
             elif remaining_frames and not (intent == "retrieve_only" and (has_retrievable_seg or frame_edit_retrievable or seg_edit_retrievable)):
                 request["operation"] = "frames"
-            if request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline:
+            if request["kind"] == "film" and (request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline):
                 total_segs = len(snapshot["review"]["plan"]["segments"])
                 affected_dirty = _dirty_affected_segments(request, out_dir, total_segs) if snapshot["pending_video"] else set()
                 allow_drain_bypass = bool(
@@ -4182,7 +4230,7 @@ class Jobs:
                     or request.get("segment") in affected_dirty
                 ):
                     raise InputError("review_required")
-            elif request.get("operation") != "frame":
+            elif request["kind"] == "one" or request.get("operation") != "frame":
                 one_inflight = False
                 if request.get("kind") == "one":
                     one_st_path = control.safe_output_child(out_dir, "state.json")
@@ -4507,7 +4555,7 @@ class Jobs:
                 state_unreadable = True
             record["state_unreadable"] = state_unreadable
         except Exception:
-            pass
+            record["state_unreadable"] = True
 
     def _finalize_run_locked(
         self, identifier, record, request, run_state, child, cleanup_failed,
@@ -4725,6 +4773,11 @@ class Jobs:
                         raise RuntimeError(message("alive", lang, pid=record.get("pid") or identifier)) from exc
                 if lock_handle is not None:
                     popen_extra["pass_fds"] = (lock_handle.fileno(),)
+                auth_op = (
+                    "pipeline"
+                    if record.get("kind") == "one"
+                    else str(record.get("operation") or request.get("operation") or "pipeline")
+                )
                 child_env = {
                     **env,
                     "H3_WORKBENCH_WORKER": "1",
@@ -4732,6 +4785,7 @@ class Jobs:
                     "H3_WORKBENCH_OUTPUT_DIR": str(record["output_dir"]),
                     "H3_WORKBENCH_KIND": str(record["kind"]),
                     "H3_WORKBENCH_DEMO": "1" if record.get("demo") else "0",
+                    "H3_WORKBENCH_OPERATION": auth_op,
                 }
                 if record.get("demo"):
                     for sec_key in list(child_env):
@@ -4741,6 +4795,10 @@ class Jobs:
                     child_env["H3_DRAIN_ONLY"] = "1"
                 else:
                     child_env.pop("H3_DRAIN_ONLY", None)
+                if request.get("drain_no_assemble"):
+                    child_env["H3_WORKBENCH_DRAIN_NO_ASSEMBLE"] = "1"
+                else:
+                    child_env.pop("H3_WORKBENCH_DRAIN_NO_ASSEMBLE", None)
                 child = start(command(request, self.root), cwd=self.root, env=child_env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                               start_new_session=(os.name != "nt"), **popen_extra)

@@ -422,6 +422,7 @@ def _prefer_error(current: BaseException | None, incoming: BaseException) -> Bas
 def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_tasks: bool = False,
                  optimize_storyboard: bool = True, should_pause=None, drain_only: bool = False):
     """Plan in shot order, save before dispatch, and collect every independent drawing."""
+    drain_only = _is_drain_only(drain_only)
     (job.dir / "frames").mkdir(exist_ok=True)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     wanted = [(i, p['shot']) for i, seg in enumerate(segs) for p in pics[i] if p['kind'] == 'frame']
@@ -852,6 +853,8 @@ def _generate_segment(
     multi_node = bool(node_pool is not None and len(node_pool.urls) > 1)
     try:
         if not rec.get("task"):
+            if _is_drain_only():
+                raise control.JobPaused(control_path=control.control_file(ctrl_dir))
             control.check_pause(ctrl_dir, should_pause=pause_check)
             if rec.get("submission_unknown"):
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
@@ -1084,6 +1087,7 @@ def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
 
 
 def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
+    drain_only = _is_drain_only(drain_only)
     token = _DRAIN_ONLY.set(True) if drain_only else None
     try:
         return _stage_generate_impl(job, film, segs, pics, mode, should_pause=should_pause, drain_only=drain_only)
@@ -1093,6 +1097,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
 
 
 def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
+    drain_only = _is_drain_only(drain_only)
     (job.dir / "clips").mkdir(exist_ok=True)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     chained = any(p["kind"] == "prev" for ps in pics.values() for p in ps)
@@ -1683,6 +1688,8 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
 def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
         *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
         should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
+    drain_only = _is_drain_only(drain_only)
+    no_assemble = bool(no_assemble or (drain_only and os.environ.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") == "1"))
     job = Job(job_dir)
     pause_check = control.make_pause_checker(job.dir, should_pause)
     if film_path:

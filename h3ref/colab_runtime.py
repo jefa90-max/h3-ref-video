@@ -3158,6 +3158,9 @@ class ColabRuntimeManager:
                     "queue_pending": 0,
                 })
             p_logs, p_truncated = self._bounded_logs_tail("primary", env_copy)
+            with self._lock:
+                p_alert_seq = int(self._slots["primary"].log_tracker.seq)
+                p_alert_counts = dict(self._slots["primary"].log_tracker.counts)
             managed_nodes = []
             for entry in (other_status.get("managed_nodes") or []):
                 if isinstance(entry, dict) and entry.get("slot") == "primary":
@@ -3176,6 +3179,8 @@ class ColabRuntimeManager:
                         "error": None,
                         "logs": p_logs,
                         "logs_truncated": p_truncated,
+                        "log_alert_seq": p_alert_seq,
+                        "log_alert_counts": dict(p_alert_counts),
                     })
                 else:
                     managed_nodes.append(entry)
@@ -3191,10 +3196,17 @@ class ColabRuntimeManager:
                 "managed_nodes": managed_nodes,
                 "has_session": False,
                 "logs_truncated": p_truncated,
+                "log_alert_seq": p_alert_seq,
+                "log_alert_counts": dict(p_alert_counts),
             }
         else:
             p_logs, p_truncated = self._bounded_logs_tail("primary", env_copy)
             s_logs, s_truncated = self._bounded_logs_tail("secondary", env_copy)
+            with self._lock:
+                p_alert_seq = int(self._slots["primary"].log_tracker.seq)
+                p_alert_counts = dict(self._slots["primary"].log_tracker.counts)
+                s_alert_seq = int(self._slots["secondary"].log_tracker.seq)
+                s_alert_counts = dict(self._slots["secondary"].log_tracker.counts)
             primary_node = {
                 "url": primary_url,
                 "label": comfy.endpoint_label(primary_url) if primary_url else "",
@@ -3234,6 +3246,8 @@ class ColabRuntimeManager:
                         "error": None,
                         "logs": p_logs,
                         "logs_truncated": p_truncated,
+                        "log_alert_seq": p_alert_seq,
+                        "log_alert_counts": dict(p_alert_counts),
                     },
                     {
                         "slot": "secondary",
@@ -3254,6 +3268,8 @@ class ColabRuntimeManager:
                         "error": None,
                         "logs": s_logs,
                         "logs_truncated": s_truncated,
+                        "log_alert_seq": s_alert_seq,
+                        "log_alert_counts": dict(s_alert_counts),
                     },
                 ],
                 "session": session_name,
@@ -3266,6 +3282,8 @@ class ColabRuntimeManager:
                 "orphan_sessions": [],
                 "logs": p_logs,
                 "logs_truncated": p_truncated,
+                "log_alert_seq": p_alert_seq,
+                "log_alert_counts": dict(p_alert_counts),
             }
         return {
             "stopped": True,

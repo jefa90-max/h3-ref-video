@@ -19,6 +19,10 @@ from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
 _REVISION_RE = control.REVISION_RE
 
 
+def _is_drain_only(request) -> bool:
+    return bool(request.get("drain_only") or os.environ.get("H3_DRAIN_ONLY") == "1")
+
+
 def _valid_segment_number(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
@@ -1291,7 +1295,10 @@ def prepare_prompt(staged, request, pending, segment):
             if pending.get('reuse_h3'):
                 rec.update(h3=previous['h3'], h3_source=pending['prompt'])
         staged.put('segs', index, **rec)
-    if prompt_format == 'source' and not rec.get('h3') and not legacy and not (request.get('drain_only') and rec.get('task')):
+    drain_only = _is_drain_only(request)
+    if prompt_format == 'source' and not rec.get('h3') and not legacy and not (drain_only and rec.get('task')):
+        if drain_only:
+            raise control.JobPaused(control_path=control.control_file(Path(request['output_dir'])))
         pictures = film.refs(request['film'], segment, request['frames'])
         if request['demo']:
             h3 = ''
@@ -1369,14 +1376,14 @@ def _regenerate(request):
         else:
             has_accepted_task = bool(staged_rec.get("task"))
             if not has_accepted_task:
-                if request.get("drain_only"):
+                if _is_drain_only(request):
                     raise control.JobPaused(control_path=control.control_file(out))
                 control.check_pause(out)
             pending.update(phase="rewrite", error=None)
             write_json(pending_path, pending)
             prepare_prompt(staged, request, pending, segment)
             if not staged.state["segs"].get(index, {}).get("task"):
-                if request.get("drain_only"):
+                if _is_drain_only(request):
                     raise control.JobPaused(control_path=control.control_file(out))
                 control.check_pause(out)
             pending["phase"] = "generation"
@@ -1503,7 +1510,7 @@ def assemble(request):
     if candidate is None or backup is None:
         raise InputError("assembly_changed")
     if not pending.get("generated"):
-        if request.get("drain_only"):
+        if _is_drain_only(request):
             raise control.JobPaused(control_path=control.control_file(out))
         control.check_pause(out)
         media.join(clip_paths(request), candidate)
@@ -1924,7 +1931,7 @@ def _execute_rewrite_targets(request):
             print(message('segment_rewrite_done', request['lang'], number=number), flush=True)
         return True
 
-    if request.get("drain_only"):
+    if _is_drain_only(request):
         raise control.JobPaused(control_path=control.control_file(out))
     if len(pending_items) <= 1 or request['demo']:
         for item in pending_items:
@@ -1984,13 +1991,17 @@ if __name__ == "__main__":
         request = control.load_worker_request(sys.argv[1])
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    handlers = {
+        "segment": regenerate,
+        "assemble": assemble,
+        "rewrite_segment": rewrite_segment,
+        "rewrite_prompts": rewrite_prompts,
+    }
+    handler = handlers.get(request.get("operation"))
+    if handler is None:
+        raise SystemExit(f"Unsupported segments worker operation: {request.get('operation')}")
     try:
-        {
-            "segment": regenerate,
-            "assemble": assemble,
-            "rewrite_segment": rewrite_segment,
-            "rewrite_prompts": rewrite_prompts,
-        }[request["operation"]](request)
+        handler(request)
     except control.JobPaused as exc:
         control.emit_paused_diagnostic(exc, job_dir=Path(request["output_dir"]), lang=request.get("lang"))
         raise SystemExit(control.EXIT_CODE_PAUSED) from exc

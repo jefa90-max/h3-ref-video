@@ -767,11 +767,23 @@ def emit_paused_diagnostic(
     sys.stderr.flush()
 
 
+_VALID_WORKER_OPERATIONS = (
+    "pipeline",
+    "frames",
+    "frame",
+    "segment",
+    "assemble",
+    "rewrite_segment",
+    "rewrite_prompts",
+)
+
+
 def load_worker_request(request_path: Path | str, *, env: dict[str, str] | None = None) -> dict:
-    """Safely load a worker's inputs/request.json and validate/pin output_dir, kind, and demo.
+    """Safely load a worker's inputs/request.json and validate/pin identity and control fields.
 
     Uses safe_read_json (refusing symlinks, FIFOs, and oversized/corrupt JSON) and enforces
-    authoritative H3_WORKBENCH_OUTPUT_DIR / H3_WORKBENCH_KIND / H3_WORKBENCH_DEMO when present,
+    authoritative H3_WORKBENCH_OUTPUT_DIR / H3_WORKBENCH_KIND / H3_WORKBENCH_DEMO /
+    H3_WORKBENCH_OPERATION / H3_DRAIN_ONLY / H3_WORKBENCH_DRAIN_NO_ASSEMBLE when present,
     as well as the directory implied by <out_dir>/inputs/request.json.
     """
     raw_arg = os.fspath(request_path)
@@ -825,5 +837,32 @@ def load_worker_request(request_path: Path | str, *, env: dict[str, str] | None 
             raise ValueError("Worker request.json demo does not match H3_WORKBENCH_DEMO")
         raw = dict(raw)
         raw["demo"] = expected_demo
+
+    env_op = str(env_map.get("H3_WORKBENCH_OPERATION") or "").strip()
+    if env_op:
+        if env_op not in _VALID_WORKER_OPERATIONS:
+            raise ValueError("Invalid H3_WORKBENCH_OPERATION for worker request.json")
+        effective_kind = env_kind or (raw.get("kind") if isinstance(raw.get("kind"), str) else "")
+        if effective_kind == "one" and env_op != "pipeline":
+            raise ValueError("Worker request.json operation must be pipeline for kind=one")
+        if "operation" in raw:
+            if not isinstance(raw.get("operation"), str) or raw.get("operation") != env_op:
+                raise ValueError("Worker request.json operation does not match H3_WORKBENCH_OPERATION")
+        elif env_op != "pipeline":
+            raise ValueError("Worker request.json missing operation for H3_WORKBENCH_OPERATION")
+        raw = dict(raw)
+        raw["operation"] = env_op
+
+    if str(env_map.get("H3_DRAIN_ONLY") or "").strip() == "1":
+        if raw.get("drain_only") is not True:
+            raise ValueError("Worker request.json drain_only does not match H3_DRAIN_ONLY")
+        raw = dict(raw)
+        raw["drain_only"] = True
+
+    if str(env_map.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") or "").strip() == "1":
+        if raw.get("drain_no_assemble") is not True:
+            raise ValueError("Worker request.json drain_no_assemble does not match H3_WORKBENCH_DRAIN_NO_ASSEMBLE")
+        raw = dict(raw)
+        raw["drain_no_assemble"] = True
 
     return raw

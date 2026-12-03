@@ -249,7 +249,12 @@ def main():
         raise SystemExit(preflight.cli(sys.argv[2:]))
     elif a.cmd == "film":
         try:
-            film.run(a.job, a.film, a.frames, a.redo, resume_frame_tasks=True, optimize_storyboard=a.optimize_storyboard)
+            film.run(
+                a.job, a.film, a.frames, a.redo,
+                resume_frame_tasks=True,
+                optimize_storyboard=a.optimize_storyboard,
+                drain_only=(os.environ.get("H3_DRAIN_ONLY") == "1"),
+            )
         except control.JobPaused as exc:
             control.emit_paused_diagnostic(exc, job_dir=a.job.resolve())
             raise SystemExit(control.EXIT_CODE_PAUSED) from exc

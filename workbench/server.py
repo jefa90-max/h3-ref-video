@@ -1446,7 +1446,7 @@ def create_app(storage=None, env_path=None):
                 except OSError:
                     pass
         from .jobs import _validate_and_pin_request
-        pinned, pin_bad = _validate_and_pin_request(saved, record, check_output_dir=False)
+        pinned, pin_bad = _validate_and_pin_request(saved, record, check_output_dir=False, check_operation=False)
         if pin_bad or pinned is None:
             return job_problem(
                 "job_prefill_corrupt",
@@ -1524,7 +1524,7 @@ def create_app(storage=None, env_path=None):
     def character_reference(identifier, index):
         from .storyboard import character_references
         with jobs.lock:
-            record = jobs.find(identifier)
+            record = dict(jobs.find(identifier))
             if record["kind"] != "film":
                 raise InputError("not_found", value=index)
             out = Path(record["output_dir"])
@@ -1548,7 +1548,7 @@ def create_app(storage=None, env_path=None):
     def frame_reference(identifier, key, index):
         from .storyboard import _film_source_name, frame_records, load_film_safe
         with jobs.lock:
-            record = jobs.find(identifier)
+            record = dict(jobs.find(identifier))
             if record["kind"] != "film":
                 raise InputError("not_found", value=key)
             out = Path(record["output_dir"])

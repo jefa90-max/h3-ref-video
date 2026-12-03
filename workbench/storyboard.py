@@ -1,6 +1,7 @@
 """Review individual frames using the original film/frames APIs, never a second generator."""
 import json
 import hashlib
+import os
 import shutil
 import stat
 import sys
@@ -10,6 +11,10 @@ from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .jobs import write_json
+
+
+def _is_drain_only(request) -> bool:
+    return bool(request.get("drain_only") or os.environ.get("H3_DRAIN_ONLY") == "1")
 
 
 def read_json(path, default):
@@ -332,7 +337,7 @@ def regenerate(request):
     if not pending.get("downloaded"):
         pause_check = control.make_pause_checker(out)
         if not pending.get("task"):
-            if request.get("drain_only"):
+            if _is_drain_only(request):
                 raise control.JobPaused(control_path=control.control_file(out))
             control.check_pause(out, should_pause=pause_check)
         if request["demo"]:
@@ -403,20 +408,24 @@ def regenerate(request):
 def run(request):
     operation = request["operation"]
     out = Path(request["output_dir"])
+    drain_only = _is_drain_only(request)
+    drain_no_assemble = bool(
+        request.get("drain_no_assemble") or os.environ.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") == "1"
+    )
     if operation == "frame":
         regenerate(request)
     elif request["demo"]:
         from .demo import run as demo_run
         demo_run(request)
     elif operation == "frames":
-        script, segments, pictures, _ = plan(request, check_images=not request.get("drain_only"))
+        script, segments, pictures, _ = plan(request, check_images=not drain_only)
         job = film.Job(out)
         film.log_created_preflight(job, out / "inputs" / "film.json")
         optimize = bool(request.get("optimize_storyboard", True))
         job.state.update(film_path=str(out / "inputs" / "film.json"), mode=request["frames"], optimize_storyboard=optimize)
         job.save()
         opt_kw = {} if optimize else {"optimize_storyboard": False}
-        if request.get("drain_only"):
+        if drain_only:
             opt_kw["drain_only"] = True
         failures = film.stage_frames(job, script, segments, pictures,
                                      resume_tasks=request.get("resume_frame_tasks", False), **opt_kw)
@@ -424,7 +433,7 @@ def run(request):
     else:
         # Apply the CLI's --redo rule once, before any new paid generation. Retries
         # use the saved tasks instead of resetting them again with repeated --redo.
-        if not request.get("reset_applied") and not request.get("drain_only") and not control.should_pause(out):
+        if not request.get("reset_applied") and not drain_only and not control.should_pause(out):
             fjob = film.Job(out)
             planned_count = None
             if (request.get("film") or {}).get("shots"):
@@ -445,12 +454,12 @@ def run(request):
         try:
             opt_kw = {} if request.get("optimize_storyboard", True) else {"optimize_storyboard": False}
             run_redo = None
-            if request.get("drain_only"):
+            if drain_only:
                 opt_kw["drain_only"] = True
                 opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):
                     run_redo = list(request.get("redo") or [])
-                if request.get("drain_no_assemble") or review_state(out, strict=True).get("dirty_segments"):
+                if drain_no_assemble or review_state(out, strict=True).get("dirty_segments"):
                     opt_kw["no_assemble"] = True
             film.run(out, out / "inputs" / "film.json", request["frames"], run_redo, **opt_kw)
         finally:
