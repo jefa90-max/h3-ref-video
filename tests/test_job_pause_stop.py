@@ -13284,5 +13284,332 @@ class ShipPass3BlockingFixesRegressionsTest(unittest.TestCase):
             self.assertTrue(rec["state_unreadable"])
 
 
+class ShipStep7WorkerEntrypointContractTest(unittest.TestCase):
+    # Value: protects=workbench/segments.py and workbench/storyboard.py __main__ exit-75 JOB_PAUSED stderr-only boundary, segments.py unsupported-operation SystemExit guard, and h3ref/control.py load_worker_request H3_WORKBENCH_OPERATION validation (invalid op, kind=one non-pipeline, legacy omitted operation); fails_when=paused segments/storyboard workers exit 1 instead of 75 or leak JOB_PAUSED to stdout, segments __main__ crashes with raw KeyError on unsupported operation, or load_worker_request accepts invalid/kind-one non-pipeline ops or rejects legacy pipeline request.json missing operation; why_new=test_worker_cli_entrypoints_exit_75_and_emit_job_paused_to_stderr_only only invokes h3ref.py and workbench.demo, and test_worker_pins_drain_only_drain_no_assemble_and_operation_and_env_fallbacks never tests segments.py handler-is-None, segments/storyboard exit-75 subprocesses, or load_worker_request invalid/kind-one/legacy-omitted H3_WORKBENCH_OPERATION branches; seam=none; no_claim=live cloud provider network calls
+    def test_segments_and_storyboard_main_exit_75_unsupported_op_and_load_worker_request_op_edges(self):
+        from h3ref import control
+        from workbench import segments as seg_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            film_doc = _sample_film(root, shots=1)
+            out = root / "jobs" / "worker-main-edges"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req_path = out / "inputs" / "request.json"
+
+            # 1. workbench.segments __main__ rejects unsupported operation with clean SystemExit (never KeyError traceback).
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "frames",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            env_unsup = {
+                **os.environ,
+                "H3_WORKBENCH_WORKER": "1",
+                "H3_WORKBENCH_OPERATION_ID": "op-unsup-1",
+                "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "1",
+                "H3_WORKBENCH_OPERATION": "frames",
+            }
+            proc_unsup = subprocess.run(
+                [sys.executable, "-m", "workbench.segments", str(req_path)],
+                cwd=str(ROOT), env=env_unsup, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(proc_unsup.returncode, 0)
+            self.assertNotEqual(proc_unsup.returncode, control.EXIT_CODE_PAUSED)
+            self.assertIn("Unsupported segments worker operation: frames", proc_unsup.stderr)
+            self.assertNotIn("KeyError", proc_unsup.stderr + proc_unsup.stdout)
+
+            # 2. workbench.segments __main__ exits 75 and writes JOB_PAUSED strictly to stderr under drain_only assemble.
+            (out / "clips" / "seg1.mp4").write_bytes(b"FAKE_CLIP_BYTES")
+            req_asm = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "assemble",
+                "drain_only": True, "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            req_path.write_text(json.dumps(req_asm), encoding="utf-8")
+            asm_ver = seg_mod.assembly_status(req_asm)["version"]
+            (out / "inputs" / "assembly-edit.json").write_text(json.dumps({
+                "version": asm_ver, "revision": "b" * 32, "applied": False, "generated": False,
+            }), encoding="utf-8")
+            env_seg75 = {
+                **os.environ,
+                "H3_WORKBENCH_WORKER": "1",
+                "H3_WORKBENCH_OPERATION_ID": "op-seg-75",
+                "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "0",
+                "H3_WORKBENCH_OPERATION": "assemble",
+                "H3_DRAIN_ONLY": "1",
+            }
+            proc_seg75 = subprocess.run(
+                [sys.executable, "-m", "workbench.segments", str(req_path)],
+                cwd=str(ROOT), env=env_seg75, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc_seg75.returncode, control.EXIT_CODE_PAUSED, (proc_seg75.stdout, proc_seg75.stderr))
+            self.assertNotIn("JOB_PAUSED", proc_seg75.stdout)
+            self.assertIn("JOB_PAUSED", proc_seg75.stderr)
+            self.assertIn("operation_id=op-seg-75", proc_seg75.stderr)
+
+            # 3. workbench.storyboard __main__ exits 75 and writes JOB_PAUSED strictly to stderr under drain_only frame.
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "prompt": "edited prompt", "revision": "a" * 32,
+                "previous": {}, "task": None, "applied": False,
+            }), encoding="utf-8")
+            req_frame = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frame",
+                "drain_only": True, "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            req_path.write_text(json.dumps(req_frame), encoding="utf-8")
+            env_sb75 = {
+                **os.environ,
+                "H3_WORKBENCH_WORKER": "1",
+                "H3_WORKBENCH_OPERATION_ID": "op-sb-75",
+                "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "0",
+                "H3_WORKBENCH_OPERATION": "frame",
+                "H3_DRAIN_ONLY": "1",
+            }
+            proc_sb75 = subprocess.run(
+                [sys.executable, "-m", "workbench.storyboard", str(req_path)],
+                cwd=str(ROOT), env=env_sb75, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc_sb75.returncode, control.EXIT_CODE_PAUSED, (proc_sb75.stdout, proc_sb75.stderr))
+            self.assertNotIn("JOB_PAUSED", proc_sb75.stdout)
+            self.assertIn("JOB_PAUSED", proc_sb75.stderr)
+            self.assertIn("operation_id=op-sb-75", proc_sb75.stderr)
+
+            # 4. control.load_worker_request() rejects invalid H3_WORKBENCH_OPERATION, rejects kind=one non-pipeline op,
+            #    and pins legacy request.json omitting 'operation' to 'pipeline' when H3_WORKBENCH_OPERATION='pipeline'.
+            base_env = {
+                "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "0",
+            }
+            with self.assertRaisesRegex(ValueError, "Invalid H3_WORKBENCH_OPERATION"):
+                control.load_worker_request(req_path, env={**base_env, "H3_WORKBENCH_OPERATION": "bogus_op"})
+
+            req_path.write_text(json.dumps({
+                "kind": "one", "demo": False, "output_dir": str(out),
+                "prompt": "hello", "seconds": 5, "aspect": "9:16", "images": [], "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must be pipeline for kind=one"):
+                control.load_worker_request(
+                    req_path,
+                    env={
+                        "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                        "H3_WORKBENCH_KIND": "one",
+                        "H3_WORKBENCH_DEMO": "0",
+                        "H3_WORKBENCH_OPERATION": "frames",
+                    },
+                )
+            loaded_legacy = control.load_worker_request(
+                req_path,
+                env={
+                    "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                    "H3_WORKBENCH_KIND": "one",
+                    "H3_WORKBENCH_DEMO": "0",
+                    "H3_WORKBENCH_OPERATION": "pipeline",
+                },
+            )
+            self.assertEqual(loaded_legacy["operation"], "pipeline")
+
+
+class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
+    def test_restart_save_failure_rolls_back_request_json_and_keeps_job_readable(self):
+        """red-team#1: Jobs.restart() rolls back inputs/request.json when self.save(candidate) raises OSError."""
+        from unittest.mock import patch
+        from workbench.jobs import Jobs
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            out = root / "jobs" / "restart-rollback"
+            (out / "inputs").mkdir(parents=True)
+            film_doc = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            orig_req = {
+                "kind": "film", "demo": True, "frames": "shot", "operation": "frames",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(orig_req), encoding="utf-8")
+            (storage / "jobs").mkdir(parents=True)
+            rec = {
+                "id": "restart-rollback", "kind": "film", "status": "paused",
+                "output_dir": str(out), "demo": True, "operation": "frames",
+                "state_seeded": True, "lang": "en",
+            }
+            (storage / "jobs" / "restart-rollback.json").write_text(json.dumps(rec), encoding="utf-8")
+
+            jobs = Jobs(ROOT, storage)
+            try:
+                new_req = {**orig_req, "operation": "pipeline"}
+                with patch.object(jobs, "save", side_effect=OSError("disk full")), patch.object(jobs, "launch"):
+                    with self.assertRaises(OSError):
+                        jobs.restart(jobs.find("restart-rollback"), new_req, {})
+                disk_req = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_req["operation"], "frames")
+                snap = jobs.snapshot("restart-rollback", include_logs=False)
+                self.assertFalse(snap.get("state_unreadable"))
+                deleted = jobs.delete("restart-rollback")
+                self.assertTrue(deleted["deleted"])
+            finally:
+                jobs.close()
+
+    def test_drain_restore_and_frame_failure_downgrade_persist_record_first_and_survive_oserror(self):
+        """red-team#2: _restore_drain_operation_if_needed, _sync_completed_outputs_on_zero_exit, and prepare_downgrade persist record first."""
+        from unittest.mock import patch
+        import scripts.prepare_downgrade as pd
+        from workbench import jobs as jobs_mod
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            film_doc = _sample_film(root, shots=1)
+
+            # 1. _restore_drain_operation_if_needed when self.save raises OSError -> neither file diverges.
+            storage1 = root / "wb1"
+            (storage1 / "jobs").mkdir(parents=True)
+            out1 = root / "jobs" / "drain-save-err"
+            (out1 / "inputs").mkdir(parents=True)
+            (out1 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out1 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out1 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            drain_req = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out1), "film": film_doc, "lang": "en",
+            }
+            (out1 / "inputs" / "request.json").write_text(json.dumps(drain_req), encoding="utf-8")
+            (storage1 / "jobs" / "j1.json").write_text(json.dumps({
+                "id": "j1", "kind": "film", "status": "paused", "output_dir": str(out1),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            jobs1 = Jobs(ROOT, storage1)
+            try:
+                with patch.object(jobs1, "save", side_effect=OSError("ro fs")):
+                    jobs1._restore_drain_operation_if_needed(out1, jobs1.find("j1"), dict(drain_req))
+                disk_req1 = json.loads((out1 / "inputs" / "request.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_req1["operation"], "pipeline")
+                self.assertEqual(disk_req1.get("_restore_operation"), "frame")
+                self.assertEqual(jobs1.find("j1")["operation"], "pipeline")
+                self.assertFalse(jobs1.snapshot("j1", include_logs=False).get("state_unreadable"))
+            finally:
+                jobs1.close()
+
+            # 2. _restore_drain_operation_if_needed when request.json write fails AFTER record save -> valid restore_drain_match on reload.
+            real_write_json = jobs_mod.write_json
+            jobs1b = Jobs(ROOT, storage1)
+            try:
+                def fail_req_write(path, value):
+                    if Path(path).name == "request.json":
+                        raise OSError("req write failed")
+                    return real_write_json(path, value)
+
+                with patch.object(jobs_mod, "write_json", side_effect=fail_req_write):
+                    jobs1b._restore_drain_operation_if_needed(out1, jobs1b.find("j1"), dict(drain_req))
+                disk_rec1b = json.loads((storage1 / "jobs" / "j1.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_rec1b["operation"], "frame")
+            finally:
+                jobs1b.close()
+            jobs1c = Jobs(ROOT, storage1)
+            try:
+                self.assertFalse(jobs1c.snapshot("j1", include_logs=False).get("state_unreadable"))
+            finally:
+                jobs1c.close()
+
+            # 3. _sync_completed_outputs_on_zero_exit (pipeline -> frames on frame_failures) survives save OSError & request write OSError.
+            storage2 = root / "wb2"
+            (storage2 / "jobs").mkdir(parents=True)
+            out2 = root / "jobs" / "ff-downgrade"
+            (out2 / "inputs").mkdir(parents=True)
+            (out2 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out2 / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
+            (out2 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}, "frame_failures": ["s1-1"]}), encoding="utf-8")
+            pipe_req = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out2), "film": film_doc, "lang": "en",
+            }
+            (out2 / "inputs" / "request.json").write_text(json.dumps(pipe_req), encoding="utf-8")
+            (storage2 / "jobs" / "j2.json").write_text(json.dumps({
+                "id": "j2", "kind": "film", "status": "failed", "output_dir": str(out2),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            jobs2 = Jobs(ROOT, storage2)
+            try:
+                # Case A: self.save fails -> request.json stays 'pipeline', job remains readable.
+                with patch.object(jobs2, "save", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        jobs2._sync_completed_outputs_on_zero_exit(dict(pipe_req), jobs2.find("j2"), "en", best_effort=False)
+                self.assertEqual(json.loads((out2 / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
+                self.assertFalse(jobs2.snapshot("j2", include_logs=False).get("state_unreadable"))
+
+                # Case B: request.json write fails after self.save(candidate) -> record rolls back to 'pipeline'.
+                def fail_req_only(path, value):
+                    if Path(path).name == "request.json":
+                        raise OSError("req write failed")
+                    return real_write_json(path, value)
+
+                with patch.object(jobs_mod, "write_json", side_effect=fail_req_only):
+                    with self.assertRaises(OSError):
+                        jobs2._sync_completed_outputs_on_zero_exit(dict(pipe_req), jobs2.find("j2"), "en", best_effort=False)
+                self.assertEqual(json.loads((storage2 / "jobs" / "j2.json").read_text(encoding="utf-8"))["operation"], "pipeline")
+                self.assertEqual(json.loads((out2 / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "pipeline")
+                self.assertFalse(jobs2.snapshot("j2", include_logs=False).get("state_unreadable"))
+
+                # Case C: both succeed -> disk record ALREADY has 'frames' even if finalize save fails later.
+                res_status = jobs2._sync_completed_outputs_on_zero_exit(dict(pipe_req), jobs2.find("j2"), "en", best_effort=False)
+                self.assertEqual(res_status, "succeeded")
+                self.assertEqual(json.loads((storage2 / "jobs" / "j2.json").read_text(encoding="utf-8"))["operation"], "frames")
+                self.assertEqual(json.loads((out2 / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "frames")
+            finally:
+                jobs2.close()
+
+            # 4. scripts/prepare_downgrade.py writes job record BEFORE request.json.
+            storage3 = root / "wb3"
+            (storage3 / "jobs").mkdir(parents=True)
+            out3 = root / "jobs" / "pd-order"
+            (out3 / "inputs").mkdir(parents=True)
+            (out3 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out3 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out3 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            pd_req = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out3), "film": film_doc, "lang": "en",
+            }
+            (out3 / "inputs" / "request.json").write_text(json.dumps(pd_req), encoding="utf-8")
+            (storage3 / "jobs" / "j3.json").write_text(json.dumps({
+                "id": "j3", "kind": "film", "status": "paused", "output_dir": str(out3),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            write_order = []
+            orig_pd_write = pd.write_json
+
+            def record_order(path, value):
+                write_order.append(Path(path).name)
+                return orig_pd_write(path, value)
+
+            with patch.object(pd, "write_json", side_effect=record_order):
+                count, ids, blockers = pd.prepare_downgrade(storage3, dry_run=False)
+            self.assertEqual((count, ids, blockers), (1, ["j3"], []))
+            self.assertEqual(write_order, ["j3.json", "request.json"])
+
+    def test_log_alert_tracker_anchors_job_paused_prefix(self):
+        """red-team#3: real error/warning lines mentioning JOB_PAUSED are not silenced as info."""
+        from h3ref.control import LogAlertTracker
+
+        tracker = LogAlertTracker()
+        self.assertEqual(tracker.feed_line("JOB_PAUSED: Paused before dispatching new paid work"), "info")
+        self.assertEqual(tracker.counts, {"warn": 0, "error": 0})
+        self.assertEqual(tracker.feed_line("ERROR: /tmp/JOB_PAUSED/clip.mp4 missing"), "error")
+        self.assertEqual(tracker.feed_line("[WARN] path contains JOB_PAUSED marker"), "warn")
+        self.assertEqual(tracker.counts, {"warn": 1, "error": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
