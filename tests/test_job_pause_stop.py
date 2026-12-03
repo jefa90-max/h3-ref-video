@@ -11235,6 +11235,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
         (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
         return req
 
+    # Value: protects=live orphan exit and multi-task missing staged state failing closed; fails_when=exited orphan clears missing-state guard or multi-task job deletes/summarizes cleanly without staged state.json; why_new=earlier missing-state tests covered single-task or live-PID orphans only; seam=none; no_claim=external filesystem recovery
     def test_exited_live_orphan_and_multitask_missing_staged_state_fail_closed(self):
         from workbench import jobs as jobs_mod
         from workbench.i18n import InputError
@@ -11332,6 +11333,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             sum_multi = {s["id"]: s for s in runner.summaries()}["multimiss1"]
             self.assertTrue(sum_multi["state_unreadable"])
 
+    # Value: protects=prepare_downgrade refusal on state_unreadable/active stopped PGID and restoration of _restore_operation=frame; fails_when=downgrade converts unreadable or live-PGID jobs or leaves drain_only/_restore_operation behind; why_new=prior downgrade tests did not cover stopped PGID or _restore_operation=frame cleanup; seam=none; no_claim=Windows job-object termination
     def test_prepare_downgrade_checks_state_unreadable_ops_stopped_pgid_and_restores_drain_frame(self):
         from scripts import prepare_downgrade as pd
 
@@ -11405,6 +11407,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             self.assertNotIn("drain_only", restored_req)
             self.assertNotIn("drain_no_assemble", restored_req)
 
+    # Value: protects=colab_runtime redacting secrets before MAX_READER_LINE_BYTES and STATUS_LOG_SLOT_MAX_BYTES truncation; fails_when=a secret straddling a line/slot cut leaks its unredacted prefix or suffix in /api/runtime/status; why_new=prior redaction tests used short lines inside byte budgets; seam=none; no_claim=live Colab tunnel output
     def test_colab_runtime_redacts_secrets_before_line_and_byte_budget_truncation(self):
         from h3ref import colab_runtime
         from workbench.server import create_app
@@ -11438,6 +11441,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             self.assertNotIn("sk-boundary-secret", body_text)
             self.assertIn("[REDACTED]", body_text)
 
+    # Value: protects=paused/stopped pending-video job recovery when a segment is terminal_failed; fails_when=terminal_failed segment deadlocks can_continue/resume or hides recovery actions; why_new=prior pending-video tests used succeeded/interrupted jobs without terminal_failed segments; seam=none; no_claim=live provider regeneration
     def test_paused_stopped_pending_video_with_terminal_failed_segment_is_recoverable(self):
         from workbench import jobs as jobs_mod
         from workbench.server import create_app
@@ -11537,6 +11541,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             self.assertEqual(resp_res.status_code, 200, resp_res.get_data(as_text=True))
             m_launch3.assert_called_once()
 
+    # Value: protects=orphan SIGKILL escalation, drain-frame restore on cleanup_failed resolution, and Linux boot_id PID identity; fails_when=orphan stop skips SIGKILL or mixes boot_id/pid_identity across reboots; why_new=prior orphan tests covered SIGTERM-responsive workers without Linux boot_id mocking; seam=none; no_claim=real OS reboot PID recycling
     def test_orphan_sigkill_escalation_drain_restore_cleanup_failed_and_linux_boot_id(self):
         import signal
         from workbench import jobs as jobs_mod
@@ -11646,6 +11651,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
                 self.assertTrue(rs_orph.event.wait(timeout=3.0))
             self.assertEqual(order, ["grace", "term"])
 
+    # Value: protects=delete failing closed on unreadable/symlink worker.lock and shutdown preserving stopping idempotency; fails_when=chmod 000/symlink worker.lock allows delete or shutdown drops stopping operation_id replay; why_new=prior delete tests only mocked open_safe_posix_worker_lock on archived succeeded jobs; seam=none; no_claim=Windows ACL enforcement
     def test_delete_unreadable_or_symlink_worker_lock_fails_closed_and_shutdown_stopping_preserves_idempotency(self):
         from workbench import jobs as jobs_mod
 
@@ -11749,6 +11755,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             self.assertEqual(runner_lr.records["lr1"]["log_alert_counts"], {"warn": 1, "error": 1})
             self.assertEqual(runner_lr.records["lr1"]["log_alert_seq"], 2)
 
+    # Value: protects=comfy.submit honoring should_pause at HTTP layer and minor server/jobs hardening guards; fails_when=comfy.submit ignores pause during upload/request or server hardening regressions recur; why_new=prior comfy pause tests mocked submit instead of exercising http.request pause wiring; seam=none; no_claim=live ComfyUI network requests
     def test_comfy_submit_honors_pause_at_http_layer_and_minor_hardening_guards(self):
         from h3ref import comfy, control, http as h3_http
         from workbench import jobs as jobs_mod
@@ -11909,6 +11916,507 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             rev_file = out_rej / "inputs" / "review.json"
             if rev_file.is_file():
                 self.assertFalse(json.loads(rev_file.read_text(encoding="utf-8")).get("confirmed_version"))
+
+
+class ShipStep7FinalAuditGapsTest(unittest.TestCase):
+    """Focused Step 7 audit gap tests for control atomic writes, http.request retry pause, and drain_only trycloudflare relocation."""
+
+    # Value: protects=h3ref/control.py atomic_write_text_safe and atomic_write_json_safe against symlink parent/target/TOCTOU overwrite and orphaned .tmp leaks on replace failure; fails_when=symlink parent or target is overwritten, target replaced by symlink before atomic_replace succeeds, or failed atomic_replace leaves sibling .tmp files behind; why_new=no existing test invokes atomic_write_text_safe or atomic_write_json_safe directly on symlink parent/target/TOCTOU or atomic_replace OSError; seam=none; no_claim=Windows NTFS reparse-point kernel races (POSIX symlink subtests skipped on nt)
+    def test_atomic_write_text_and_json_safe_reject_symlinks_and_clean_tmp_on_error(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_dir = root / "work"
+            target_dir.mkdir()
+
+            # 1. Normal write succeeds atomically and leaves zero leftover .tmp files.
+            normal_file = target_dir / "state.json"
+            control.atomic_write_json_safe(normal_file, {"ok": True, "n": 1})
+            self.assertEqual(json.loads(normal_file.read_text(encoding="utf-8")), {"ok": True, "n": 1})
+            self.assertEqual([p.name for p in target_dir.iterdir()], ["state.json"])
+
+            # 2. Failure during config.atomic_replace unlinks the unique sibling .tmp file and preserves original content.
+            with mock.patch.object(control.config, "atomic_replace", side_effect=OSError("EXDEV")):
+                with self.assertRaises(OSError):
+                    control.atomic_write_text_safe(normal_file, '{"ok": false}')
+            self.assertEqual(json.loads(normal_file.read_text(encoding="utf-8")), {"ok": True, "n": 1})
+            self.assertEqual([p.name for p in target_dir.iterdir()], ["state.json"])
+
+            if os.name != "nt":
+                outside = root / "outside.txt"
+                outside.write_text("KEEP_OUTSIDE", encoding="utf-8")
+
+                # 3. Pre-existing symlink target is refused without modifying outside file or leaving .tmp files.
+                sym_target = target_dir / "sym-target.json"
+                os.symlink(outside, sym_target)
+                with self.assertRaises(OSError):
+                    control.atomic_write_json_safe(sym_target, {"clobber": True})
+                self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP_OUTSIDE")
+                self.assertFalse(any(p.name.endswith(".tmp") for p in target_dir.iterdir()))
+
+                # 4. Symlinked parent directory is refused without creating files in the target dir.
+                real_dir = root / "real-parent"
+                real_dir.mkdir()
+                sym_parent = root / "sym-parent"
+                os.symlink(real_dir, sym_parent)
+                with self.assertRaises(OSError):
+                    control.atomic_write_text_safe(sym_parent / "child.txt", "nope")
+                self.assertEqual(list(real_dir.iterdir()), [])
+
+                # 5. TOCTOU: target swapped to symlink right before atomic_replace is caught and .tmp is unlinked.
+                toctou_target = target_dir / "toctou.txt"
+                real_is_reparse = control.is_reparse_or_symlink
+                calls = {"n": 0}
+
+                def _swap_before_replace(path_obj):
+                    if Path(path_obj) == toctou_target:
+                        calls["n"] += 1
+                        if calls["n"] == 2:
+                            os.symlink(outside, toctou_target)
+                    return real_is_reparse(path_obj)
+
+                with mock.patch.object(control, "is_reparse_or_symlink", side_effect=_swap_before_replace):
+                    with self.assertRaises(OSError):
+                        control.atomic_write_text_safe(toctou_target, "NEW_DATA")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP_OUTSIDE")
+                self.assertFalse(any(p.name.endswith(".tmp") for p in target_dir.iterdir()))
+
+    # Value: protects=h3ref/http.py request(tries>1, should_pause=...) interruptible retry backoff and JobPaused propagation; fails_when=http.request sleeps full 4s backoff instead of 1s interruptible slices, retries after pause, or catches JobPaused inside except Exception; why_new=existing tests only call http.request with tries=1 via comfy.submit or test http.upload retry backoff, never http.request(..., tries=3, should_pause=...); seam=none; no_claim=real TCP socket cancellation mid-read (mocked _open_fn and time.sleep)
+    def test_http_request_retry_backoff_interrupts_on_pause_and_propagates_job_paused(self):
+        from h3ref import control
+
+        # 1. Transient HTTP 503 enters sleep_interruptible(4, step=1.0) and aborts before attempt 2 when pause activates.
+        attempts = {"n": 0}
+        sleeps = []
+        paused = {"flag": False}
+
+        def _fake_open_503(req, timeout=None):
+            attempts["n"] += 1
+            raise http.urllib.error.HTTPError(
+                req.full_url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(b"upstream busy")
+            )
+
+        def _fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 2:
+                paused["flag"] = True
+
+        with mock.patch.object(http, "_open_fn", return_value=_fake_open_503), \
+             mock.patch.object(http.time, "sleep", side_effect=_fake_sleep):
+            with self.assertRaises(control.JobPaused):
+                http.request(
+                    "https://api.example.invalid/v1/chat/completions",
+                    "test-key",
+                    {"model": "m"},
+                    tries=3,
+                    should_pause=lambda: paused["flag"],
+                )
+        self.assertEqual(attempts["n"], 1)
+        self.assertEqual(sleeps, [1.0, 1.0])
+
+        # 2. JobPaused raised inside open_fn propagates directly without retry or RuntimeError wrapping.
+        open_calls = {"n": 0}
+
+        def _fake_open_paused(req, timeout=None):
+            open_calls["n"] += 1
+            raise control.JobPaused("paused mid-open")
+
+        with mock.patch.object(http, "_open_fn", return_value=_fake_open_paused), \
+             mock.patch.object(http.time, "sleep", side_effect=AssertionError("must not sleep after JobPaused")):
+            with self.assertRaises(control.JobPaused):
+                http.request(
+                    "https://api.example.invalid/v1/chat/completions",
+                    "test-key",
+                    {"model": "m"},
+                    tries=3,
+                    should_pause=lambda: False,
+                )
+        self.assertEqual(open_calls["n"], 1)
+
+    # Value: protects=h3ref/film.py _relocate_trycloudflare_endpoint and h3ref.py cmd_one ComfyUI trycloudflare relocation under drain_only with invalid COMFYUI_PRESET while enforcing comfyui_key_fp on removed endpoints; fails_when=drain_only crashes with ValueError on invalid COMFYUI_PRESET during relocation, fails to persist relocated comfyui_url, or polls a removed endpoint with a mismatched comfyui_key_fp; why_new=prior drain_only ComfyUI test used invalid COMFYUI_URL (empty cur_urls) so relocation loop never ran, and prior trycloudflare relocation tests used valid config without drain_only; seam=none; no_claim=live cloudflared/ComfyUI HTTP traffic (mocked comfy.has_task/poll/download)
+    def test_drain_only_trycloudflare_relocation_survives_broken_preset_and_enforces_key_fp(self):
+        import importlib.util
+        from h3ref import control
+
+        old_url = "https://old-tunnel.trycloudflare.com"
+        new_url = "https://new-tunnel.trycloudflare.com"
+        good_key = "goodkey"
+        good_fp = comfy.key_fingerprint(good_key)
+        broken_preset_env = {
+            "VIDEO_PROVIDER": "comfyui",
+            "COMFYUI_URL": new_url,
+            "COMFYUI_PRESET": "broken",
+            "COMFYUI_API_KEY": good_key,
+        }
+
+        def _fake_download(url, dest, **kw):
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b"RELOCATED-MP4")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=4)
+            for idx, shot in enumerate(script["shots"]):
+                shot["start"] = idx * 6.0
+                shot["end"] = (idx + 1) * 6.0
+            segs = film.plan(script["shots"])
+            pics = {s["idx"]: film.refs(script, s, "none") for s in segs}
+
+            # 1. film.stage_generate(..., drain_only=True) relocates rotated trycloudflare URL despite broken preset.
+            out_film = root / "film-reloc"
+            fjob = film.Job(out_film)
+            fjob.put("segs", "0", task="cf-reloc-seg1", provider="comfyui", comfyui_url=old_url, comfyui_key_fp=good_fp, h3="h3")
+            polled_urls = []
+
+            def _fake_poll(tid, **kw):
+                polled_urls.append(kw.get("base_url"))
+                return {"state": "done", "url": "https://example.invalid/s1.mp4", "cny": 0.0, "run_seconds": 6}
+
+            with mock.patch.dict(os.environ, broken_preset_env, clear=False), \
+                 mock.patch.object(comfy, "has_task", side_effect=lambda tid, base_url=None: tid == "cf-reloc-seg1" and base_url == new_url) as m_has, \
+                 mock.patch.object(comfy, "poll", side_effect=_fake_poll), \
+                 mock.patch.object(comfy, "download", side_effect=_fake_download), \
+                 mock.patch.object(media, "duration", return_value=6.0), \
+                 mock.patch.object(media, "last_frame"):
+                with self.assertRaises(control.JobPaused):
+                    film.stage_generate(fjob, script, segs, pics, "none", drain_only=True)
+            m_has.assert_called_once_with("cf-reloc-seg1", base_url=new_url)
+            self.assertEqual(polled_urls, [new_url])
+            self.assertEqual(fjob.state["segs"]["0"]["comfyui_url"], new_url)
+            self.assertTrue((out_film / "clips" / "seg1.mp4").is_file())
+
+            # 2. If rotated tunnel does not own the task, falling back to removed old_url with mismatched comfyui_key_fp refuses polling.
+            out_bad_fp = root / "film-reloc-bad-fp"
+            fjob_bad = film.Job(out_bad_fp)
+            fjob_bad.put("segs", "0", task="cf-bad-fp", provider="comfyui", comfyui_url=old_url, comfyui_key_fp="wrong-fp", h3="h3")
+            with mock.patch.dict(os.environ, broken_preset_env, clear=False), \
+                 mock.patch.object(comfy, "has_task", return_value=False) as m_has_miss, \
+                 mock.patch.object(comfy, "poll", side_effect=AssertionError("must not poll removed endpoint with mismatched key_fp")):
+                with self.assertRaisesRegex(RuntimeError, "removed ComfyUI endpoint"):
+                    film.stage_generate(fjob_bad, script, segs, pics, "none", drain_only=True)
+            m_has_miss.assert_called_once_with("cf-bad-fp", base_url=new_url)
+
+            # 3. h3ref.cmd_one with H3_DRAIN_ONLY=1 relocates rotated trycloudflare URL despite broken preset & missing ref image.
+            spec = importlib.util.spec_from_file_location("h3ref_cli_reloc_drain", ROOT / "h3ref.py")
+            cli_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cli_mod)
+            out_one = root / "one-reloc"
+            out_one.mkdir(parents=True)
+            (out_one / "state.json").write_text(json.dumps({
+                "task": "cf-reloc-one", "provider": "comfyui",
+                "comfyui_url": old_url, "comfyui_key_fp": good_fp,
+            }), encoding="utf-8")
+            args = mock.Mock(
+                out=str(out_one), prompt=str(root / "missing.txt"), image=[str(root / "deleted.png")],
+                seconds=5, aspect="9:16", seed=1, check=False,
+            )
+            one_polled = []
+
+            def _fake_one_poll(tid, **kw):
+                one_polled.append(kw.get("base_url"))
+                return {"state": "done", "url": "https://example.invalid/one.mp4", "cny": 0.0, "run_seconds": 5}
+
+            with mock.patch.dict(os.environ, {**broken_preset_env, "H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(cli_mod.comfy, "has_task", side_effect=lambda tid, base_url=None: tid == "cf-reloc-one" and base_url == new_url) as m_has_one, \
+                 mock.patch.object(cli_mod.comfy, "poll", side_effect=_fake_one_poll), \
+                 mock.patch.object(cli_mod.comfy, "download", side_effect=_fake_download), \
+                 mock.patch.object(cli_mod.media, "duration", return_value=5.0):
+                cli_mod.cmd_one(args)
+            m_has_one.assert_called_once_with("cf-reloc-one", base_url=new_url)
+            self.assertEqual(one_polled, [new_url])
+            saved_one = json.loads((out_one / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_one["comfyui_url"], new_url)
+            self.assertTrue((out_one / "clip.mp4").is_file())
+
+
+class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
+    """Red-first regressions for Step 9 Pass 1 CRITICAL security & red-team findings."""
+
+    # Value: protects=workbench/jobs.py Jobs.delete() POSIX active-worker lock guard against chmod 000 or symlinked out_dir/inputs failing open; fails_when=Path.exists()/is_dir() swallows EACCES on worker.lock or skips lock block on symlinked inputs/ allowing deletion of a job with a live flock; why_new=prior delete tests chmodded worker.lock itself or out_dir, never chmod 000 inputs/ with active flock or symlinked inputs/ without worker.lock; seam=none; no_claim=Windows NTFS ACLs (POSIX chmod/symlink/flock only)
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "POSIX non-root chmod/symlink/flock test")
+    def test_delete_fails_closed_on_chmod000_and_symlinked_inputs(self):
+        import fcntl
+        from workbench.jobs import JobControlStateError, Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(storage, root)
+            self.addCleanup(jobs.close)
+
+            # 1. Live flock under chmod 000 out_dir/inputs on paused kind='one' (pid=None) must block both unforced and forced delete.
+            out_a = root / "jobs" / "chmod-inputs"
+            (out_a / "inputs").mkdir(parents=True)
+            (out_a / "state.json").write_text("{}", encoding="utf-8")
+            lock_file = out_a / "inputs" / "worker.lock"
+            lock_file.write_bytes(b"")
+            rec_a = {
+                "id": "del_ch000", "kind": "one", "demo": False, "output_dir": str(out_a),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-ch000",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_ch000"] = rec_a
+            jobs.save(rec_a)
+
+            lfd = os.open(str(lock_file), os.O_RDWR)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.chmod(out_a / "inputs", 0o000)
+                try:
+                    with self.assertRaises(JobControlStateError) as e1:
+                        jobs.delete("del_ch000")
+                    self.assertEqual(e1.exception.key, "job_delete_active")
+                    with self.assertRaises(JobControlStateError) as e2:
+                        jobs.delete("del_ch000", force=True, acknowledge_unsettled=True)
+                    self.assertEqual(e2.exception.key, "job_delete_active")
+                finally:
+                    os.chmod(out_a / "inputs", 0o700)
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+                os.close(lfd)
+
+            # 2. Symlinked out_dir/inputs without worker.lock on kind='one' must fail closed (never skip lock block).
+            out_b = root / "jobs" / "sym-inputs"
+            out_b.mkdir(parents=True)
+            (out_b / "state.json").write_text("{}", encoding="utf-8")
+            external_empty = root / "external-empty"
+            external_empty.mkdir()
+            os.symlink(external_empty, out_b / "inputs")
+            rec_b = {
+                "id": "del_syminp", "kind": "one", "demo": False, "output_dir": str(out_b),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-syminp",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_syminp"] = rec_b
+            jobs.save(rec_b)
+            with self.assertRaises(JobControlStateError) as e3:
+                jobs.delete("del_syminp")
+            self.assertEqual(e3.exception.key, "job_delete_active")
+            with self.assertRaises(JobControlStateError) as e4:
+                jobs.delete("del_syminp", force=True, acknowledge_unsettled=True)
+            self.assertEqual(e4.exception.key, "job_delete_active")
+
+            # 3. Positive guard: read-only 0o555 inputs/ with confirmed-absent worker.lock on clean succeeded job still deletes.
+            out_ro = root / "jobs" / "ro-archive"
+            (out_ro / "inputs").mkdir(parents=True)
+            (out_ro / "state.json").write_text("{}", encoding="utf-8")
+            rec_ro = {
+                "id": "del_ro_ok", "kind": "one", "demo": False, "output_dir": str(out_ro),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-ro",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_ro_ok"] = rec_ro
+            jobs.save(rec_ro)
+            os.chmod(out_ro / "inputs", 0o555)
+            try:
+                res = jobs.delete("del_ro_ok")
+                self.assertTrue(res["deleted"])
+            finally:
+                os.chmod(out_ro / "inputs", 0o700)
+
+    # Value: protects=workbench/jobs.py Jobs.delete() POSIX active-worker lock guard when dir_state == 'unreadable' (symlinked out_dir or chmod 000 parent dir); fails_when=delete() skips the POSIX lock check on dir_state == 'unreadable' allowing force+ack delete of paused/unsettled/symlinked jobs or unforced delete of demo jobs; why_new=prior unreadable out_dir tests only checked unforced delete on succeeded live jobs, never force+ack on paused/symlinked out_dir or unforced delete on demo jobs; seam=none; no_claim=Windows NTFS junctions/ACLs (POSIX chmod/symlink/flock only)
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "POSIX non-root chmod/symlink/flock test")
+    def test_delete_fails_closed_when_output_dir_is_symlink_or_parent_chmod000(self):
+        import fcntl
+        from workbench.jobs import JobControlStateError, Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(storage, root)
+            self.addCleanup(jobs.close)
+
+            # 1. Symlinked out_dir pointing to real dir with held flock must refuse even force+ack on paused/succeeded/demo.
+            real_out = root / "real-out"
+            (real_out / "inputs").mkdir(parents=True)
+            (real_out / "state.json").write_text("{}", encoding="utf-8")
+            lock_f = real_out / "inputs" / "worker.lock"
+            lock_f.write_bytes(b"")
+            sym_out = root / "sym-out"
+            os.symlink(real_out, sym_out)
+
+            rec_sym = {
+                "id": "del_symout", "kind": "one", "demo": False, "output_dir": str(sym_out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-symout",
+                "has_unsettled_tasks": True, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_symout"] = rec_sym
+            jobs.save(rec_sym)
+
+            rec_demo_sym = {
+                "id": "del_demosym", "kind": "one", "demo": True, "output_dir": str(sym_out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-demosym",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }
+            jobs.records["del_demosym"] = rec_demo_sym
+            jobs.save(rec_demo_sym)
+
+            lfd = os.open(str(lock_f), os.O_RDWR)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(JobControlStateError) as e1:
+                    jobs.delete("del_symout", force=True, acknowledge_unsettled=True)
+                self.assertEqual(e1.exception.key, "job_delete_active")
+                with self.assertRaises(JobControlStateError) as e2:
+                    jobs.delete("del_demosym")
+                self.assertEqual(e2.exception.key, "job_delete_active")
+                with self.assertRaises(JobControlStateError) as e3:
+                    jobs.delete("del_demosym", force=True, acknowledge_unsettled=True)
+                self.assertEqual(e3.exception.key, "job_delete_active")
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+                os.close(lfd)
+
+            # 2. chmod 000 parent dir hiding out_dir with held flock blocks force+ack on paused job AND unforced demo job.
+            parent_dir = root / "sealed-parent"
+            child_out = parent_dir / "job-dir"
+            (child_out / "inputs").mkdir(parents=True)
+            (child_out / "state.json").write_text("{}", encoding="utf-8")
+            p_lock = child_out / "inputs" / "worker.lock"
+            p_lock.write_bytes(b"")
+
+            rec_p = {
+                "id": "del_pch0", "kind": "one", "demo": False, "output_dir": str(child_out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-pch0",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_pch0"] = rec_p
+            jobs.save(rec_p)
+
+            rec_demo_p = {
+                "id": "del_demop", "kind": "one", "demo": True, "output_dir": str(child_out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-demop",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }
+            jobs.records["del_demop"] = rec_demo_p
+            jobs.save(rec_demo_p)
+
+            pfd = os.open(str(p_lock), os.O_RDWR)
+            try:
+                fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.chmod(parent_dir, 0o000)
+                try:
+                    with self.assertRaises(JobControlStateError) as e4:
+                        jobs.delete("del_pch0", force=True, acknowledge_unsettled=True)
+                    self.assertEqual(e4.exception.key, "job_delete_active")
+                    with self.assertRaises(JobControlStateError) as e5:
+                        jobs.delete("del_demop")
+                    self.assertEqual(e5.exception.key, "job_delete_active")
+                finally:
+                    os.chmod(parent_dir, 0o700)
+            finally:
+                fcntl.flock(pfd, fcntl.LOCK_UN)
+                os.close(pfd)
+
+    # Value: protects=workbench/jobs.py request.json validation and pinning of output_dir/kind/demo across _snapshot, edit_frame, continue_film, start_video_operation, resume, restart, and _sync_completed_outputs_on_zero_exit; fails_when=tampered inputs/request.json redirecting output_dir to another job or flipping demo/kind reads foreign state, writes segment/frame edits into the foreign directory, or spawns a worker against the untrusted directory; why_new=prior pinning tests only covered workbench/server.py reference endpoints, never workbench/jobs.py lifecycle loaders or restart(); seam=none; no_claim=OS-level filesystem compromise of .workbench/jobs/<id>.json itself
+    def test_tampered_request_output_dir_and_demo_cannot_escape_job_record(self):
+        from workbench.i18n import InputError
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(storage, root)
+            self.addCleanup(jobs.close)
+
+            out_a = root / "jobs" / "jobA"
+            out_b = root / "jobs" / "jobB"
+            for d in (out_a, out_b):
+                (d / "inputs").mkdir(parents=True)
+                (d / "frames").mkdir()
+                (d / "clips").mkdir()
+                (d / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+                (d / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8")
+
+            film_doc = _sample_film(root, shots=1)
+            for d in (out_a, out_b):
+                (d / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            base_req_a = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out_a), "film": film_doc,
+            }
+            base_req_b = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out_b), "film": film_doc,
+            }
+            (out_a / "inputs" / "request.json").write_text(json.dumps(base_req_a), encoding="utf-8")
+            (out_b / "inputs" / "request.json").write_text(json.dumps(base_req_b), encoding="utf-8")
+            (out_b / "clips" / "seg1.mp4").write_bytes(b"JOB_B_PAID_CLIP")
+
+            rec_a = {
+                "id": "jobA", "kind": "film", "demo": False, "output_dir": str(out_a),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-a",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["jobA"] = rec_a
+            jobs.save(rec_a)
+
+            # Baseline: untampered jobA snapshot is readable and loads its own storyboard.
+            clean_snap_a = jobs.snapshot("jobA", include_logs=False)
+            self.assertFalse(clean_snap_a.get("state_unreadable"))
+            self.assertEqual(len(clean_snap_a.get("storyboard") or []), 1)
+
+            # Tamper jobA/inputs/request.json to point output_dir at jobB!
+            tampered_req_a = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out_b), "film": film_doc,
+            }
+            (out_a / "inputs" / "request.json").write_text(json.dumps(tampered_req_a), encoding="utf-8")
+
+            # 1. _snapshot marks state_unreadable=True, blocks resume, and never loads jobB state/storyboard.
+            snap_a = jobs.snapshot("jobA", include_logs=False)
+            self.assertTrue(snap_a.get("state_unreadable"))
+            self.assertFalse(snap_a.get("can_resume_video"))
+            self.assertEqual(snap_a.get("storyboard"), [])
+
+            # 2. resume, edit_frame, continue_film, start_video_operation, and restart ALL refuse and never touch jobB.
+            with mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch worker")):
+                with self.assertRaises(InputError):
+                    jobs.resume("jobA", {})
+                with self.assertRaises(InputError):
+                    jobs.edit_frame("jobA", "s1-1", "new prompt", None, {})
+                with self.assertRaises(InputError):
+                    jobs.continue_film("jobA", {})
+                with self.assertRaises(InputError):
+                    jobs.start_video_operation("jobA", "assemble", {}, version="v1")
+                with self.assertRaises(InputError):
+                    jobs.restart(rec_a, dict(tampered_req_a), {})
+
+            self.assertFalse((out_b / "inputs" / "assembly-edit.json").exists())
+            self.assertFalse((out_b / "inputs" / "frame-edit.json").exists())
+            self.assertEqual((out_b / "clips" / "seg1.mp4").read_bytes(), b"JOB_B_PAID_CLIP")
+
+            # 3. Tampering demo=True on live kind='one' job also fails closed in _snapshot and resume().
+            out_one = root / "jobs" / "oneLive"
+            (out_one / "inputs").mkdir(parents=True)
+            (out_one / "state.json").write_text(json.dumps({}), encoding="utf-8")
+            (out_one / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "one", "demo": True, "output_dir": str(out_one),
+                "prompt": "hello", "seconds": 5, "aspect": "9:16", "images": [],
+            }), encoding="utf-8")
+            rec_one = {
+                "id": "oneLive", "kind": "one", "demo": False, "output_dir": str(out_one),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-one",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["oneLive"] = rec_one
+            jobs.save(rec_one)
+            snap_one = jobs.snapshot("oneLive", include_logs=False)
+            self.assertTrue(snap_one.get("state_unreadable"))
+            self.assertFalse(snap_one.get("can_resume_video"))
+            with mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch demo over live job")):
+                with self.assertRaises(InputError):
+                    jobs.resume("oneLive", {})
 
 
 if __name__ == "__main__":
