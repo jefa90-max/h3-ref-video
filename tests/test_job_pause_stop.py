@@ -6171,7 +6171,7 @@ class ShipStep7CoverageGapsTest(unittest.TestCase):
 
             # Integer seed is preserved.
             (out / "inputs" / "request.json").write_text(json.dumps({
-                "kind": "one", "demo": True, "prompt": "Keep seed", "seconds": 5,
+                "kind": "one", "demo": False, "prompt": "Keep seed", "seconds": 5,
                 "aspect": "9:16", "seed": 424242, "images": [],
             }), encoding="utf-8")
             r2 = client.get("/api/jobs/pfone1/prefill", headers={"Accept-Language": "en"})
@@ -12417,6 +12417,202 @@ class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
             with mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch demo over live job")):
                 with self.assertRaises(InputError):
                     jobs.resume("oneLive", {})
+
+
+class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
+    """Red-first regressions for Step 9 Pass 2 Red Team CRITICAL findings."""
+
+    # Value: protects=Jobs.run() child_env identity injection + demo API key scrubbing and worker __main__ safe_read_json/pinning in storyboard.py, segments.py, and demo.py; fails_when=demo child_env leaks provider API keys, Jobs.run omits H3_WORKBENCH_OUTPUT_DIR/KIND/DEMO, or worker __main__ executes tampered/symlinked request.json; why_new=Pass 1 only pinned parent loaders in workbench/jobs.py and never tested child_env scrubbing or worker subprocess entrypoints; seam=none; no_claim=live external API calls (invokes real worker subprocesses offline)
+    def test_worker_subprocess_pins_identity_scrubs_demo_keys_and_refuses_tampered_or_symlink_request(self):
+        import subprocess
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            # 1. Jobs.run() injects H3_WORKBENCH_OUTPUT_DIR/KIND/DEMO and scrubs API keys on demo=True jobs.
+            demo_out = root / "jobs" / "demo-scrub"
+            (demo_out / "inputs").mkdir(parents=True)
+            req_demo = {
+                "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(demo_out), "film": _sample_film(root, shots=1), "lang": "en",
+            }
+            (demo_out / "inputs" / "request.json").write_text(json.dumps(req_demo), encoding="utf-8")
+            rec_demo = {
+                "id": "demoScrub1", "kind": "film", "demo": True, "output_dir": str(demo_out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-demo1",
+            }
+            jobs.records["demoScrub1"] = rec_demo
+            jobs.save(rec_demo)
+
+            captured_env = {}
+
+            class _FakeProc:
+                pid = 999999
+                stdout = io.StringIO("")
+                def wait(self):
+                    return 0
+                def poll(self):
+                    return 0
+
+            def _fake_start(argv, **kw):
+                captured_env.update(kw.get("env") or {})
+                return _FakeProc()
+
+            live_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "RUNNINGHUB_API_KEY": "dummy-rh-val",
+                "APIMART_API_KEY": "dummy-ap-val",
+                "COMFYUI_API_KEY": "dummy-cf-val",
+                "GEMINI_API_KEY": "dummy-gm-val",
+                "CUSTOM_API_KEY": "dummy-cust-val",
+            }
+            with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_fake_start), \
+                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="succeeded"):
+                jobs.run(rec_demo, req_demo, live_env)
+
+            self.assertEqual(captured_env.get("H3_WORKBENCH_OUTPUT_DIR"), str(demo_out))
+            self.assertEqual(captured_env.get("H3_WORKBENCH_KIND"), "film")
+            self.assertEqual(captured_env.get("H3_WORKBENCH_DEMO"), "1")
+            for k in ("RUNNINGHUB_API_KEY", "APIMART_API_KEY", "COMFYUI_API_KEY", "GEMINI_API_KEY", "CUSTOM_API_KEY"):
+                self.assertNotIn(k, captured_env)
+
+            # 2. All three worker __main__ entrypoints refuse tampered output_dir / demo flip / symlinked request.json.
+            other_out = root / "jobs" / "victim-dir"
+            (other_out / "inputs").mkdir(parents=True)
+            worker_out = root / "jobs" / "worker-tamper"
+            (worker_out / "inputs").mkdir(parents=True)
+            tampered_path = worker_out / "inputs" / "request.json"
+            tampered_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "assemble",
+                "output_dir": str(other_out), "film": _sample_film(root, shots=1), "lang": "en",
+            }), encoding="utf-8")
+            base_env = {
+                **os.environ,
+                "H3_WORKBENCH_WORKER": "1",
+                "H3_WORKBENCH_OPERATION_ID": "op-w1",
+                "H3_WORKBENCH_OUTPUT_DIR": str(worker_out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "1",
+            }
+            for mod in ("workbench.storyboard", "workbench.segments", "workbench.demo"):
+                proc = subprocess.run(
+                    [sys.executable, "-m", mod, str(tampered_path)],
+                    cwd=str(ROOT), env=base_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"{mod} must fail closed on tampered request.json")
+                self.assertIn("request.json", (proc.stderr + proc.stdout).lower())
+
+            if os.name != "nt":
+                sym_dir = root / "jobs" / "worker-sym"
+                (sym_dir / "inputs").mkdir(parents=True)
+                ext_req = root / "external-req.json"
+                ext_req.write_text(json.dumps({
+                    "kind": "one", "demo": True, "output_dir": str(sym_dir),
+                    "prompt": "hi", "seconds": 5, "aspect": "9:16", "images": [], "lang": "en",
+                }), encoding="utf-8")
+                sym_req = sym_dir / "inputs" / "request.json"
+                os.symlink(ext_req, sym_req)
+                sym_env = {
+                    **os.environ,
+                    "H3_WORKBENCH_WORKER": "1",
+                    "H3_WORKBENCH_OUTPUT_DIR": str(sym_dir),
+                    "H3_WORKBENCH_KIND": "one",
+                    "H3_WORKBENCH_DEMO": "1",
+                }
+                proc_sym = subprocess.run(
+                    [sys.executable, "-m", "workbench.demo", str(sym_req)],
+                    cwd=str(ROOT), env=sym_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(proc_sym.returncode, 0, "demo worker must refuse symlinked request.json")
+
+    # Value: protects=workbench/jobs.py Jobs.delete() against fail-open TOCTOU when worker.lock is created concurrently between os.lstat(ENOENT) and open_safe_posix_worker_lock(create=True); fails_when=PermissionError after lock_confirmed_absent=True skips lock guard even though worker.lock now exists on disk; why_new=Pass 1 only tested pre-existing lock or chmod 000 inputs/, never concurrent worker.lock creation between lstat and open; seam=none; no_claim=kernel-level lock race beyond deterministic hook injection
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock TOCTOU test")
+    def test_delete_fails_closed_when_worker_lock_appears_between_lstat_and_open(self):
+        import errno
+        from workbench import jobs as jobs_mod
+        from workbench.jobs import JobControlStateError, Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            out = root / "jobs" / "toctou-del"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text("{}", encoding="utf-8")
+            rec = {
+                "id": "del_toctou", "kind": "one", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-toctou",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["del_toctou"] = rec
+            jobs.save(rec)
+
+            orig_open = jobs_mod.control.open_safe_posix_worker_lock
+
+            # Simulate another UID creating worker.lock right after os.lstat(FileNotFoundError), causing EACCES on open(create=True).
+            def _race_create_and_eacces(job_dir, *, create=False):
+                if not create:
+                    return orig_open(job_dir, create=False)
+                (Path(job_dir) / "inputs" / "worker.lock").write_bytes(b"")
+                raise PermissionError(errno.EACCES, "Permission denied by concurrent owner")
+
+            with mock.patch.object(jobs_mod.control, "open_safe_posix_worker_lock", side_effect=_race_create_and_eacces):
+                with self.assertRaises(JobControlStateError) as err:
+                    jobs.delete("del_toctou")
+                self.assertEqual(err.exception.key, "job_delete_active")
+
+    # Value: protects=workbench/server.py /prefill, /characters/<index>, and /frames/<key>/references/<index> against tampered output_dir/kind/demo in inputs/request.json; fails_when=/prefill returns HTTP 200 with demo=false on a demo job or reference endpoints serve local files by trusting tampered saved['demo']; why_new=Pass 1 pinned workbench/jobs.py loaders only, leaving server.py's three direct request.json readers unvalidated; seam=none; no_claim=compromise of .workbench/jobs/<id>.json itself
+    def test_server_prefill_and_reference_endpoints_reject_tampered_request_identity(self):
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text("", encoding="utf-8")
+            storage = root / ".workbench"
+            out = root / "jobs" / "demo-film-srv"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            film_doc = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "inputs" / "demo-film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            # Tamper demo=False on an authoritative demo=True job record!
+            (out / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc,
+            }), encoding="utf-8")
+            (storage / "jobs").mkdir(parents=True)
+            (storage / "jobs" / "srvdemo1.json").write_text(json.dumps({
+                "id": "srvdemo1", "kind": "film", "demo": True, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "succeeded", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-srv1",
+            }), encoding="utf-8")
+
+            app = create_app(storage, env_file)
+            self.addCleanup(app.extensions["jobs"].close)
+            client = app.test_client()
+            h = {"X-Workbench": "1"}
+
+            r_prefill = client.get("/api/jobs/srvdemo1/prefill", headers=h)
+            self.assertEqual(r_prefill.status_code, 400, r_prefill.get_data(as_text=True))
+            self.assertEqual(r_prefill.get_json()["code"], "job_prefill_corrupt")
+
+            r_char = client.get("/api/jobs/srvdemo1/characters/0", headers=h)
+            self.assertEqual(r_char.status_code, 400, r_char.get_data(as_text=True))
+
+            r_ref = client.get("/api/jobs/srvdemo1/frames/s1-1/references/0", headers=h)
+            self.assertEqual(r_ref.status_code, 400, r_ref.get_data(as_text=True))
 
 
 if __name__ == "__main__":
