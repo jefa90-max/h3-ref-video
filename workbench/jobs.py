@@ -782,6 +782,7 @@ def _validate_and_pin_request(
     *,
     check_output_dir: bool = True,
     check_operation: bool = True,
+    allow_frame_failure_downgrade: bool = False,
 ) -> tuple[dict | None, bool]:
     """Validate inputs/request.json identity fields against authoritative record and pin them.
 
@@ -833,7 +834,13 @@ def _validate_and_pin_request(
                 and request.get("_restore_operation") == "frame"
                 and eff_req_op in ("pipeline", "frames")
             )
-            if eff_req_op != rec_op and not restore_drain_match:
+            frame_failure_downgrade_match = bool(
+                allow_frame_failure_downgrade
+                and rec_op == "frames"
+                and eff_req_op == "pipeline"
+                and not request.get("drain_only")
+            )
+            if eff_req_op != rec_op and not restore_drain_match and not frame_failure_downgrade_match:
                 return None, True
             pinned_op = rec_op
         else:
@@ -846,6 +853,14 @@ def _validate_and_pin_request(
     return pinned, False
 
 
+def _has_frame_failures_state(out_dir: Path) -> bool:
+    safe_st = control.safe_output_child(out_dir, "state.json")
+    if safe_st is None:
+        return False
+    st_doc, st_bad = _safe_read_state_json_dict(safe_st)
+    return bool(not st_bad and isinstance(st_doc, dict) and st_doc.get("frame_failures"))
+
+
 def _load_validated_request(out_dir: Path, record: dict) -> tuple[dict | None, bool]:
     """Safely read <out_dir>/inputs/request.json and validate/pin output_dir, kind, and demo to record."""
     req_path = control.safe_inputs_child(out_dir, "request.json")
@@ -856,7 +871,14 @@ def _load_validated_request(out_dir: Path, record: dict) -> tuple[dict | None, b
         return None, True
     if raw is None:
         return None, False
-    return _validate_and_pin_request(raw, record)
+    allow_ff_downgrade = bool(
+        record.get("kind") == "film"
+        and record.get("operation") == "frames"
+        and (raw.get("operation") is None or raw.get("operation") == "pipeline")
+        and not raw.get("drain_only")
+        and _has_frame_failures_state(out_dir)
+    )
+    return _validate_and_pin_request(raw, record, allow_frame_failure_downgrade=allow_ff_downgrade)
 
 
 def _has_safe_one_clip(out: Path) -> bool:
@@ -1173,6 +1195,7 @@ class Jobs:
                         self._restore_drain_operation_if_needed(
                             out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
                         )
+                        self._heal_frame_failure_downgrade_if_needed(out_dir, record)
                     self._persist_settled_summary_fields(
                         record,
                         require_state_file=bool(pid or prev_status != "queued" or record.get("state_seeded")),
@@ -3444,19 +3467,29 @@ class Jobs:
             request = {**request, "operation": op_name}
         _validate_request_json_size(request)
         out_dir = Path(record["output_dir"])
-        req_path = out_dir / "inputs" / "request.json"
         safe_req = control.safe_inputs_child(out_dir, "request.json")
-        prior_req, prior_req_bad = (_safe_read_json_dict(safe_req) if safe_req is not None else (None, True))
-        prior_req_existed = bool(safe_req is not None and safe_req.exists())
+        if safe_req is None:
+            raise OSError("Unsafe request.json path")
+        safe_rev = None
+        if record["kind"] == "film":
+            safe_rev = control.safe_inputs_child(out_dir, "review.json")
+            if safe_rev is None:
+                raise OSError("Unsafe review.json path")
+        safe_st = None
+        if not record.get("demo"):
+            safe_st = control.safe_output_child(out_dir, "state.json")
+            if safe_st is None:
+                raise OSError("Unsafe state.json path")
+        prior_req, prior_req_bad = _safe_read_json_dict(safe_req)
+        prior_req_existed = safe_req.exists()
         if record["kind"] == "film":
             from .storyboard import review_state
-            write_json(out_dir / "inputs" / "review.json", review_state(out_dir, strict=True))
-        write_json(req_path, request)
+            write_json(safe_rev, review_state(out_dir, strict=True))
+        write_json(safe_req, request)
         try:
             candidate = dict(record)
             if not record.get("demo"):
-                safe_st = control.safe_output_child(out_dir, "state.json")
-                if safe_st is not None and not safe_st.exists():
+                if not safe_st.exists():
                     write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
                 candidate["state_seeded"] = True
             candidate.pop("cleanup_failed", None)
@@ -4537,6 +4570,29 @@ class Jobs:
                 write_json(req_path, restored_req)
             except (OSError, NotImplementedError):
                 pass
+
+    @staticmethod
+    def _heal_frame_failure_downgrade_if_needed(out_dir, record: dict) -> None:
+        if record.get("kind") != "film" or record.get("operation") != "frames":
+            return
+        out_path = Path(out_dir)
+        req_path = control.safe_inputs_child(out_path, "request.json")
+        if req_path is None:
+            return
+        raw, bad = _safe_read_json_dict(req_path)
+        if bad or raw is None or raw.get("drain_only"):
+            return
+        if raw.get("operation", "pipeline") != "pipeline":
+            return
+        if not _has_frame_failures_state(out_path):
+            return
+        pinned, pin_bad = _validate_and_pin_request(raw, record, allow_frame_failure_downgrade=True)
+        if pin_bad or pinned is None:
+            return
+        try:
+            write_json(req_path, pinned)
+        except (OSError, NotImplementedError):
+            pass
 
     def launch(self, record, request, env):
         with self.lock:

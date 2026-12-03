@@ -298,7 +298,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                                         continue
 
                 restore_req: tuple[Path, dict] | None = None
-                if status in ("paused", "stopped") and record.get("kind") == "film" and out_dir is not None and out_state == "dir":
+                if record.get("kind") == "film" and out_dir is not None and out_state == "dir":
                     req_path = control.safe_inputs_child(out_dir, "request.json")
                     if req_path is None:
                         blockers.append(
@@ -313,8 +313,26 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         continue
                     if isinstance(req_doc, dict) and req_doc.get("_restore_operation") == "frame":
                         restore_req = (req_path, req_doc)
+                        if (
+                            not dry_run
+                            and os.name != "nt"
+                            and worker_locked is _DEFAULT_WORKER_LOCKED
+                        ):
+                            dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir)))
+                            if dir_key not in locked_dirs:
+                                try:
+                                    lock_handle = _acquire_posix_worker_lock(out_dir)
+                                except BlockingIOError:
+                                    blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                                    continue
+                                except OSError:
+                                    blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                                    continue
+                                if lock_handle is not None:
+                                    held_locks.append(lock_handle)
+                                    locked_dirs.add(dir_key)
 
-                if status in ("paused", "stopped"):
+                if status in ("paused", "stopped") or restore_req is not None:
                     candidates.append((path, record, restore_req))
 
             if blockers:
@@ -323,12 +341,14 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             converted_ids: list[str] = []
             for path, record, restore_req in candidates:
                 updated = dict(record)
-                updated["status"] = "interrupted"
+                if updated.get("status") in ("paused", "stopped"):
+                    updated["status"] = "interrupted"
                 updated.pop("pid", None)
                 if restore_req is not None:
                     updated["operation"] = "frame"
                 if not dry_run:
-                    write_json(path, updated)
+                    if updated != record:
+                        write_json(path, updated)
                     if restore_req is not None:
                         req_path, req_doc = restore_req
                         restored = dict(req_doc)
