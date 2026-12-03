@@ -281,6 +281,7 @@ class SegmentPrompts(unittest.TestCase):
         self.assertFalse(self.card()['source_changed'])
         self.script['shots'][1]['action']='recipient turns around'
         self.request['film']=self.script;write_json(self.out/'inputs/request.json',self.request)
+        self.jobs.find(self.identifier)['operation']=self.request['operation']
         card=self.card()
         self.assertTrue(card['source_changed'])
         self.assertEqual(card['prompt'],'recipient kneels')
@@ -613,6 +614,7 @@ class SegmentPrompts(unittest.TestCase):
             with self.subTest(operation=operation,applied=applied,redo=redo):
                 self.request.update(operation=operation,reset_applied=applied,redo=redo)
                 write_json(self.out/'inputs/request.json',self.request)
+                self.jobs.find(self.identifier)['operation']=operation
                 review=json.loads((self.out/'inputs/review.json').read_text())
                 review['dirty_segments']=[2]
                 write_json(self.out/'inputs/review.json',review)
@@ -1391,6 +1393,7 @@ class SegmentPrompts(unittest.TestCase):
                 storyboard.run(json.loads((case.out / 'inputs/request.json').read_text()))
         self.assertEqual(polled, ['inflight-s2'])
         self.assertEqual((case.out / 'clips/seg2.mp4').read_bytes(), b'DRAINED S2')
+        case.jobs.find(case.identifier)['operation'] = json.loads((case.out / 'inputs/request.json').read_text())['operation']
         card1 = case.card(1)
         self.assertTrue(card1['editable'])
         self.assertTrue(card1['can_regenerate'])

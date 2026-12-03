@@ -137,7 +137,7 @@ class ReviewFlow(unittest.TestCase):
         request = json.loads(path.read_text())
         request.update(operation="pipeline", redo=[1], reset_applied=False)
         path.write_text(json.dumps(request))
-        self.jobs.find(job["id"])["status"] = "failed"
+        self.jobs.find(job["id"]).update(status="failed", operation="pipeline")
         with patch.object(self.jobs, "launch") as launch:
             resumed = self.client.post(f"/api/jobs/{job['id']}/resume", json={}, headers=self.headers)
         self.assertEqual(resumed.status_code, 200)

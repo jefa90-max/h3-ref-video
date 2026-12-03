@@ -120,6 +120,7 @@ class FrameBatch(unittest.TestCase):
                 request = json.loads(request_path.read_text())
                 request["operation"] = "pipeline"
                 request_path.write_text(json.dumps(request))
+                record["operation"] = "pipeline"
                 (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}, "frame_failures": ["s1-1"]}))
                 (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": [1]}))
                 child = SimpleNamespace(pid=999999, stdout=io.StringIO("partial storyboard\n"), wait=lambda: 0)
@@ -564,7 +565,7 @@ class BatchTaskRecovery(unittest.TestCase):
         req = json.loads(self.request_path.read_text(encoding="utf-8"))
         req["operation"] = "pipeline"
         self.request_path.write_text(json.dumps(req), encoding="utf-8")
-        self.jobs.find(self.identifier)["status"] = "failed"
+        self.jobs.find(self.identifier).update(status="failed", operation="pipeline")
         self.assertTrue(self.jobs.snapshot(self.identifier)["storyboard"][0]["editable"])
         with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
             res = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Repaired frame"}, headers=self.headers)

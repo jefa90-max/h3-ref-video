@@ -458,6 +458,9 @@ class ManualH3RewriteTest(unittest.TestCase):
             )
         self.assertEqual(r.status_code, 200, r.json)
         self.jobs.records["preview-pure"].update(status="succeeded", error=None, operation="frame")
+        req_after_rw = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
+        req_after_rw["operation"] = "frame"
+        write_json(out / "inputs/request.json", req_after_rw)
         write_json(out / "inputs/review.json", {"dirty_segments": [2]})
 
         # Calling /continue without RUNNINGHUB_API_KEY fails preflight (400, code=keys) after running preview_reconciled_prompt_rewrite:

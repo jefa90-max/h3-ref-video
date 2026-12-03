@@ -9889,6 +9889,7 @@ class ShipPass2CriticalBlockersRegressionsTest(unittest.TestCase):
                 leftover.close()
             rec.update(status="succeeded", operation="pipeline")
             runner.save(rec)
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
             (out / "inputs" / "frame-edit.json").unlink(missing_ok=True)
 
             # 3. Demo mode aggregate demo-frames.json cap: if demo-frames.json is near SAFE_JSON_MAX_BYTES,
@@ -12142,7 +12143,7 @@ class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             storage = root / ".workbench"
-            jobs = Jobs(storage, root)
+            jobs = Jobs(root, storage)
             self.addCleanup(jobs.close)
 
             # 1. Live flock under chmod 000 out_dir/inputs on paused kind='one' (pid=None) must block both unforced and forced delete.
@@ -12227,7 +12228,7 @@ class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             storage = root / ".workbench"
-            jobs = Jobs(storage, root)
+            jobs = Jobs(root, storage)
             self.addCleanup(jobs.close)
 
             # 1. Symlinked out_dir pointing to real dir with held flock must refuse even force+ack on paused/succeeded/demo.
@@ -12324,7 +12325,7 @@ class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             storage = root / ".workbench"
-            jobs = Jobs(storage, root)
+            jobs = Jobs(root, storage)
             self.addCleanup(jobs.close)
 
             out_a = root / "jobs" / "jobA"
@@ -12383,7 +12384,7 @@ class ShipPass1SecurityLockAndRequestPinningRegressionsTest(unittest.TestCase):
                 with self.assertRaises(InputError):
                     jobs.resume("jobA", {})
                 with self.assertRaises(InputError):
-                    jobs.edit_frame("jobA", "s1-1", "new prompt", None, {})
+                    jobs.edit_frame("jobA", "s1-1", "new prompt", {}, None)
                 with self.assertRaises(InputError):
                     jobs.continue_film("jobA", {})
                 with self.assertRaises(InputError):
@@ -12482,16 +12483,16 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
             for k in ("RUNNINGHUB_API_KEY", "APIMART_API_KEY", "COMFYUI_API_KEY", "GEMINI_API_KEY", "CUSTOM_API_KEY"):
                 self.assertNotIn(k, captured_env)
 
-            # 2. All three worker __main__ entrypoints refuse tampered output_dir / demo flip / symlinked request.json.
+            # 2. All three worker __main__ entrypoints refuse tampered output_dir (isolated from demo/kind),
+            #    and load_worker_request independently refuses demo mismatch, kind mismatch, request_path mismatch, and ../NUL paths.
+            from h3ref import control
+
             other_out = root / "jobs" / "victim-dir"
             (other_out / "inputs").mkdir(parents=True)
             worker_out = root / "jobs" / "worker-tamper"
             (worker_out / "inputs").mkdir(parents=True)
             tampered_path = worker_out / "inputs" / "request.json"
-            tampered_path.write_text(json.dumps({
-                "kind": "film", "demo": False, "frames": "shot", "operation": "assemble",
-                "output_dir": str(other_out), "film": _sample_film(root, shots=1), "lang": "en",
-            }), encoding="utf-8")
+            sample_film = _sample_film(root, shots=1)
             base_env = {
                 **os.environ,
                 "H3_WORKBENCH_WORKER": "1",
@@ -12500,13 +12501,49 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
                 "H3_WORKBENCH_KIND": "film",
                 "H3_WORKBENCH_DEMO": "1",
             }
+            # 2a. Only output_dir tampered (kind and demo match).
+            tampered_path.write_text(json.dumps({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "assemble",
+                "output_dir": str(other_out), "film": sample_film, "lang": "en",
+            }), encoding="utf-8")
             for mod in ("workbench.storyboard", "workbench.segments", "workbench.demo"):
                 proc = subprocess.run(
                     [sys.executable, "-m", mod, str(tampered_path)],
                     cwd=str(ROOT), env=base_env, capture_output=True, text=True, timeout=15,
                 )
-                self.assertNotEqual(proc.returncode, 0, f"{mod} must fail closed on tampered request.json")
-                self.assertIn("request.json", (proc.stderr + proc.stdout).lower())
+                self.assertNotEqual(proc.returncode, 0, f"{mod} must fail closed on tampered output_dir")
+                self.assertIn("output_dir", (proc.stderr + proc.stdout).lower())
+
+            # 2b. Only demo tampered (output_dir and kind match).
+            tampered_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(worker_out), "film": sample_film, "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_DEMO"):
+                control.load_worker_request(tampered_path, env=base_env)
+
+            # 2c. Only kind tampered (output_dir and demo match).
+            tampered_path.write_text(json.dumps({
+                "kind": "one", "demo": True, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(worker_out), "film": sample_film, "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_KIND"):
+                control.load_worker_request(tampered_path, env=base_env)
+
+            # 2d. request_path does not match H3_WORKBENCH_OUTPUT_DIR.
+            foreign_req = other_out / "inputs" / "request.json"
+            foreign_req.write_text(json.dumps({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(other_out), "film": sample_film, "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_OUTPUT_DIR"):
+                control.load_worker_request(foreign_req, env=base_env)
+
+            # 2e. Path traversal '..' and NUL byte rejected.
+            with self.assertRaisesRegex(ValueError, "Unsafe worker request.json path"):
+                control.load_worker_request(str(worker_out / "inputs" / ".." / "inputs" / "request.json"), env=base_env)
+            with self.assertRaisesRegex(ValueError, "Unsafe worker request.json path"):
+                control.load_worker_request(str(tampered_path) + "\x00bad", env=base_env)
 
             if os.name != "nt":
                 sym_dir = root / "jobs" / "worker-sym"
@@ -12613,6 +12650,638 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
 
             r_ref = client.get("/api/jobs/srvdemo1/frames/s1-1/references/0", headers=h)
             self.assertEqual(r_ref.status_code, 400, r_ref.get_data(as_text=True))
+
+
+class ShipPass3BlockingFixesRegressionsTest(unittest.TestCase):
+    """Red-first regressions for Pass 3 / Step 11 blocking and FIXABLE findings (#1-#6)."""
+
+    # Value: protects=Jobs.run() env injection/scrubbing of H3_WORKBENCH_OPERATION & H3_WORKBENCH_DRAIN_NO_ASSEMBLE, control.load_worker_request() pinning of drain_only/drain_no_assemble/operation, and storyboard/segments H3_DRAIN_ONLY=1 fallbacks; fails_when=tampered inputs/request.json escalates drain worker to paid run/assembly or switches operation from frames/assemble to pipeline/segment; why_new=Pass 2 only pinned output_dir/kind/demo and ignored drain_only/drain_no_assemble/operation; seam=none; no_claim=live cloud API calls
+    def test_worker_pins_drain_only_drain_no_assemble_and_operation_and_env_fallbacks(self):
+        import subprocess
+        from h3ref import control, film
+        from workbench import segments as seg_mod, storyboard as sb_mod
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            film_doc = _sample_film(root, shots=2)
+            out = root / "jobs" / "drain-pin"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir()
+            (out / "clips").mkdir()
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+
+            captured_envs = []
+
+            class _FakeProc:
+                pid = 999998
+                stdout = io.StringIO("")
+                def wait(self, timeout=None):
+                    return 0
+                def poll(self):
+                    return 0
+
+            def _capture_popen(argv, **kw):
+                captured_envs.append(dict(kw.get("env") or {}))
+                return _FakeProc()
+
+            # 1a. Jobs.run() injects H3_WORKBENCH_OPERATION, H3_DRAIN_ONLY, and H3_WORKBENCH_DRAIN_NO_ASSEMBLE on drain runs.
+            req_drain = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+                "drain_only": True, "drain_no_assemble": True,
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req_drain), encoding="utf-8")
+            rec_drain = {
+                "id": "drpin1", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "pipeline", "operation_id": "op-drpin1",
+            }
+            jobs.records["drpin1"] = rec_drain
+            jobs.save(rec_drain)
+            with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_capture_popen), \
+                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="paused"):
+                jobs.run(rec_drain, req_drain, {"PATH": os.environ.get("PATH", "")})
+
+            self.assertEqual(captured_envs[-1].get("H3_WORKBENCH_OPERATION"), "pipeline")
+            self.assertEqual(captured_envs[-1].get("H3_DRAIN_ONLY"), "1")
+            self.assertEqual(captured_envs[-1].get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE"), "1")
+
+            # 1b. Jobs.run() clears stale H3_DRAIN_ONLY / H3_WORKBENCH_DRAIN_NO_ASSEMBLE and overwrites H3_WORKBENCH_OPERATION on non-drain runs.
+            req_normal = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frames",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            rec_normal = {
+                "id": "drpin2", "kind": "film", "demo": False, "output_dir": str(out),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "queued", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-drpin2",
+            }
+            jobs.records["drpin2"] = rec_normal
+            jobs.save(rec_normal)
+            stale_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "H3_DRAIN_ONLY": "1",
+                "H3_WORKBENCH_DRAIN_NO_ASSEMBLE": "1",
+                "H3_WORKBENCH_OPERATION": "pipeline",
+            }
+            with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_capture_popen), \
+                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="succeeded"):
+                jobs.run(rec_normal, req_normal, stale_env)
+
+            self.assertEqual(len(captured_envs), 2)
+            self.assertEqual(captured_envs[-1].get("H3_WORKBENCH_OPERATION"), "frames")
+            self.assertNotIn("H3_DRAIN_ONLY", captured_envs[-1])
+            self.assertNotIn("H3_WORKBENCH_DRAIN_NO_ASSEMBLE", captured_envs[-1])
+
+            # 2. control.load_worker_request() fails closed on tampered drain_only, drain_no_assemble, and operation.
+            req_path = out / "inputs" / "request.json"
+            base_worker_env = {
+                "H3_WORKBENCH_OUTPUT_DIR": str(out),
+                "H3_WORKBENCH_KIND": "film",
+                "H3_WORKBENCH_DEMO": "0",
+            }
+            # 2a. H3_DRAIN_ONLY=1 refuses missing or False drain_only.
+            for bad_drain in ({}, {"drain_only": False}):
+                req_path.write_text(json.dumps({
+                    "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                    "output_dir": str(out), "film": film_doc, "lang": "en", **bad_drain,
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "H3_DRAIN_ONLY"):
+                    control.load_worker_request(req_path, env={**base_worker_env, "H3_DRAIN_ONLY": "1"})
+
+            # 2b. H3_WORKBENCH_DRAIN_NO_ASSEMBLE=1 refuses missing or False drain_no_assemble.
+            for bad_na in ({}, {"drain_no_assemble": False}):
+                req_path.write_text(json.dumps({
+                    "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                    "output_dir": str(out), "film": film_doc, "lang": "en", "drain_only": True, **bad_na,
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_DRAIN_NO_ASSEMBLE"):
+                    control.load_worker_request(
+                        req_path,
+                        env={**base_worker_env, "H3_DRAIN_ONLY": "1", "H3_WORKBENCH_DRAIN_NO_ASSEMBLE": "1"},
+                    )
+
+            # 2c. H3_WORKBENCH_OPERATION refuses tampered operation or deleted non-pipeline operation.
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_OPERATION"):
+                control.load_worker_request(req_path, env={**base_worker_env, "H3_WORKBENCH_OPERATION": "frames"})
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "H3_WORKBENCH_OPERATION"):
+                control.load_worker_request(req_path, env={**base_worker_env, "H3_WORKBENCH_OPERATION": "assemble"})
+
+            # 2d. Matching drain_only + drain_no_assemble + operation loads and pins cleanly.
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+                "drain_only": True, "drain_no_assemble": True,
+            }), encoding="utf-8")
+            loaded = control.load_worker_request(
+                req_path,
+                env={
+                    **base_worker_env,
+                    "H3_WORKBENCH_OPERATION": "pipeline",
+                    "H3_DRAIN_ONLY": "1",
+                    "H3_WORKBENCH_DRAIN_NO_ASSEMBLE": "1",
+                },
+            )
+            self.assertIs(loaded["drain_only"], True)
+            self.assertIs(loaded["drain_no_assemble"], True)
+            self.assertEqual(loaded["operation"], "pipeline")
+
+            # 2e. Subprocess storyboard worker refuses tampered drain_only=False under H3_DRAIN_ONLY=1.
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en", "drain_only": False,
+            }), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-m", "workbench.storyboard", str(req_path)],
+                cwd=str(ROOT),
+                env={
+                    **os.environ,
+                    **base_worker_env,
+                    "H3_WORKBENCH_WORKER": "1",
+                    "H3_WORKBENCH_OPERATION": "pipeline",
+                    "H3_DRAIN_ONLY": "1",
+                },
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("h3_drain_only", (proc.stderr + proc.stdout).lower())
+
+            # 3. Direct storyboard/segments fallback respect for H3_DRAIN_ONLY=1 even when request lacks drain_only.
+            # 3a. storyboard.regenerate() pauses without calling frames.draw.
+            rev = "a" * 32
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "prompt": "edited prompt", "revision": rev,
+                "previous": {}, "task": None, "applied": False,
+            }), encoding="utf-8")
+            req_frame_no_flag = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frame",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(sb_mod.frames, "draw", side_effect=AssertionError("must not draw under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    sb_mod.regenerate(req_frame_no_flag)
+
+            # 3b. storyboard.run() skips invalidate_segments and passes drain_only=True + no_assemble=True.
+            req_pipe_no_flag = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+                "redo": [1], "reset_applied": False,
+            }
+            seen_film_run = {}
+
+            def _fake_film_run(out_dir, film_path, mode, run_redo, **kw):
+                seen_film_run["run_redo"] = run_redo
+                seen_film_run.update(kw)
+
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1", "H3_WORKBENCH_DRAIN_NO_ASSEMBLE": "1"}, clear=False), \
+                 mock.patch.object(film, "invalidate_segments", side_effect=AssertionError("must not invalidate under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film, "run", side_effect=_fake_film_run):
+                sb_mod.run(req_pipe_no_flag)
+            self.assertIs(seen_film_run.get("drain_only"), True)
+            self.assertIs(seen_film_run.get("no_assemble"), True)
+            self.assertEqual(seen_film_run.get("run_redo"), [1])
+
+            # 3c. segments.assemble() pauses without calling media.join.
+            seg1_clip = out / "clips" / "seg1.mp4"
+            seg1_clip.write_bytes(b"FAKE_CLIP_BYTES")
+            req_asm_no_flag = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "assemble",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            asm_ver = seg_mod.assembly_status(req_asm_no_flag)["version"]
+            (out / "inputs" / "assembly-edit.json").write_text(json.dumps({
+                "version": asm_ver, "revision": "b" * 32, "applied": False, "generated": False,
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(seg_mod.media, "join", side_effect=AssertionError("must not join under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    seg_mod.assemble(req_asm_no_flag)
+
+            # 3d. segments.regenerate() pauses without calling film.gen_segment or rewrite.
+            seg_rev = "c" * 32
+            staged_dir = out / "inputs" / f"segment-{seg_rev}"
+            staged_dir.mkdir(parents=True)
+            (staged_dir / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            clip_ver = seg_mod.clip_version(seg1_clip, out)
+            (out / "inputs" / "segment-edit.json").write_text(json.dumps({
+                "number": 1, "revision": seg_rev, "version": clip_ver, "prompt": "new seg prompt",
+                "prompt_format": "source", "previous": {}, "applied": False,
+            }), encoding="utf-8")
+            req_seg_no_flag = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "segment",
+                "segment": 1, "segment_revision": seg_rev,
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film.rewrite, "rewrite", side_effect=AssertionError("must not rewrite under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film, "gen_segment", side_effect=AssertionError("must not gen_segment under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    seg_mod.regenerate(req_seg_no_flag)
+
+            # 3e. segments.rewrite_prompts() pauses without calling rewrite.
+            (out / "inputs" / "segment-edit.json").unlink(missing_ok=True)
+            rw_rev = "d" * 32
+            (out / "inputs" / "prompt-rewrite.json").write_text(json.dumps({
+                "revision": rw_rev, "mode": "batch", "applied": False, "completed": [],
+                "targets": [{"number": 1, "prompt": "rewrite me", "expected_revision": None, "expected_h3": ""}],
+            }), encoding="utf-8")
+            req_rw_no_flag = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "rewrite_prompts",
+                "segment_revision": rw_rev, "output_dir": str(out), "film": film_doc, "lang": "en",
+            }
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film.rewrite, "rewrite", side_effect=AssertionError("must not rewrite under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    seg_mod.rewrite_prompts(req_rw_no_flag)
+
+    # Value: protects=h3ref/film.py _run_locked/stage_frames/stage_generate/_generate_segment and h3ref.py film CLI against H3_DRAIN_ONLY=1 being ignored when drain_only param defaults to False; fails_when=H3_DRAIN_ONLY=1 silently runs invalidate_segments() or submits new paid frames/video tasks; why_new=prior drain tests passed drain_only=True explicitly and never tested env-only H3_DRAIN_ONLY=1 in film.py or h3ref.py film; seam=none; no_claim=live cloud API calls
+    def test_h3_drain_only_env_enforced_in_film_stages_generate_segment_and_cli(self):
+        import importlib.util
+        from PIL import Image
+        from h3ref import control, film
+
+        cli_spec = importlib.util.spec_from_file_location("h3ref_cli_drain_check", ROOT / "h3ref.py")
+        cli_mod = importlib.util.module_from_spec(cli_spec)
+        cli_spec.loader.exec_module(cli_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=2)
+            out = root / "film-drain-env"
+            (out / "frames").mkdir(parents=True)
+            (out / "clips").mkdir(parents=True)
+            film_path = root / "film.json"
+            film_path.write_text(json.dumps(script), encoding="utf-8")
+            loaded_film = film.load(film_path, check_images=True)
+            segs = film.plan(loaded_film["shots"])
+            pics = {s["idx"]: film.refs(loaded_film, s, "shot") for s in segs}
+
+            # 1. stage_frames() with default drain_only=False under H3_DRAIN_ONLY=1 must pause and never pay.
+            job_f = film.Job(out)
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film.frames, "describe_composition", side_effect=AssertionError("must not plan under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film.frames, "draw", side_effect=AssertionError("must not draw under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    film.stage_frames(job_f, loaded_film, segs, pics)
+
+            # 2. _generate_segment() directly under H3_DRAIN_ONLY=1 with no task must pause before upload/submit.
+            for p in pics[0]:
+                if p["kind"] == "frame":
+                    Image.new("RGB", (64, 64), "#224466").save(out / "frames" / f"s1-{p['shot'] + 1}.png")
+            job_g = film.Job(out)
+            job_g.put("segs", "0", h3="subject_definitions:\n<Subject 1> from <Picture 1>")
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film.rh, "upload", side_effect=AssertionError("must not upload under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film.rh, "submit", side_effect=AssertionError("must not submit under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film.comfy, "upload_many", side_effect=AssertionError("must not upload under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film.comfy, "submit_with_retry", side_effect=AssertionError("must not submit under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    film._generate_segment(job_g, loaded_film, segs[0], pics[0])
+
+            # 3. stage_generate() with default drain_only=False under H3_DRAIN_ONLY=1 must pause and never submit.
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film, "gen_segment", side_effect=AssertionError("must not submit unsubmitted seg under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    film.stage_generate(job_g, loaded_film, segs, pics, "shot")
+
+            # 4. film.run(..., redo=[1]) with default drain_only=False under H3_DRAIN_ONLY=1 must NOT invalidate_segments()
+            #    and must pause without calling stage_prompts or assembling.
+            seg1_clip = out / "clips" / "seg1.mp4"
+            seg1_clip.write_bytes(b"PAID_CLIP_KEEP")
+            job_r = film.Job(out)
+            job_r.put("segs", "0", task="paid-task-1", file=str(seg1_clip), cny=1.25)
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(film, "invalidate_segments", side_effect=AssertionError("must not invalidate under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film, "stage_prompts", side_effect=AssertionError("must not rewrite prompts under H3_DRAIN_ONLY")), \
+                 mock.patch.object(film.media, "join", side_effect=AssertionError("must not assemble under H3_DRAIN_ONLY")):
+                with self.assertRaises(control.JobPaused):
+                    film.run(out, film_path, "shot", redo=[1])
+            saved_st = json.loads((out / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_st["segs"]["0"]["task"], "paid-task-1")
+            self.assertEqual(saved_st["segs"]["0"]["cny"], 1.25)
+
+            # 5. h3ref.py film CLI forwards drain_only=True when H3_DRAIN_ONLY=1.
+            seen_cli = {}
+
+            def _fake_cli_film_run(*args, **kwargs):
+                seen_cli["args"] = args
+                seen_cli["kwargs"] = kwargs
+                raise control.JobPaused(control_path=out / "inputs" / "control.json")
+
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}, clear=False), \
+                 mock.patch.object(sys, "argv", ["h3ref.py", "film", str(out), "--film", str(film_path)]), \
+                 mock.patch.object(cli_mod.film, "run", side_effect=_fake_cli_film_run):
+                with self.assertRaises(SystemExit) as exit_ctx:
+                    cli_mod.main()
+            self.assertEqual(exit_ctx.exception.code, control.EXIT_CODE_PAUSED)
+            self.assertIs(seen_cli["kwargs"].get("drain_only"), True)
+
+    # Value: protects=workbench/jobs.py _validate_and_pin_request() operation validation + kind=='one' guards at resume() and workbench/server.py in-lock record copy on reference endpoints; fails_when=tampered operation on kind=='one' bypasses validate() or 500s on review=None, tampered operation on kind=='film' mutates record['operation'] or flips can_continue, or server.py reads live mutating record outside jobs.lock; why_new=Pass 1/2 only pinned output_dir/kind/demo and left operation unpinned and server.py reference endpoints copying live record refs; seam=none; no_claim=compromise of .workbench/jobs/<id>.json itself
+    def test_server_validate_and_pin_operation_kind_one_guards_and_record_copy(self):
+        from PIL import Image
+        from workbench import jobs as jobs_mod
+        from workbench.i18n import InputError
+        from workbench.server import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text("", encoding="utf-8")
+            storage = root / ".workbench"
+            app = create_app(storage, env_file)
+            jobs = app.extensions["jobs"]
+            self.addCleanup(jobs.close)
+            client = app.test_client()
+            h = {"X-Workbench": "1"}
+
+            # 1. kind='one' with tampered operation='frame' or 'assemble': must fail closed (400, never 200 or 500 TypeError).
+            for bad_op in ("frame", "assemble", "segment", "rewrite_prompts"):
+                out_one = root / "jobs" / f"one-{bad_op}"
+                (out_one / "inputs").mkdir(parents=True)
+                (out_one / "state.json").write_text("{}", encoding="utf-8")
+                (out_one / "inputs" / "request.json").write_text(json.dumps({
+                    "kind": "one", "demo": False, "operation": bad_op, "output_dir": str(out_one),
+                    "prompt": "hello", "seconds": 5, "aspect": "9:16", "images": [],
+                }), encoding="utf-8")
+                jid = f"one_{bad_op}"
+                rec_one = {
+                    "id": jid, "kind": "one", "demo": False, "output_dir": str(out_one),
+                    "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                    "lang": "en", "operation": "pipeline", "operation_id": f"op-{jid}",
+                    "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+                }
+                jobs.records[jid] = rec_one
+                jobs.save(rec_one)
+
+                snap = jobs.snapshot(jid, include_logs=False)
+                self.assertTrue(snap["state_unreadable"], f"kind=one operation={bad_op} must be unreadable")
+                self.assertFalse(snap["can_resume_video"])
+                with mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch tampered kind=one")):
+                    resp = client.post(f"/api/jobs/{jid}/resume", json={}, headers=h)
+                self.assertEqual(resp.status_code, 400, f"kind=one operation={bad_op}: {resp.get_data(as_text=True)}")
+                self.assertEqual(jobs.records[jid]["operation"], "pipeline")
+                with self.assertRaises(InputError):
+                    jobs.restart(rec_one, {"kind": "one", "demo": False, "operation": bad_op, "output_dir": str(out_one)}, {})
+
+            # 2. kind='film' with tampered operation mismatches record['operation'] -> fails closed in _snapshot, resume, and refs,
+            #    while /prefill allows valid film ops (check_operation=False) and rejects unknown ops.
+            film_doc = _sample_film(root, shots=2)
+            out_f = root / "jobs" / "film-op-tamper"
+            (out_f / "inputs").mkdir(parents=True)
+            (out_f / "frames").mkdir()
+            (out_f / "clips").mkdir()
+            for key in ("s1-1", "s1-2"):
+                Image.new("RGB", (64, 64), "#224466").save(out_f / "frames" / f"{key}.png")
+            (out_f / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out_f / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": None, "dirty_segments": []}), encoding="utf-8")
+            (out_f / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            # Tamper request.json from frames -> pipeline while record['operation']=='frames'.
+            (out_f / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out_f), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            rec_f = {
+                "id": "filmop1", "kind": "film", "demo": False, "output_dir": str(out_f),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": None,
+                "lang": "en", "operation": "frames", "operation_id": "op-filmop1",
+                "has_unsettled_tasks": False, "state_unreadable": False, "state_seeded": True,
+            }
+            jobs.records["filmop1"] = rec_f
+            jobs.save(rec_f)
+
+            snap_f = jobs.snapshot("filmop1", include_logs=False)
+            self.assertTrue(snap_f["state_unreadable"])
+            self.assertFalse(snap_f["can_continue"])
+            self.assertFalse(snap_f["can_resume_video"])
+            with mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch mismatched op")):
+                r_res = client.post("/api/jobs/filmop1/resume", json={}, headers=h)
+            self.assertEqual(r_res.status_code, 400, r_res.get_data(as_text=True))
+            self.assertEqual(jobs.records["filmop1"]["operation"], "frames")
+            self.assertEqual(client.get("/api/jobs/filmop1/characters/0", headers=h).status_code, 400)
+            self.assertEqual(client.get("/api/jobs/filmop1/frames/s1-1/references/0", headers=h).status_code, 400)
+            # /prefill uses check_operation=False so valid film operation still prefills, while bogus operation fails 400.
+            self.assertEqual(client.get("/api/jobs/filmop1/prefill", headers=h).status_code, 200)
+            (out_f / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "bogus_op",
+                "output_dir": str(out_f), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            self.assertEqual(client.get("/api/jobs/filmop1/prefill", headers=h).status_code, 400)
+
+            # 3. Compatible state: record['operation']=='frame' with drain_only=True + _restore_operation='frame'
+            #    is accepted and pinned back to 'frame' (cannot escalate to 'pipeline').
+            rec_restore = dict(rec_f, operation="frame")
+            pinned_rst, bad_rst = jobs_mod._validate_and_pin_request({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out_f), "film": film_doc, "lang": "en",
+            }, rec_restore)
+            self.assertFalse(bad_rst)
+            self.assertIsNotNone(pinned_rst)
+            self.assertEqual(pinned_rst["operation"], "frame")
+
+            # 4. server.py /characters/<index> and /frames/<key>/references/<index> must pass a dict copy of record,
+            #    not the live self.records[id] object, to _validate_and_pin_request outside jobs.lock.
+            (out_f / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frames",
+                "output_dir": str(out_f), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            orig_validate = jobs_mod._validate_and_pin_request
+            seen_is_live = []
+
+            def _spy_validate(req, rec, **kw):
+                seen_is_live.append(rec is jobs.records["filmop1"])
+                return orig_validate(req, rec, **kw)
+
+            with mock.patch.object(jobs_mod, "_validate_and_pin_request", side_effect=_spy_validate):
+                r_c = client.get("/api/jobs/filmop1/characters/0", headers=h)
+                r_r = client.get("/api/jobs/filmop1/frames/s1-1/references/0", headers=h)
+            try:
+                self.assertEqual(r_c.status_code, 200)
+                self.assertEqual(r_r.status_code, 200)
+            finally:
+                r_c.close()
+                r_r.close()
+            self.assertEqual(seen_is_live, [False, False], "server.py must copy record inside jobs.lock")
+
+    # Value: protects=Jobs.snapshot()/_snapshot() passing _held_lock_dir into _record_owns_live_process() so holding worker.lock during continue_film/edit_frame/start_video_operation/resume does not self-deadlock convergence of interrupted+stop_requested jobs; fails_when=POSIX self-flock causes BlockingIOError inside _snapshot(), refusing to settle interrupted+stop_requested to stopped and returning HTTP 400 on /continue; why_new=prior interrupted+stop_requested tests mocked _record_owns_live_process or called snapshot() before holding worker.lock; seam=none; no_claim=Windows (POSIX flock self-lock semantics)
+    @unittest.skipIf(os.name == "nt", "POSIX flock self-lock test")
+    def test_posix_self_lock_does_not_block_interrupted_stop_requested_continue_and_ops(self):
+        from PIL import Image
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            film_doc = _sample_film(root, shots=2)
+
+            def _seed_interrupted_stop_film(jid: str, *, operation: str = "frames", confirmed: bool = False):
+                out = root / "jobs" / jid
+                (out / "inputs").mkdir(parents=True)
+                (out / "frames").mkdir()
+                (out / "clips").mkdir()
+                for key in ("s1-1", "s1-2"):
+                    Image.new("RGB", (64, 64), "#224466").save(out / "frames" / f"{key}.png")
+                (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+                (out / "inputs" / "demo-film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+                (out / "inputs" / "worker.lock").write_bytes(b"")
+                req = {
+                    "kind": "film", "demo": True, "frames": "shot", "operation": operation,
+                    "output_dir": str(out), "film": film_doc, "lang": "en",
+                }
+                (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+                (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+                if confirmed:
+                    (out / "clips" / "seg1.mp4").write_bytes(b"DEMO_SEG1")
+                rec = {
+                    "id": jid, "kind": "film", "demo": True, "output_dir": str(out),
+                    "created_at": "2026-12-02T00:00:00+0000", "status": "interrupted", "error": "interrupted",
+                    "lang": "en", "operation": operation, "operation_id": f"op-{jid}",
+                    "stop_requested": True,
+                }
+                jobs.records[jid] = rec
+                jobs.save(rec)
+                # Compute review version without converging status by reading review_status directly.
+                from workbench.storyboard import review_status, view
+                sb = view(req, [], True, jid)
+                rev_ver = review_status(req, sb)["version"]
+                (out / "inputs" / "review.json").write_text(
+                    json.dumps({"confirmed_version": rev_ver if confirmed else None, "dirty_segments": []}),
+                    encoding="utf-8",
+                )
+                return out, rev_ver
+
+            # 1. continue_film() on interrupted+stop_requested must converge to stopped and succeed (not HTTP 400).
+            _, rev_ver = _seed_interrupted_stop_film("cont_selflock", operation="frames", confirmed=False)
+            with mock.patch.object(jobs, "launch") as m_launch:
+                res = jobs.continue_film("cont_selflock", {}, confirmation={"approved": True, "review_version": rev_ver})
+            self.assertEqual(res["status"], "queued")
+            self.assertEqual(jobs.records["cont_selflock"]["operation"], "pipeline")
+            self.assertEqual(m_launch.call_count, 1)
+            jobs.records["cont_selflock"]["status"] = "succeeded"
+
+            # 2. edit_frame() on interrupted+stop_requested with frames ready converges cleanly.
+            _seed_interrupted_stop_film("ef_selflock", operation="pipeline", confirmed=True)
+            with mock.patch.object(jobs, "launch") as m_launch_ef:
+                res_ef = jobs.edit_frame("ef_selflock", "s1-1", "updated prompt", {}, None)
+            self.assertEqual(res_ef["status"], "queued")
+            self.assertEqual(jobs.records["ef_selflock"]["operation"], "frame")
+            self.assertEqual(m_launch_ef.call_count, 1)
+            jobs.records["ef_selflock"]["status"] = "succeeded"
+
+            # 3. start_video_operation('assemble') on interrupted+stop_requested converges cleanly.
+            out_vo, _ = _seed_interrupted_stop_film("vo_selflock", operation="pipeline", confirmed=True)
+            from workbench import segments as seg_mod
+            asm_ver = seg_mod.assembly_status({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out_vo), "film": film_doc, "lang": "en",
+            })["version"]
+            with mock.patch.object(jobs, "launch") as m_launch_vo:
+                res_vo = jobs.start_video_operation("vo_selflock", "assemble", {}, version=asm_ver)
+            self.assertEqual(res_vo["status"], "queued")
+            self.assertEqual(jobs.records["vo_selflock"]["operation"], "assemble")
+            self.assertEqual(m_launch_vo.call_count, 1)
+            jobs.records["vo_selflock"]["status"] = "succeeded"
+
+            # 4. resume() on interrupted+stop_requested converges stop_requested before relaunch.
+            _seed_interrupted_stop_film("res_selflock", operation="frames", confirmed=False)
+            with mock.patch.object(jobs, "launch") as m_launch_res:
+                res_r = jobs.resume("res_selflock", {})
+            self.assertEqual(res_r["status"], "queued")
+            self.assertNotIn("stop_requested", jobs.records["res_selflock"])
+            self.assertEqual(m_launch_res.call_count, 1)
+
+    # Value: protects=Jobs.create() and Jobs.restart() against leaking phantom in-memory status='queued' records when self.save(record) raises OSError; fails_when=self.save() OSError leaves self.records stuck in 'queued' with no worker thread, wedging available()/delete()/stop() permanently; why_new=prior tests never failed self.save() during create() or restart(); seam=none; no_claim=filesystem-level durability beyond atomic write_json
+    def test_create_and_restart_rollback_in_memory_queued_state_on_save_failure(self):
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            # 1. Jobs.create() failure in self.save() must leave self.records empty and jobs.available() unblocked.
+            payload = {
+                "kind": "one", "demo": True, "prompt": "hello", "seconds": 5,
+                "aspect": "9:16", "images": [], "output_dir": str(root / "jobs" / "create-fail"),
+            }
+            with mock.patch.object(jobs, "save", side_effect=OSError("read-only storage")), \
+                 mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch when save fails")):
+                with self.assertRaises(OSError):
+                    jobs.create(payload, {}, lang="en")
+            self.assertEqual(jobs.records, {})
+            jobs.available()  # Must not raise busy!
+
+            # 2. Jobs.restart() failure in self.save() must keep original settled record intact in memory.
+            out_r = root / "jobs" / "restart-fail"
+            (out_r / "inputs").mkdir(parents=True)
+            (out_r / "state.json").write_text("{}", encoding="utf-8")
+            req_r = {
+                "kind": "one", "demo": True, "operation": "pipeline",
+                "output_dir": str(out_r), "prompt": "hi", "seconds": 5, "aspect": "9:16", "images": [], "lang": "en",
+            }
+            (out_r / "inputs" / "request.json").write_text(json.dumps(req_r), encoding="utf-8")
+            orig_rec = {
+                "id": "rstfail1", "kind": "one", "demo": True, "output_dir": str(out_r),
+                "created_at": "2026-12-02T00:00:00+0000", "status": "paused", "error": "prev err",
+                "lang": "en", "operation": "pipeline", "operation_id": "op-orig",
+                "has_unsettled_tasks": True, "state_unreadable": False, "cleanup_failed": True,
+                "stop_requested": True,
+            }
+            jobs.records["rstfail1"] = dict(orig_rec)
+            jobs.save(jobs.records["rstfail1"])
+
+            with mock.patch.object(jobs, "save", side_effect=OSError("disk full")), \
+                 mock.patch.object(jobs, "launch", side_effect=AssertionError("must not launch when save fails")):
+                with self.assertRaises(OSError):
+                    jobs.restart(jobs.records["rstfail1"], dict(req_r), {})
+
+            self.assertEqual(jobs.records["rstfail1"], orig_rec)
+            # Must not wedge available() or delete(force=True, acknowledge_unsettled=True) once cleanup_failed is cleared.
+            jobs.records["rstfail1"].pop("cleanup_failed", None)
+            jobs.records["rstfail1"].pop("stop_requested", None)
+            jobs.available()
+            deleted = jobs.delete("rstfail1", force=True, acknowledge_unsettled=True)
+            self.assertTrue(deleted["deleted"])
+
+    # Value: protects=Jobs._persist_settled_summary_fields() failing closed with state_unreadable=True on unexpected exception; fails_when=except Exception: pass leaves stale state_unreadable=False after cleanup_failed is cleared; why_new=prior tests never raised an exception inside _compute_disk_summary during _persist_settled_summary_fields; seam=none; no_claim=none
+    def test_persist_settled_summary_fields_fails_closed_on_exception(self):
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+
+            rec = {
+                "id": "sumfail1", "kind": "film", "demo": False, "output_dir": str(root / "jobs" / "sumfail1"),
+                "status": "stopped", "operation": "pipeline", "state_unreadable": False, "has_unsettled_tasks": False,
+            }
+            with mock.patch.object(jobs, "_compute_disk_summary", side_effect=RuntimeError("disk summary boom")):
+                jobs._persist_settled_summary_fields(rec, require_state_file=True)
+            self.assertTrue(rec["state_unreadable"])
 
 
 if __name__ == "__main__":

@@ -392,6 +392,9 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             "applied": False, "error": "failed",
         })
         self.jobs.records["term-rw-job"].update(status="failed", operation="segment")
+        req_t = json.loads((out_t / "inputs/request.json").read_text(encoding="utf-8"))
+        req_t["operation"] = "segment"
+        write_json(out_t / "inputs/request.json", req_t)
 
         with patch.object(self.jobs, "launch"):
             r_batch = self.client.post("/api/jobs/term-rw-job/segments/rewrite", json={"scope": "all"}, headers=self.headers)

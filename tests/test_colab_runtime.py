@@ -1586,6 +1586,46 @@ class ColabRuntimeTest(unittest.TestCase):
             )
             self.assertEqual(st["managed_nodes"][0]["logs"], st["logs"])
 
+    # Value: protects=ColabRuntimeManager.stop() status payload schema parity with status() for log_alert_seq and log_alert_counts across both standalone and multi-node stop branches; fails_when=stop() omits log_alert_seq or log_alert_counts from top-level status or managed_nodes entries; why_new=prior alert counter tests only inspected status(), never stop() responses; seam=none; no_claim=real colab CLI process execution
+    def test_stop_status_payload_includes_log_alert_seq_and_counts_in_both_branches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            mgr._append_log("WARNING: primary disk warning", slot="primary")
+            mgr._append_log("RuntimeError: primary boom", slot="primary")
+            mgr._append_log("WARNING: secondary warning", slot="secondary")
+
+            # 1. Standalone primary stop branch (no remaining URLs / no secondary node).
+            env_single = {"COMFYUI_URL": "https://pri-only.trycloudflare.com", "COLAB_BIN": "/usr/bin/colab"}
+            with patch.object(colab_runtime, "find_colab_bin", return_value="/usr/bin/colab"), \
+                 patch.object(mgr, "_run_cmd_for_slot", return_value=(0, "stopped")):
+                res_single = mgr.stop(environ=env_single, slot="primary", force=True)
+            st_single = res_single["status"]
+            self.assertEqual(st_single.get("log_alert_seq"), 2)
+            self.assertEqual(st_single.get("log_alert_counts"), {"warn": 1, "error": 1})
+            pri_single = next(n for n in st_single["managed_nodes"] if n["slot"] == "primary")
+            sec_single = next(n for n in st_single["managed_nodes"] if n["slot"] == "secondary")
+            self.assertEqual(pri_single.get("log_alert_seq"), 2)
+            self.assertEqual(pri_single.get("log_alert_counts"), {"warn": 1, "error": 1})
+            self.assertEqual(sec_single.get("log_alert_seq"), 1)
+            self.assertEqual(sec_single.get("log_alert_counts"), {"warn": 1, "error": 0})
+
+            # 2. Multi-node primary stop branch (other remaining URL present).
+            env_multi = {
+                "COMFYUI_URL": "https://pri-node.trycloudflare.com,https://other-node.trycloudflare.com",
+                "COLAB_BIN": "/usr/bin/colab",
+            }
+            with patch.object(colab_runtime, "find_colab_bin", return_value="/usr/bin/colab"), \
+                 patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+                 patch.object(mgr, "_query_sessions", return_value={"named": [], "orphans": [], "ok": True, "auth_required": False}), \
+                 patch.object(mgr, "_run_cmd_for_slot", return_value=(0, "stopped")):
+                res_multi = mgr.stop(environ=env_multi, slot="primary", force=True)
+            st_multi = res_multi["status"]
+            self.assertEqual(st_multi.get("log_alert_seq"), 2)
+            self.assertEqual(st_multi.get("log_alert_counts"), {"warn": 1, "error": 1})
+            pri_multi = next(n for n in st_multi["managed_nodes"] if n["slot"] == "primary")
+            self.assertEqual(pri_multi.get("log_alert_seq"), 2)
+            self.assertEqual(pri_multi.get("log_alert_counts"), {"warn": 1, "error": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
