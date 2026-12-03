@@ -13492,7 +13492,9 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             jobs1 = Jobs(ROOT, storage1)
             try:
                 with patch.object(jobs1, "save", side_effect=OSError("ro fs")):
-                    jobs1._restore_drain_operation_if_needed(out1, jobs1.find("j1"), dict(drain_req))
+                    jobs1._finalize_run_locked(
+                        "j1", jobs1.find("j1"), dict(drain_req), jobs_mod.RunState("op-drain-1"), None, False
+                    )
                 disk_req1 = json.loads((out1 / "inputs" / "request.json").read_text(encoding="utf-8"))
                 self.assertEqual(disk_req1["operation"], "pipeline")
                 self.assertEqual(disk_req1.get("_restore_operation"), "frame")
@@ -13511,7 +13513,9 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
                     return real_write_json(path, value)
 
                 with patch.object(jobs_mod, "write_json", side_effect=fail_req_write):
-                    jobs1b._restore_drain_operation_if_needed(out1, jobs1b.find("j1"), dict(drain_req))
+                    jobs1b._finalize_run_locked(
+                        "j1", jobs1b.find("j1"), dict(drain_req), jobs_mod.RunState("op-drain-2"), None, False
+                    )
                 disk_rec1b = json.loads((storage1 / "jobs" / "j1.json").read_text(encoding="utf-8"))
                 self.assertEqual(disk_rec1b["operation"], "frame")
             finally:
