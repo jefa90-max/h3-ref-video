@@ -13615,5 +13615,241 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
         self.assertEqual(tracker.counts, {"warn": 1, "error": 1})
 
 
+class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
+    def test_restart_rejects_symlinked_output_dir_review_and_state_and_unlinks_new_request_on_save_error(self):
+        """Pass 2 security#1 + testing#2: Jobs.restart() fails closed on symlinked output_dir/review.json/state.json and unlinks newly created request.json on save error."""
+        from unittest.mock import patch
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / ".workbench"
+            (storage / "jobs").mkdir(parents=True)
+            film_doc = _sample_film(root, shots=1)
+
+            # 1. Symlinked output_dir pointing to external dir with regular inputs/ -> must raise OSError without modifying external files.
+            victim = root / "victim"
+            (victim / "inputs").mkdir(parents=True)
+            (victim / "inputs" / "request.json").write_text(json.dumps({"secret": "untouched"}), encoding="utf-8")
+            (victim / "inputs" / "review.json").write_text(json.dumps({"secret_review": True}), encoding="utf-8")
+            out_link = root / "out_link"
+            os.symlink(victim, out_link)
+            (storage / "jobs" / "sym-restart.json").write_text(json.dumps({
+                "id": "sym-restart", "kind": "film", "status": "paused",
+                "output_dir": str(out_link), "demo": True, "operation": "frames",
+                "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            jobs = Jobs(ROOT, storage)
+            try:
+                req = {
+                    "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                    "output_dir": str(out_link), "film": film_doc, "lang": "en",
+                }
+                with patch.object(jobs, "launch"):
+                    with self.assertRaises(OSError):
+                        jobs.restart(jobs.find("sym-restart"), req, {})
+                self.assertEqual(
+                    json.loads((victim / "inputs" / "request.json").read_text(encoding="utf-8")),
+                    {"secret": "untouched"},
+                )
+                self.assertEqual(
+                    json.loads((victim / "inputs" / "review.json").read_text(encoding="utf-8")),
+                    {"secret_review": True},
+                )
+            finally:
+                jobs.close()
+
+            # 2. Missing prior request.json + self.save(candidate) OSError -> newly written request.json is unlinked on rollback.
+            out_new = root / "jobs" / "no-prior-req"
+            (out_new / "inputs").mkdir(parents=True)
+            (out_new / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (storage / "jobs" / "no-prior-req.json").write_text(json.dumps({
+                "id": "no-prior-req", "kind": "film", "status": "paused",
+                "output_dir": str(out_new), "demo": True, "operation": "frames",
+                "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            jobs2 = Jobs(ROOT, storage)
+            try:
+                req2 = {
+                    "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                    "output_dir": str(out_new), "film": film_doc, "lang": "en",
+                }
+                with patch.object(jobs2, "save", side_effect=OSError("disk full")), patch.object(jobs2, "launch"):
+                    with self.assertRaises(OSError):
+                        jobs2.restart(jobs2.find("no-prior-req"), req2, {})
+                self.assertFalse((out_new / "inputs" / "request.json").exists())
+            finally:
+                jobs2.close()
+
+    def test_prepare_downgrade_retry_heals_interrupted_and_failed_split_restore_operation(self):
+        """Pass 2 red-team#1: prepare_downgrade retry finishes request.json restoration after first write failure and heals settled records with leftover _restore_operation."""
+        from unittest.mock import patch
+        import scripts.prepare_downgrade as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            film_doc = _sample_film(root, shots=1)
+
+            # 1. Partial failure during Run 1 (job record written -> interrupted/frame; request.json write raises OSError).
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "pd-retry"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req_path = out / "inputs" / "request.json"
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "drain_no_assemble": True, "_restore_operation": "frame",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            rec_path = storage / "jobs" / "j-retry.json"
+            rec_path.write_text(json.dumps({
+                "id": "j-retry", "kind": "film", "status": "paused", "output_dir": str(out),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            orig_write = pd.write_json
+
+            def fail_req_once(path, value):
+                if Path(path).name == "request.json":
+                    raise OSError("ENOSPC on request.json")
+                return orig_write(path, value)
+
+            with patch.object(pd, "write_json", side_effect=fail_req_once):
+                with self.assertRaises(OSError):
+                    pd.prepare_downgrade(storage, dry_run=False)
+            # Disk now has status='interrupted', operation='frame', but request.json still has _restore_operation='frame'.
+            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["status"], "interrupted")
+            self.assertEqual(json.loads(req_path.read_text(encoding="utf-8")).get("_restore_operation"), "frame")
+
+            # Run 2 (retry): must find the interrupted job, acquire lock, finish restoring request.json, and preserve status='interrupted'.
+            count, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
+            self.assertEqual((count, ids, blockers), (1, ["j-retry"], []))
+            healed_req = json.loads(req_path.read_text(encoding="utf-8"))
+            self.assertEqual(healed_req["operation"], "frame")
+            self.assertNotIn("_restore_operation", healed_req)
+            self.assertNotIn("drain_only", healed_req)
+            self.assertNotIn("drain_no_assemble", healed_req)
+            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["status"], "interrupted")
+
+            # Run 3 (idempotent): nothing left to convert.
+            self.assertEqual(pd.prepare_downgrade(storage, dry_run=False), (0, [], []))
+
+            # 2. Failed job left in split state by _restore_drain_operation_if_needed swallowing OSError: preserves status='failed' and restores request.json.
+            storage2 = root / "wb2"
+            (storage2 / "jobs").mkdir(parents=True)
+            out2 = root / "jobs" / "pd-failed"
+            (out2 / "inputs").mkdir(parents=True)
+            (out2 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out2 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out2 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req2 = out2 / "inputs" / "request.json"
+            req2.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out2), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            rec2 = storage2 / "jobs" / "j-failed.json"
+            rec2.write_text(json.dumps({
+                "id": "j-failed", "kind": "film", "status": "failed", "output_dir": str(out2),
+                "demo": False, "operation": "frame", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            c2, ids2, blk2 = pd.prepare_downgrade(storage2, dry_run=False)
+            self.assertEqual((c2, ids2, blk2), (1, ["j-failed"], []))
+            self.assertEqual(json.loads(rec2.read_text(encoding="utf-8"))["status"], "failed")
+            self.assertEqual(json.loads(req2.read_text(encoding="utf-8"))["operation"], "frame")
+            self.assertNotIn("_restore_operation", json.loads(req2.read_text(encoding="utf-8")))
+
+    def test_frame_failure_downgrade_crash_recovers_on_reload_and_symlink_request_fails_before_save(self):
+        """Pass 2 red-team#2 + testing#2: crash between record save (frames) and request.json write (pipeline) recovers cleanly when state.json has frame_failures, stays rejected without frame_failures, and symlinked request.json raises before save."""
+        from unittest.mock import patch
+        from workbench import jobs as jobs_mod
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            film_doc = _sample_film(root, shots=1)
+
+            # 1. Simulate hard crash between self.save(candidate[operation='frames']) and write_json(request.json[operation='frames']).
+            storage = root / "wb-crash"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "ff-crash"
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}, "frame_failures": ["s1-1"]}), encoding="utf-8")
+            req_path = out / "inputs" / "request.json"
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "j-crash.json").write_text(json.dumps({
+                "id": "j-crash", "kind": "film", "status": "running", "output_dir": str(out),
+                "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            # First verify read-only tolerance (even if heal write raises OSError, snapshot stays readable and pins 'frames').
+            real_wj = jobs_mod.write_json
+            with patch.object(jobs_mod, "write_json", side_effect=OSError("ro fs")):
+                jobs_ro = Jobs(ROOT, storage)
+                try:
+                    snap_ro = jobs_ro.snapshot("j-crash", include_logs=False)
+                    self.assertFalse(snap_ro.get("state_unreadable"))
+                    loaded_ro, bad_ro = jobs_mod._load_validated_request(out, jobs_ro.find("j-crash"))
+                    self.assertFalse(bad_ro)
+                    self.assertEqual(loaded_ro["operation"], "frames")
+                finally:
+                    jobs_ro.close()
+
+            # Now normal reload heals request.json on disk to operation='frames'.
+            jobs_rw = Jobs(ROOT, storage)
+            try:
+                snap_rw = jobs_rw.snapshot("j-crash", include_logs=False)
+                self.assertFalse(snap_rw.get("state_unreadable"))
+                self.assertEqual(json.loads(req_path.read_text(encoding="utf-8"))["operation"], "frames")
+            finally:
+                jobs_rw.close()
+
+            # 2. Negative security check: without frame_failures in state.json, rec_op='frames' vs req_op='pipeline' is STILL rejected.
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            _, bad_tamper = jobs_mod._load_validated_request(out, {"kind": "film", "demo": False, "operation": "frames", "output_dir": str(out)})
+            self.assertTrue(bad_tamper)
+
+            # 3. Symlinked inputs/request.json during _sync_completed_outputs_on_zero_exit raises OSError BEFORE self.save mutates record.
+            storage_sym = root / "wb-sym"
+            (storage_sym / "jobs").mkdir(parents=True)
+            out_sym = root / "jobs" / "ff-sym"
+            (out_sym / "inputs").mkdir(parents=True)
+            (out_sym / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out_sym / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
+            (out_sym / "state.json").write_text(json.dumps({"frames": {}, "segs": {}, "frame_failures": ["s1-1"]}), encoding="utf-8")
+            outside = root / "outside-req.json"
+            outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
+            os.symlink(outside, out_sym / "inputs" / "request.json")
+            rec_sym_path = storage_sym / "jobs" / "j-sym.json"
+            rec_sym_path.write_text(json.dumps({
+                "id": "j-sym", "kind": "film", "status": "failed", "output_dir": str(out_sym),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            jobs_sym = Jobs(ROOT, storage_sym)
+            try:
+                pipe_req = {
+                    "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                    "output_dir": str(out_sym), "film": film_doc, "lang": "en",
+                }
+                with self.assertRaises(OSError):
+                    jobs_sym._sync_completed_outputs_on_zero_exit(pipe_req, jobs_sym.find("j-sym"), "en", best_effort=False)
+                self.assertEqual(json.loads(rec_sym_path.read_text(encoding="utf-8"))["operation"], "pipeline")
+                self.assertEqual(json.loads(outside.read_text(encoding="utf-8")), {"keep": True})
+            finally:
+                jobs_sym.close()
+
+
 if __name__ == "__main__":
     unittest.main()
