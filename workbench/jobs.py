@@ -761,6 +761,59 @@ def _safe_read_state_json_dict(path: Path) -> tuple[dict | None, bool]:
     return control.safe_read_state_json(path, require_dict=True)
 
 
+def _normalize_record_path(value: str) -> str:
+    return os.path.normcase(os.path.normpath(os.fspath(control._normalize_platform_root_alias(Path(value)))))
+
+
+def _validate_and_pin_request(request: dict | None, record: dict) -> tuple[dict | None, bool]:
+    """Validate inputs/request.json identity fields against authoritative record and pin them.
+
+    Returns (pinned_dict_or_None, invalid_flag). When request is None, returns (None, False).
+    """
+    if request is None:
+        return None, False
+    if not isinstance(request, dict):
+        return None, True
+    rec_out = record.get("output_dir")
+    rec_kind = record.get("kind")
+    if not isinstance(rec_out, str) or not rec_out.strip() or not isinstance(rec_kind, str) or not rec_kind:
+        return None, True
+    if "output_dir" in request:
+        req_out = request.get("output_dir")
+        if not isinstance(req_out, str) or not req_out.strip() or "\x00" in req_out or ".." in Path(req_out).parts:
+            return None, True
+        try:
+            if _normalize_record_path(req_out) != _normalize_record_path(rec_out):
+                return None, True
+        except OSError:
+            return None, True
+    if "kind" in request:
+        if not isinstance(request.get("kind"), str) or request.get("kind") != rec_kind:
+            return None, True
+    rec_demo = bool(record.get("demo"))
+    if "demo" in request:
+        if not isinstance(request.get("demo"), bool) or request.get("demo") is not rec_demo:
+            return None, True
+    pinned = dict(request)
+    pinned["output_dir"] = rec_out
+    pinned["kind"] = rec_kind
+    pinned["demo"] = rec_demo
+    return pinned, False
+
+
+def _load_validated_request(out_dir: Path, record: dict) -> tuple[dict | None, bool]:
+    """Safely read <out_dir>/inputs/request.json and validate/pin output_dir, kind, and demo to record."""
+    req_path = control.safe_inputs_child(out_dir, "request.json")
+    if req_path is None:
+        return None, True
+    raw, bad = _safe_read_json_dict(req_path)
+    if bad:
+        return None, True
+    if raw is None:
+        return None, False
+    return _validate_and_pin_request(raw, record)
+
+
 def _has_safe_one_clip(out: Path) -> bool:
     from . import segments as seg_mod
     safe_clip = seg_mod.is_safe_output_artifact_path(out, "clip.mp4")
@@ -2036,11 +2089,8 @@ class Jobs:
             one_state = context["state"] if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
                 result["live_progress"] = dict(one_state["live_progress"])
-            req_path = control.safe_inputs_child(out, "request.json") if out_is_dir else None
-            if out_is_dir and req_path is None:
-                saved, req_bad = None, True
-            elif req_path is not None:
-                saved, req_bad = _safe_read_json_dict(req_path)
+            if out_is_dir:
+                saved, req_bad = _load_validated_request(out, record)
             else:
                 saved, req_bad = None, False
             if saved is not None:
@@ -2068,14 +2118,12 @@ class Jobs:
         if record["kind"] == "film":
             from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, review_state, review_status, view
             req_path = control.safe_inputs_child(out, "request.json") if out_is_dir else None
-            if out_is_dir and req_path is None:
-                saved, req_bad = None, True
-            elif req_path is not None:
-                saved, req_bad = _safe_read_json_dict(req_path)
+            if out_is_dir:
+                saved, req_bad = _load_validated_request(out, record)
             else:
                 saved, req_bad = None, False
             if saved is None or not isinstance(saved.get("film"), dict) or not isinstance(saved["film"].get("shots"), list):
-                result["output_dir_missing"] = (not out_is_dir) or (req_path is not None and not req_path.exists())
+                result["output_dir_missing"] = (not out_is_dir) or (not req_bad and req_path is not None and not req_path.exists())
                 if req_bad or (saved is not None):
                     result["state_unreadable"] = True
                 result["can_resume_video"] = False
@@ -2444,8 +2492,7 @@ class Jobs:
     def _compute_disk_summary(self, record: dict, *, check_legacy_untracked: bool = True) -> dict:
         out = Path(record["output_dir"])
         base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary", "state_seeded")}
-        req_path = control.safe_inputs_child(out, "request.json")
-        req, _ = _safe_read_json_dict(req_path) if req_path is not None else (None, True)
+        req, req_bad = _load_validated_request(out, record)
         title = record.get("title") or _extract_job_title(req, out)
         frames_total, clips_total = _planned_totals(req)
         if record["kind"] == "one":
@@ -2458,7 +2505,7 @@ class Jobs:
         frames_done = 0
         clips_done = 0
         cost_cny = 0.0
-        dir_bad = req_path is None
+        dir_bad = req_bad
         dir_state = _probe_output_dir_state(out)
         out_exists = dir_state == "dir"
         if dir_state == "unreadable":
@@ -3054,7 +3101,7 @@ class Jobs:
                 if snapshot.get("state_unreadable"):
                     raise InputError("frame_operation")
                 out = Path(record["output_dir"])
-                request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+                request, req_bad = _load_validated_request(out, record)
                 if req_bad or request is None:
                     raise InputError("frame_operation")
                 if not can_edit_frames(request, record["status"]):
@@ -3194,7 +3241,7 @@ class Jobs:
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict) or not snapshot["can_continue"]:
                 raise InputError("continue_operation")
             out = Path(record["output_dir"])
-            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            request, req_bad = _load_validated_request(out, record)
             if req_bad or request is None:
                 raise InputError("continue_operation")
             pending_frame, fe_bad = _safe_read_json_dict(out / "inputs" / "frame-edit.json")
@@ -3331,6 +3378,10 @@ class Jobs:
                     self._probing_launch = False
 
     def restart(self, record, request, env):
+        pinned, req_bad = _validate_and_pin_request(request, record)
+        if req_bad or pinned is None:
+            raise InputError("job_prefill_corrupt", detail="request.json does not match job record")
+        request = pinned
         op_name = request.get("operation") or "pipeline"
         if "operation" not in request:
             request = {**request, "operation": op_name}
@@ -3381,7 +3432,7 @@ class Jobs:
             if snapshot.get("state_unreadable") or not isinstance(snapshot.get("review"), dict):
                 raise InputError("segment_operation")
             out = Path(record["output_dir"])
-            request, req_bad = _safe_read_json_dict(out / "inputs" / "request.json")
+            request, req_bad = _load_validated_request(out, record)
             if req_bad or request is None:
                 raise InputError("segment_operation")
             total_segs = len(snapshot["review"]["plan"]["segments"])
@@ -3753,44 +3804,73 @@ class Jobs:
             out_dir = Path(record["output_dir"])
             dir_state = _probe_output_dir_state(out_dir)
             delete_lock_fd = -1
-            if os.name != "nt" and dir_state == "dir" and worker_locked is _DEFAULT_WORKER_LOCKED:
+            if os.name != "nt" and worker_locked is _DEFAULT_WORKER_LOCKED:
                 import fcntl
-                lock_path = out_dir / "inputs" / "worker.lock"
-                lock_exists = lock_path.exists() or control.is_reparse_or_symlink(lock_path)
-                lock_is_regular = False
-                if lock_exists and not control.is_reparse_or_symlink(lock_path):
-                    try:
-                        lock_is_regular = stat.S_ISREG(os.lstat(lock_path).st_mode)
-                    except OSError:
-                        lock_is_regular = False
-                can_create_lock = (
-                    not lock_exists
-                    and (out_dir / "inputs").is_dir()
-                    and not control.is_reparse_or_symlink(out_dir / "inputs")
+                archived_succeeded = (
+                    record.get("status") == "succeeded"
+                    and not record.get("has_unsettled_tasks")
                 )
-                if lock_exists or can_create_lock:
+                allow_archived_force = bool(
+                    force
+                    and acknowledge_unsettled is True
+                    and archived_succeeded
+                )
+                if dir_state == "unreadable":
+                    if control._has_symlink_ancestor(out_dir) or control.is_reparse_or_symlink(out_dir):
+                        raise JobControlStateError("job_delete_active")
+                    is_perm_err = False
                     try:
-                        fd = control.open_safe_posix_worker_lock(out_dir, create=can_create_lock)
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BaseException:
-                            os.close(fd)
-                            raise
-                        delete_lock_fd = fd
-                    except BlockingIOError as exc:
-                        raise JobControlStateError("job_delete_active") from exc
+                        os.stat(out_dir)
                     except OSError as exc:
-                        is_readonly_or_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
-                        allow_archived_force = bool(
-                            lock_is_regular
-                            and is_readonly_or_perm
-                            and force
-                            and acknowledge_unsettled is True
-                            and record.get("status") == "succeeded"
-                            and not record.get("has_unsettled_tasks")
-                        )
-                        if not ((not lock_exists and is_readonly_or_perm) or allow_archived_force):
+                        is_perm_err = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                    if not is_perm_err or not archived_succeeded:
+                        raise JobControlStateError("job_delete_active")
+                    if record.get("demo") and not allow_archived_force:
+                        raise JobControlStateError("job_delete_active")
+                elif dir_state == "dir":
+                    inputs_dir = out_dir / "inputs"
+                    inputs_state = _probe_output_dir_state(inputs_dir)
+                    if inputs_state == "unreadable":
+                        if control._has_symlink_ancestor(inputs_dir) or control.is_reparse_or_symlink(inputs_dir):
+                            raise JobControlStateError("job_delete_active")
+                        is_inputs_perm = False
+                        try:
+                            os.stat(inputs_dir)
+                        except OSError as exc:
+                            is_inputs_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                        if not (is_inputs_perm and allow_archived_force):
+                            raise JobControlStateError("job_delete_active")
+                    elif inputs_state == "dir":
+                        lock_path = inputs_dir / "worker.lock"
+                        lock_confirmed_absent = False
+                        lock_is_regular = False
+                        try:
+                            lst = os.lstat(lock_path)
+                        except (FileNotFoundError, NotADirectoryError):
+                            lock_confirmed_absent = True
+                        except OSError as exc:
                             raise JobControlStateError("job_delete_active") from exc
+                        else:
+                            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                                raise JobControlStateError("job_delete_active")
+                            lock_is_regular = True
+                        try:
+                            fd = control.open_safe_posix_worker_lock(out_dir, create=lock_confirmed_absent)
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BaseException:
+                                os.close(fd)
+                                raise
+                            delete_lock_fd = fd
+                        except BlockingIOError as exc:
+                            raise JobControlStateError("job_delete_active") from exc
+                        except OSError as exc:
+                            is_readonly_or_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                            if not (
+                                (lock_confirmed_absent and is_readonly_or_perm)
+                                or (lock_is_regular and is_readonly_or_perm and allow_archived_force)
+                            ):
+                                raise JobControlStateError("job_delete_active") from exc
             try:
                 if dir_state == "dir":
                     blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
@@ -3913,6 +3993,9 @@ class Jobs:
                 raise InputError("job_prefill_corrupt", detail="invalid JSON")
             if request is None:
                 raise InputError("job_prefill_missing")
+            request, pin_bad = _validate_and_pin_request(request, record)
+            if pin_bad or request is None:
+                raise InputError("job_prefill_corrupt", detail="request.json does not match job record")
             if snapshot.get("state_unreadable"):
                 raise InputError("resume")
             if request.get("kind") == "film" and not isinstance(snapshot.get("review"), dict):
@@ -4336,10 +4419,15 @@ class Jobs:
             return
         req = request
         if req is None:
-            raw, bad = _safe_read_json_dict(req_path)
+            raw, bad = _load_validated_request(Path(out_dir), record)
             if bad or raw is None:
                 return
             req = raw
+        else:
+            pinned, bad = _validate_and_pin_request(req, record)
+            if bad or pinned is None:
+                return
+            req = pinned
         if req.get("_restore_operation") == "frame":
             req["operation"] = "frame"
             req.pop("_restore_operation", None)
@@ -4477,6 +4565,10 @@ class Jobs:
 
     def _sync_completed_outputs_on_zero_exit(self, request, record, lang, *, best_effort=False):
         try:
+            pinned, pin_bad = _validate_and_pin_request(request, record)
+            if pin_bad or pinned is None:
+                raise OSError("Request does not match job record")
+            request = pinned
             if not request["demo"] and request["kind"] == "one":
                 from . import segments
                 out = Path(record["output_dir"])
