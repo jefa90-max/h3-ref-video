@@ -1341,7 +1341,7 @@ class Jobs:
                     cur.pop("pid_identity", None)
                     cur.update(status="stopped", error=None)
                     if out_dir:
-                        self._restore_drain_operation_if_needed(out_dir, cur)
+                        self._restore_drain_operation_if_needed(out_dir, cur, persist_record=self.save)
                 self._persist_settled_summary_fields(cur, require_state_file=True)
                 try:
                     self.save(cur)
@@ -2015,7 +2015,9 @@ class Jobs:
                     live_rec.pop("stop_requested", None)
                     live_rec.update(status="stopped", error=None)
                     if live_rec.get("output_dir"):
-                        self._restore_drain_operation_if_needed(Path(live_rec["output_dir"]), live_rec)
+                        self._restore_drain_operation_if_needed(
+                            Path(live_rec["output_dir"]), live_rec, persist_record=self.save
+                        )
                     self._persist_settled_summary_fields(live_rec, require_state_file=True)
                     try:
                         self.save(live_rec)
@@ -2895,14 +2897,18 @@ class Jobs:
                 for stale_key in ("progress_summary", "cost_cny"):
                     record.pop(stale_key, None)
                 if out_dir:
-                    self._restore_drain_operation_if_needed(Path(out_dir), record)
+                    self._restore_drain_operation_if_needed(
+                        Path(out_dir), record, persist_record=(self.save if record.get("id") else None)
+                    )
                 self._persist_settled_summary_fields(record, require_state_file=True)
                 changed = True
             elif popped_pid and (
                 "has_unsettled_tasks" not in record or "state_unreadable" not in record
             ):
                 if out_dir and record.get("status") != "stopping":
-                    self._restore_drain_operation_if_needed(Path(out_dir), record)
+                    self._restore_drain_operation_if_needed(
+                        Path(out_dir), record, persist_record=(self.save if record.get("id") else None)
+                    )
                 self._persist_settled_summary_fields(record, require_state_file=True)
                 changed = True
             if changed and jid:
@@ -3682,7 +3688,9 @@ class Jobs:
                     record.pop("stop_requested", None)
                     record.update(status="stopped", error=None)
                     if record.get("output_dir"):
-                        self._restore_drain_operation_if_needed(Path(record["output_dir"]), record)
+                        self._restore_drain_operation_if_needed(
+                            Path(record["output_dir"]), record, persist_record=self.save
+                        )
                     self._persist_settled_summary_fields(record, require_state_file=True)
                     try:
                         self.save(record)
@@ -4487,8 +4495,9 @@ class Jobs:
                 with self.lock:
                     self._probing_launch = False
 
+    @staticmethod
     def _restore_drain_operation_if_needed(
-        self, out_dir, record: dict, request: dict | None = None, *, persist_record=None
+        out_dir, record: dict, request: dict | None = None, *, persist_record=None
     ) -> None:
         raw_fe = os.path.join(os.fspath(out_dir), "inputs", "frame-edit.json")
         if not os.path.isfile(raw_fe):
@@ -4511,15 +4520,13 @@ class Jobs:
                 return
             req = pinned
         if req.get("_restore_operation") == "frame":
-            candidate = dict(record)
-            candidate["operation"] = "frame"
-            if persist_record is None and not candidate.get("id"):
-                return
-            saver = persist_record if persist_record is not None else self.save
-            try:
-                saver(candidate)
-            except (OSError, NotImplementedError):
-                return
+            if persist_record is not None:
+                candidate = dict(record)
+                candidate["operation"] = "frame"
+                try:
+                    persist_record(candidate)
+                except (OSError, NotImplementedError):
+                    return
             record["operation"] = "frame"
             restored_req = dict(req)
             restored_req["operation"] = "frame"
@@ -4616,7 +4623,9 @@ class Jobs:
         has_sub_unknown = False
         try:
             if not cleanup_failed and request.get("_restore_operation") and record.get("output_dir"):
-                self._restore_drain_operation_if_needed(Path(record["output_dir"]), record, request)
+                self._restore_drain_operation_if_needed(
+                    Path(record["output_dir"]), record, request, persist_record=self.save
+                )
             self._persist_settled_summary_fields(
                 record,
                 require_state_file=bool(child is not None or record.get("state_seeded")),
