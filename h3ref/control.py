@@ -74,7 +74,7 @@ class LogAlertTracker:
                 return "error"
             self._in_traceback = False
             return "error"
-        if not stripped or "JOB_PAUSED" in stripped:
+        if not stripped or stripped.startswith("JOB_PAUSED:"):
             return "info"
         if _ERROR_LINE_RE.search(stripped):
             self._error += 1

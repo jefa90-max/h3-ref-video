@@ -326,17 +326,17 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 updated["status"] = "interrupted"
                 updated.pop("pid", None)
                 if restore_req is not None:
-                    req_path, req_doc = restore_req
                     updated["operation"] = "frame"
-                    if not dry_run:
+                if not dry_run:
+                    write_json(path, updated)
+                    if restore_req is not None:
+                        req_path, req_doc = restore_req
                         restored = dict(req_doc)
                         restored["operation"] = "frame"
                         restored.pop("_restore_operation", None)
                         restored.pop("drain_only", None)
                         restored.pop("drain_no_assemble", None)
                         write_json(req_path, restored)
-                if not dry_run:
-                    write_json(path, updated)
                 converted_ids.append(str(updated.get("id") or path.stem))
             return len(converted_ids), converted_ids, []
         finally:

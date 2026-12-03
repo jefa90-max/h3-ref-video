@@ -1170,7 +1170,9 @@ class Jobs:
                     else:
                         record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                     if out_dir:
-                        self._restore_drain_operation_if_needed(out_dir, record)
+                        self._restore_drain_operation_if_needed(
+                            out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
+                        )
                     self._persist_settled_summary_fields(
                         record,
                         require_state_file=bool(pid or prev_status != "queued" or record.get("state_seeded")),
@@ -1231,7 +1233,9 @@ class Jobs:
                         for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
                         if out_dir:
-                            self._restore_drain_operation_if_needed(out_dir, record)
+                            self._restore_drain_operation_if_needed(
+                                out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
+                            )
                         self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
                 else:
@@ -1245,7 +1249,9 @@ class Jobs:
                         for stale_key in ("progress_summary", "cost_cny"):
                             record.pop(stale_key, None)
                         if out_dir:
-                            self._restore_drain_operation_if_needed(out_dir, record)
+                            self._restore_drain_operation_if_needed(
+                                out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
+                            )
                         self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
             if dirty:
@@ -3432,23 +3438,42 @@ class Jobs:
             request = {**request, "operation": op_name}
         _validate_request_json_size(request)
         out_dir = Path(record["output_dir"])
+        req_path = out_dir / "inputs" / "request.json"
+        safe_req = control.safe_inputs_child(out_dir, "request.json")
+        prior_req, prior_req_bad = (_safe_read_json_dict(safe_req) if safe_req is not None else (None, True))
+        prior_req_existed = bool(safe_req is not None and safe_req.exists())
         if record["kind"] == "film":
             from .storyboard import review_state
             write_json(out_dir / "inputs" / "review.json", review_state(out_dir, strict=True))
-        write_json(out_dir / "inputs" / "request.json", request)
-        candidate = dict(record)
-        if not record.get("demo"):
-            safe_st = control.safe_output_child(out_dir, "state.json")
-            if safe_st is not None and not safe_st.exists():
-                write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
-            candidate["state_seeded"] = True
-        candidate.pop("cleanup_failed", None)
-        candidate.pop("cleanup_resolved", None)
-        candidate.pop("stop_requested", None)
-        for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
-            candidate.pop(stale_key, None)
-        candidate.update(status="queued", error=None, operation=op_name, operation_id=uuid.uuid4().hex)
-        self.save(candidate)
+        write_json(req_path, request)
+        try:
+            candidate = dict(record)
+            if not record.get("demo"):
+                safe_st = control.safe_output_child(out_dir, "state.json")
+                if safe_st is not None and not safe_st.exists():
+                    write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
+                candidate["state_seeded"] = True
+            candidate.pop("cleanup_failed", None)
+            candidate.pop("cleanup_resolved", None)
+            candidate.pop("stop_requested", None)
+            for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                candidate.pop(stale_key, None)
+            candidate.update(status="queued", error=None, operation=op_name, operation_id=uuid.uuid4().hex)
+            self.save(candidate)
+        except BaseException:
+            restore_target = control.safe_inputs_child(out_dir, "request.json")
+            if restore_target is not None:
+                if prior_req_existed and not prior_req_bad and prior_req is not None:
+                    try:
+                        write_json(restore_target, prior_req)
+                    except OSError:
+                        pass
+                elif not prior_req_existed:
+                    try:
+                        restore_target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
         self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
         if popped_uncleaned is not None:
@@ -4462,8 +4487,9 @@ class Jobs:
                 with self.lock:
                     self._probing_launch = False
 
-    @staticmethod
-    def _restore_drain_operation_if_needed(out_dir, record: dict, request: dict | None = None) -> None:
+    def _restore_drain_operation_if_needed(
+        self, out_dir, record: dict, request: dict | None = None, *, persist_record=None
+    ) -> None:
         raw_fe = os.path.join(os.fspath(out_dir), "inputs", "frame-edit.json")
         if not os.path.isfile(raw_fe):
             return
@@ -4485,15 +4511,25 @@ class Jobs:
                 return
             req = pinned
         if req.get("_restore_operation") == "frame":
-            req["operation"] = "frame"
-            req.pop("_restore_operation", None)
-            req.pop("drain_only", None)
-            req.pop("drain_no_assemble", None)
+            candidate = dict(record)
+            candidate["operation"] = "frame"
+            if persist_record is None and not candidate.get("id"):
+                return
+            saver = persist_record if persist_record is not None else self.save
             try:
-                write_json(req_path, req)
+                saver(candidate)
+            except (OSError, NotImplementedError):
+                return
+            record["operation"] = "frame"
+            restored_req = dict(req)
+            restored_req["operation"] = "frame"
+            restored_req.pop("_restore_operation", None)
+            restored_req.pop("drain_only", None)
+            restored_req.pop("drain_no_assemble", None)
+            try:
+                write_json(req_path, restored_req)
             except (OSError, NotImplementedError):
                 pass
-            record["operation"] = "frame"
 
     def launch(self, record, request, env):
         with self.lock:
@@ -4674,8 +4710,23 @@ class Jobs:
                     if record.get("status") == "pausing" or request.get("drain_only"):
                         return "paused"
                     if not best_effort:
+                        req_path = control.safe_inputs_child(out, "request.json")
+                        if req_path is None:
+                            raise OSError("Unsafe request.json path")
+                        downgraded = dict(request)
+                        downgraded["operation"] = "frames"
+                        candidate = dict(record)
+                        candidate["operation"] = "frames"
+                        self.save(candidate)
+                        try:
+                            write_json(req_path, downgraded)
+                        except BaseException:
+                            try:
+                                self.save(record)
+                            except OSError:
+                                pass
+                            raise
                         request["operation"] = "frames"
-                        write_json(out / "inputs" / "request.json", request)
                         record["operation"] = "frames"
                     return "succeeded"
                 if not best_effort or (out / "film.mp4").is_file():
