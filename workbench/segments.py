@@ -1980,7 +1980,10 @@ def rewrite_prompts(request):
 
 
 if __name__ == "__main__":
-    request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    try:
+        request = control.load_worker_request(sys.argv[1])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     try:
         {
             "segment": regenerate,

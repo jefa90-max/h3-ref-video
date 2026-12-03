@@ -765,7 +765,7 @@ def _normalize_record_path(value: str) -> str:
     return os.path.normcase(os.path.normpath(os.fspath(control._normalize_platform_root_alias(Path(value)))))
 
 
-def _validate_and_pin_request(request: dict | None, record: dict) -> tuple[dict | None, bool]:
+def _validate_and_pin_request(request: dict | None, record: dict, *, check_output_dir: bool = True) -> tuple[dict | None, bool]:
     """Validate inputs/request.json identity fields against authoritative record and pin them.
 
     Returns (pinned_dict_or_None, invalid_flag). When request is None, returns (None, False).
@@ -778,7 +778,7 @@ def _validate_and_pin_request(request: dict | None, record: dict) -> tuple[dict 
     rec_kind = record.get("kind")
     if not isinstance(rec_out, str) or not rec_out.strip() or not isinstance(rec_kind, str) or not rec_kind:
         return None, True
-    if "output_dir" in request:
+    if check_output_dir and "output_dir" in request:
         req_out = request.get("output_dir")
         if not isinstance(req_out, str) or not req_out.strip() or "\x00" in req_out or ".." in Path(req_out).parts:
             return None, True
@@ -3866,8 +3866,16 @@ class Jobs:
                             raise JobControlStateError("job_delete_active") from exc
                         except OSError as exc:
                             is_readonly_or_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                            still_absent = False
+                            if lock_confirmed_absent and is_readonly_or_perm:
+                                try:
+                                    os.lstat(lock_path)
+                                except (FileNotFoundError, NotADirectoryError):
+                                    still_absent = True
+                                except OSError:
+                                    still_absent = False
                             if not (
-                                (lock_confirmed_absent and is_readonly_or_perm)
+                                (still_absent and is_readonly_or_perm)
                                 or (lock_is_regular and is_readonly_or_perm and allow_archived_force)
                             ):
                                 raise JobControlStateError("job_delete_active") from exc
@@ -4721,7 +4729,14 @@ class Jobs:
                     **env,
                     "H3_WORKBENCH_WORKER": "1",
                     "H3_WORKBENCH_OPERATION_ID": run_state.operation_id,
+                    "H3_WORKBENCH_OUTPUT_DIR": str(record["output_dir"]),
+                    "H3_WORKBENCH_KIND": str(record["kind"]),
+                    "H3_WORKBENCH_DEMO": "1" if record.get("demo") else "0",
                 }
+                if record.get("demo"):
+                    for sec_key in list(child_env):
+                        if sec_key in SECRET_NAMES or sec_key.endswith(("_API_KEY", "_SECRET", "_AUTH_TOKEN", "_OAUTH_TOKEN")):
+                            child_env.pop(sec_key, None)
                 if request.get("drain_only"):
                     child_env["H3_DRAIN_ONLY"] = "1"
                 else:

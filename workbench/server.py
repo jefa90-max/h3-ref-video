@@ -1445,7 +1445,18 @@ def create_app(storage=None, env_path=None):
                     os.close(fd)
                 except OSError:
                     pass
-        return jsonify(project_prefill(saved, lang=lang))
+        from .jobs import _validate_and_pin_request
+        pinned, pin_bad = _validate_and_pin_request(saved, record, check_output_dir=False)
+        if pin_bad or pinned is None:
+            return job_problem(
+                "job_prefill_corrupt",
+                message("job_prefill_corrupt", lang, detail="request.json does not match job record"),
+                400,
+                fix=message("job_prefill_fix", lang),
+                context={"job_id": identifier, "file": "inputs/request.json"},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
+        return jsonify(project_prefill(pinned, lang=lang))
 
     @app.get("/api/jobs/<identifier>/logs")
     def job_logs(identifier):
@@ -1523,7 +1534,10 @@ def create_app(storage=None, env_path=None):
             raise InputError("film_invalid", detail="unreadable request.json")
         if not isinstance(saved.get("output_dir"), str) or not saved["output_dir"].strip():
             raise InputError("film_invalid", detail="invalid request.json")
-        safe_saved = {**saved, "output_dir": str(out), "demo": bool(saved.get("demo"))}
+        from .jobs import _validate_and_pin_request
+        safe_saved, pin_bad = _validate_and_pin_request(saved, record)
+        if pin_bad or safe_saved is None:
+            raise InputError("film_invalid", detail="invalid request.json")
         references = character_references(safe_saved, identifier)
         if index >= len(references) or not references[index]["url"]:
             raise InputError("not_found", value=index)
@@ -1552,7 +1566,10 @@ def create_app(storage=None, env_path=None):
             or saved.get("frames") not in ("shot", "first", "none")
         ):
             raise InputError("film_invalid", detail="invalid request.json")
-        safe_saved = {**saved, "output_dir": str(out), "demo": bool(saved.get("demo"))}
+        from .jobs import _validate_and_pin_request
+        safe_saved, pin_bad = _validate_and_pin_request(saved, record)
+        if pin_bad or safe_saved is None:
+            raise InputError("film_invalid", detail="invalid request.json")
         try:
             source_name = _film_source_name(out, bool(safe_saved["demo"]))
             script = load_film_safe(out, source_name, check_images=False, normalized_times=True)

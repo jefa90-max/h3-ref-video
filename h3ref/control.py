@@ -765,3 +765,65 @@ def emit_paused_diagnostic(
     )
     sys.stderr.write(line)
     sys.stderr.flush()
+
+
+def load_worker_request(request_path: Path | str, *, env: dict[str, str] | None = None) -> dict:
+    """Safely load a worker's inputs/request.json and validate/pin output_dir, kind, and demo.
+
+    Uses safe_read_json (refusing symlinks, FIFOs, and oversized/corrupt JSON) and enforces
+    authoritative H3_WORKBENCH_OUTPUT_DIR / H3_WORKBENCH_KIND / H3_WORKBENCH_DEMO when present,
+    as well as the directory implied by <out_dir>/inputs/request.json.
+    """
+    raw_arg = os.fspath(request_path)
+    if not isinstance(raw_arg, str) or not raw_arg.strip() or "\x00" in raw_arg or ".." in Path(raw_arg).parts:
+        raise ValueError("Unsafe worker request.json path")
+    req_path = Path(raw_arg)
+    if _has_symlink_ancestor(req_path) or is_reparse_or_symlink(req_path):
+        raise ValueError("Refusing symlinked worker request.json path")
+    raw, bad = safe_read_json(req_path, require_dict=True)
+    if bad or raw is None:
+        raise ValueError("Unreadable or unsafe worker request.json")
+
+    def _norm(p: Path | str) -> str:
+        return os.path.normcase(os.path.normpath(os.fspath(_normalize_platform_root_alias(Path(p)))))
+
+    env_map = os.environ if env is None else env
+    env_out = str(env_map.get("H3_WORKBENCH_OUTPUT_DIR") or "").strip()
+    if env_out:
+        if "\x00" in env_out or ".." in Path(env_out).parts:
+            raise ValueError("Unsafe H3_WORKBENCH_OUTPUT_DIR for worker request.json")
+        expected_req = Path(env_out) / "inputs" / "request.json"
+        if _norm(req_path) != _norm(expected_req):
+            raise ValueError("Worker request.json path does not match H3_WORKBENCH_OUTPUT_DIR")
+        expected_out = env_out
+    elif req_path.parent.name == "inputs":
+        expected_out = str(req_path.parent.parent)
+    else:
+        expected_out = None
+
+    if expected_out is not None:
+        if "output_dir" in raw:
+            req_out = raw.get("output_dir")
+            if not isinstance(req_out, str) or not req_out.strip() or "\x00" in req_out or ".." in Path(req_out).parts:
+                raise ValueError("Invalid output_dir in worker request.json")
+            if _norm(req_out) != _norm(expected_out):
+                raise ValueError("Worker request.json output_dir does not match job directory")
+        raw = dict(raw)
+        raw["output_dir"] = expected_out
+
+    env_kind = str(env_map.get("H3_WORKBENCH_KIND") or "").strip()
+    if env_kind:
+        if "kind" in raw and (not isinstance(raw.get("kind"), str) or raw.get("kind") != env_kind):
+            raise ValueError("Worker request.json kind does not match H3_WORKBENCH_KIND")
+        raw = dict(raw)
+        raw["kind"] = env_kind
+
+    env_demo = str(env_map.get("H3_WORKBENCH_DEMO") or "").strip()
+    if env_demo in ("0", "1"):
+        expected_demo = env_demo == "1"
+        if "demo" in raw and (not isinstance(raw.get("demo"), bool) or raw.get("demo") is not expected_demo):
+            raise ValueError("Worker request.json demo does not match H3_WORKBENCH_DEMO")
+        raw = dict(raw)
+        raw["demo"] = expected_demo
+
+    return raw
