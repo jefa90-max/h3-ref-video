@@ -1,6 +1,7 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -17,6 +18,16 @@ from .jobs import write_json
 from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
 
 _REVISION_RE = control.REVISION_RE
+
+
+def _finite_metric(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _is_drain_only(request) -> bool:
@@ -1044,7 +1055,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
                       'automatic_source_prompt': automatic['source'], 'source_changed': bool(override.get('source_version') and override['source_version'] != automatic['source_version']),
                       'error': error, 'attempt_error': pending.get('attempt_error') or unapplied.get('attempt_error'), 'task_pending': task_pending,
                       'live_progress': attempted.get('live_progress') if (task_pending and isinstance(attempted.get('live_progress'), dict)) else None,
-                      'cny': record.get('cny'), 'run_s': record.get('run_s'), 'wall_s': record.get('wall_s'),
+                      'cny': _finite_metric(record.get('cny')), 'run_s': _finite_metric(record.get('run_s')), 'wall_s': _finite_metric(record.get('wall_s')),
                       'provider': record.get('provider') or attempted.get('provider'),
                       'node_label': node_label or None,
                       'submission_unknown': unknown, 'terminal_failed': terminal, 'attempt_revision': single_rw.get('revision') or pending.get('revision') or unapplied.get('revision') or record.get('revision'),

@@ -5,6 +5,7 @@ miniature prop stays miniature, a prop stays where the script put it. Each frame
 references without using other generated frames.
 """
 import json
+import math
 import re
 import tempfile
 import time
@@ -358,7 +359,16 @@ def poll(task: str) -> dict:
                 return {"state": "failed", "error": detail[:300], "moderation_failed": False}
             raise RuntimeError(f"APIMart poll transient/auth error: {detail[:300]}")
     usd = st.get("cost")
-    res = {"state": "running", "cny": round(float(usd) * config.USD_CNY, 4) if usd is not None else None}
+    cny_val = None
+    if usd is not None and not isinstance(usd, bool):
+        try:
+            usd_f = float(usd)
+            cny_raw = usd_f * config.USD_CNY
+            if math.isfinite(usd_f) and math.isfinite(cny_raw):
+                cny_val = round(cny_raw, 4)
+        except (TypeError, ValueError, OverflowError):
+            cny_val = None
+    res = {"state": "running", "cny": cny_val}
     if st.get("status") == "completed":
         images = (st.get("result") or {}).get("images") or []
         urls = (images[0].get("url") if images else None) or []
@@ -401,7 +411,8 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
             settle(st.get("cny"))
         if st["state"] == "done":
             http.download(st["url"], out)
-            return float(st.get("cny") or 0)
+            cny = st.get("cny")
+            return float(cny) if isinstance(cny, (int, float)) and not isinstance(cny, bool) and math.isfinite(cny) else 0.0
         if st["state"] == "failed":
             if st.get("moderation_failed") or is_moderation_error(st.get("error")):
                 error = ContentPolicyError(st.get("error"))

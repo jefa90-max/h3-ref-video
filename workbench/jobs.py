@@ -1,11 +1,13 @@
 """Persist task metadata and run the existing CLI in an isolated child process."""
 import atexit
+from contextlib import contextmanager
 import errno
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -258,7 +260,7 @@ def _validate_request_json_size(request: dict, *, reserve_headroom: bool = False
         if shots:
             shared_bytes = (
                 sum(
-                    len(str(film_doc.get(k) or "").encode("utf-8"))
+                    len(json.dumps(str(film_doc.get(k) or ""), ensure_ascii=False).encode("utf-8"))
                     for k in ("look", "style", "setting", "speech")
                 )
                 + sum(
@@ -861,6 +863,16 @@ def _has_frame_failures_state(out_dir: Path) -> bool:
     return bool(not st_bad and isinstance(st_doc, dict) and st_doc.get("frame_failures"))
 
 
+def _allow_frame_failure_downgrade(out_dir: Path, raw: dict, record: dict) -> bool:
+    return bool(
+        record.get("kind") == "film"
+        and record.get("operation") == "frames"
+        and (raw.get("operation") is None or raw.get("operation") == "pipeline")
+        and not raw.get("drain_only")
+        and _has_frame_failures_state(out_dir)
+    )
+
+
 def _load_validated_request(out_dir: Path, record: dict) -> tuple[dict | None, bool]:
     """Safely read <out_dir>/inputs/request.json and validate/pin output_dir, kind, and demo to record."""
     req_path = control.safe_inputs_child(out_dir, "request.json")
@@ -871,13 +883,7 @@ def _load_validated_request(out_dir: Path, record: dict) -> tuple[dict | None, b
         return None, True
     if raw is None:
         return None, False
-    allow_ff_downgrade = bool(
-        record.get("kind") == "film"
-        and record.get("operation") == "frames"
-        and (raw.get("operation") is None or raw.get("operation") == "pipeline")
-        and not raw.get("drain_only")
-        and _has_frame_failures_state(out_dir)
-    )
+    allow_ff_downgrade = _allow_frame_failure_downgrade(out_dir, raw, record)
     return _validate_and_pin_request(raw, record, allow_frame_failure_downgrade=allow_ff_downgrade)
 
 
@@ -1184,13 +1190,34 @@ class Jobs:
                     locked = lock_busy or (not reused and _posix_group_alive(pid))
                 if not locked:
                     prev_status = record["status"]
+                    prev_restart_op = record.pop("restart_prev_operation", None)
+                    prev_restart_status = record.pop("restart_prev_status", None)
+                    prev_restart_error = record.pop("restart_prev_error", None)
                     record.pop("pid", None)
                     record.pop("pid_identity", None)
                     record.pop("stop_requested", None)
-                    if prev_status == "stopping":
-                        record.update(status="stopped", error=None)
-                    else:
-                        record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
+                    restored_pre_restart = False
+                    if prev_status == "queued" and not pid and record.get("kind") == "film" and out_dir:
+                        raw_req_p = os.path.join(os.fspath(out_dir), "inputs", "request.json")
+                        req_p = control.safe_inputs_child(out_dir, "request.json") if os.path.isfile(raw_req_p) else None
+                        if req_p is not None:
+                            raw_req, req_bad = _safe_read_json_dict(req_p)
+                            if not req_bad and isinstance(raw_req, dict):
+                                eff_req_op = raw_req.get("operation") if raw_req.get("operation") is not None else "pipeline"
+                                if (
+                                    isinstance(eff_req_op, str)
+                                    and eff_req_op in _VALID_FILM_OPERATIONS
+                                    and eff_req_op != record.get("operation")
+                                ):
+                                    record["operation"] = eff_req_op
+                                    if prev_restart_op == eff_req_op and prev_restart_status in SETTLED_STATUSES:
+                                        record.update(status=prev_restart_status, error=prev_restart_error)
+                                        restored_pre_restart = True
+                    if not restored_pre_restart:
+                        if prev_status == "stopping":
+                            record.update(status="stopped", error=None)
+                        else:
+                            record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                     if out_dir:
                         self._restore_drain_operation_if_needed(
                             out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
@@ -1259,6 +1286,7 @@ class Jobs:
                             self._restore_drain_operation_if_needed(
                                 out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
                             )
+                            self._heal_frame_failure_downgrade_if_needed(out_dir, record)
                         self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
                 else:
@@ -1275,8 +1303,22 @@ class Jobs:
                             self._restore_drain_operation_if_needed(
                                 out_dir, record, persist_record=lambda rec, p=path: write_json(p, rec)
                             )
+                            self._heal_frame_failure_downgrade_if_needed(out_dir, record)
                         self._persist_settled_summary_fields(record, require_state_file=True)
                         dirty = True
+            else:
+                out_dir = record.get("output_dir")
+                if record.get("kind") == "film" and record.get("operation") == "frames" and out_dir:
+                    lock_free = (
+                        os.name == "nt"
+                        or (
+                            not worker_locked(out_dir)
+                            if worker_locked is not _DEFAULT_WORKER_LOCKED
+                            else probe_worker_lock(out_dir) == "unlocked"
+                        )
+                    )
+                    if lock_free:
+                        self._heal_frame_failure_downgrade_if_needed(out_dir, record)
             if dirty:
                 try:
                     write_json(path, record)
@@ -3268,41 +3310,44 @@ class Jobs:
                 _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
                 _validate_request_json_size(request)
                 preflight(request, env)
-                if active_pending.get("key") and active_pending.get("key") != key:
-                    if active_pending.get("task_failed") or active_pending.get("moderation_error"):
-                        from .storyboard import save_frame_failure
-                        mod_err = active_pending.get("moderation_error")
-                        err_text = active_pending.get("error") or (
-                            str(frames.ContentPolicyError(mod_err)) if mod_err
-                            else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
-                        )
-                        save_frame_failure(request, dict(active_pending), err_text, mod_err)
-                    elif active_pending.get("error") and not active_pending.get("task"):
-                        prev_other = active_pending.get("previous") or {}
-                        has_valid_other = (
-                            (out / "frames" / f"{active_pending['key']}.png").is_file()
-                            and not prev_other.get("error") and not prev_other.get("moderation_error")
-                        )
-                        if not has_valid_other:
-                            from h3ref import film
-                            film.Job(out).put(
-                                "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
-                                error=active_pending["error"], task=None, task_failed=False, moderation_error=None,
+                with self._rollback_companion_files(
+                    out, record, ("frame-edit.json", "prompt-rewrite.json"), include_state=True
+                ):
+                    if active_pending.get("key") and active_pending.get("key") != key:
+                        if active_pending.get("task_failed") or active_pending.get("moderation_error"):
+                            from .storyboard import save_frame_failure
+                            mod_err = active_pending.get("moderation_error")
+                            err_text = active_pending.get("error") or (
+                                str(frames.ContentPolicyError(mod_err)) if mod_err
+                                else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
                             )
-                segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
-                write_json(out / "inputs" / "frame-edit.json", pending)
-                if lock_handle is not None:
-                    self._pending_worker_locks[identifier] = lock_handle
-                    lock_handle = None
-                try:
-                    return self.restart(record, request, env)
-                finally:
-                    leftover = self._pending_worker_locks.pop(identifier, None)
-                    if leftover is not None:
-                        try:
-                            leftover.close()
-                        except OSError:
-                            pass
+                            save_frame_failure(request, dict(active_pending), err_text, mod_err)
+                        elif active_pending.get("error") and not active_pending.get("task"):
+                            prev_other = active_pending.get("previous") or {}
+                            has_valid_other = (
+                                (out / "frames" / f"{active_pending['key']}.png").is_file()
+                                and not prev_other.get("error") and not prev_other.get("moderation_error")
+                            )
+                            if not has_valid_other:
+                                from h3ref import film
+                                film.Job(out).put(
+                                    "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
+                                    error=active_pending["error"], task=None, task_failed=False, moderation_error=None,
+                                )
+                    segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
+                    write_json(out / "inputs" / "frame-edit.json", pending)
+                    if lock_handle is not None:
+                        self._pending_worker_locks[identifier] = lock_handle
+                        lock_handle = None
+                    try:
+                        return self.restart(record, request, env)
+                    finally:
+                        leftover = self._pending_worker_locks.pop(identifier, None)
+                        if leftover is not None:
+                            try:
+                                leftover.close()
+                            except OSError:
+                                pass
             finally:
                 if lock_handle is not None:
                     try:
@@ -3391,15 +3436,18 @@ class Jobs:
             if lock_handle is not None:
                 self._pending_worker_locks[identifier] = lock_handle
             try:
-                if confirmation:
-                    review = review_state(out)
-                    review["confirmed_version"] = snapshot["review"]["version"]
-                    write_json(out / "inputs" / "review.json", review)
-                if seg_pending and not seg_pending.get("applied"):
-                    in_affected = seg_pending.get("number") in affected
-                    segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected)
-                segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
-                return self.restart(record, request, launch_env)
+                with self._rollback_companion_files(
+                    out, record, ("review.json", "segment-edit.json", "prompt-rewrite.json"), include_state=True
+                ):
+                    if confirmation:
+                        review = review_state(out)
+                        review["confirmed_version"] = snapshot["review"]["version"]
+                        write_json(out / "inputs" / "review.json", review)
+                    if seg_pending and not seg_pending.get("applied"):
+                        in_affected = seg_pending.get("number") in affected
+                        segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected)
+                    segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
+                    return self.restart(record, request, launch_env)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:
@@ -3457,6 +3505,65 @@ class Jobs:
                 with self.lock:
                     self._probing_launch = False
 
+    @contextmanager
+    def _rollback_companion_files(
+        self,
+        out_dir: Path,
+        record: dict,
+        input_names: tuple[str, ...],
+        *,
+        include_state: bool = True,
+        created_staged_revs: list[str] | None = None,
+    ):
+        """Snapshot companion state/inputs files before pre-restart mutations and restore if restart() fails before commit."""
+        prior_op_id = record.get("operation_id")
+        snapshots: list[tuple[str, str, bool, str | None]] = []
+
+        def _capture(kind: str, name: str, path: Path | None, max_bytes: int) -> None:
+            if path is None:
+                return
+            try:
+                if not path.is_file():
+                    snapshots.append((kind, name, False, None))
+                    return
+                if path.stat().st_size <= max_bytes:
+                    snapshots.append((kind, name, True, path.read_text(encoding="utf-8")))
+            except OSError:
+                return
+
+        if include_state:
+            _capture("output", "state.json", control.safe_output_child(out_dir, "state.json"), control.effective_state_json_max_bytes())
+        for name in input_names:
+            _capture("inputs", name, control.safe_inputs_child(out_dir, name), control.SAFE_JSON_MAX_BYTES)
+        try:
+            yield
+        except BaseException:
+            if record.get("operation_id") == prior_op_id:
+                for kind, name, existed, raw_text in snapshots:
+                    target = (
+                        control.safe_output_child(out_dir, name)
+                        if kind == "output"
+                        else control.safe_inputs_child(out_dir, name)
+                    )
+                    if target is None:
+                        continue
+                    try:
+                        if existed and raw_text is not None:
+                            control.atomic_write_text_safe(target, raw_text)
+                        elif not existed:
+                            target.unlink(missing_ok=True)
+                    except OSError as rb_exc:
+                        self.append_job_log(
+                            record["id"],
+                            f"[WARN] Failed to roll back {name} after restart error: {type(rb_exc).__name__}: {rb_exc}\n",
+                            record=record,
+                        )
+                for rev in (created_staged_revs or ()):
+                    staged_dir = control.safe_staged_dir(out_dir, rev)
+                    if staged_dir is not None and staged_dir.is_dir():
+                        shutil.rmtree(staged_dir, ignore_errors=True)
+            raise
+
     def restart(self, record, request, env):
         pinned, req_bad = _validate_and_pin_request(request, record, check_operation=False)
         if req_bad or pinned is None:
@@ -3471,47 +3578,78 @@ class Jobs:
         if safe_req is None:
             raise OSError("Unsafe request.json path")
         safe_rev = None
+        review_doc = None
+        prior_rev_existed = False
+        prior_rev_text = None
         if record["kind"] == "film":
             safe_rev = control.safe_inputs_child(out_dir, "review.json")
             if safe_rev is None:
                 raise OSError("Unsafe review.json path")
+            from .storyboard import review_state
+            review_doc = review_state(out_dir, strict=True)
+            if safe_rev.is_file():
+                prior_rev_existed = True
+                try:
+                    if safe_rev.stat().st_size <= control.SAFE_JSON_MAX_BYTES:
+                        prior_rev_text = safe_rev.read_text(encoding="utf-8")
+                except OSError:
+                    prior_rev_text = None
         safe_st = None
+        prior_st_existed = False
         if not record.get("demo"):
             safe_st = control.safe_output_child(out_dir, "state.json")
             if safe_st is None:
                 raise OSError("Unsafe state.json path")
-        prior_req, prior_req_bad = _safe_read_json_dict(safe_req)
-        prior_req_existed = safe_req.exists()
-        if record["kind"] == "film":
-            from .storyboard import review_state
-            write_json(safe_rev, review_state(out_dir, strict=True))
-        write_json(safe_req, request)
+            prior_st_existed = safe_st.exists()
+        prior_record = dict(record)
+        candidate = dict(record)
+        if not record.get("demo"):
+            candidate["state_seeded"] = True
+        candidate.pop("cleanup_failed", None)
+        candidate.pop("cleanup_resolved", None)
+        candidate.pop("stop_requested", None)
+        for stale_key in (
+            "progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny",
+            "restart_prev_operation", "restart_prev_status", "restart_prev_error",
+        ):
+            candidate.pop(stale_key, None)
+        candidate.update(
+            status="queued",
+            error=None,
+            operation=op_name,
+            operation_id=uuid.uuid4().hex,
+            restart_prev_operation=record.get("operation"),
+            restart_prev_status=record.get("status"),
+            restart_prev_error=record.get("error"),
+        )
+        # Persist queued record BEFORE mutating request.json so a crash between the two
+        # writes lands in ACTIVE_STATUSES ('queued') and heals cleanly on startup.
+        self.save(candidate)
         try:
-            candidate = dict(record)
-            if not record.get("demo"):
-                if not safe_st.exists():
-                    write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
-                candidate["state_seeded"] = True
-            candidate.pop("cleanup_failed", None)
-            candidate.pop("cleanup_resolved", None)
-            candidate.pop("stop_requested", None)
-            for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
-                candidate.pop(stale_key, None)
-            candidate.update(status="queued", error=None, operation=op_name, operation_id=uuid.uuid4().hex)
-            self.save(candidate)
+            if record["kind"] == "film":
+                write_json(safe_rev, review_doc)
+            if not record.get("demo") and not prior_st_existed:
+                write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
+            write_json(safe_req, request)
         except BaseException:
-            restore_target = control.safe_inputs_child(out_dir, "request.json")
-            if restore_target is not None:
-                if prior_req_existed and not prior_req_bad and prior_req is not None:
+            if record["kind"] == "film":
+                restore_rev = control.safe_inputs_child(out_dir, "review.json")
+                if restore_rev is not None:
                     try:
-                        write_json(restore_target, prior_req)
+                        if prior_rev_existed and prior_rev_text is not None:
+                            control.atomic_write_text_safe(restore_rev, prior_rev_text)
+                        elif not prior_rev_existed:
+                            restore_rev.unlink(missing_ok=True)
                     except OSError:
                         pass
-                elif not prior_req_existed:
-                    try:
-                        restore_target.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            try:
+                self.save(prior_record)
+            except OSError as rb_exc:
+                self.append_job_log(
+                    record["id"],
+                    f"[WARN] Failed to roll back job record after restart write error: {type(rb_exc).__name__}: {rb_exc}\n",
+                    record=prior_record,
+                )
             raise
         self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
@@ -3590,16 +3728,27 @@ class Jobs:
         def _commit_video_op(record, request, launch_env, *, lock_handle=None):
             if lock_handle is not None:
                 self._pending_worker_locks[identifier] = lock_handle
+            created_revs: list[str] = []
             try:
-                if operation == "segment":
-                    request["segment_revision"] = segments.prepare_regeneration(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
-                elif operation == "rewrite_segment":
-                    request["segment_revision"] = segments.prepare_rewrite_segment(request, number, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version, edited=edited)
-                elif operation == "rewrite_prompts":
-                    request["segment_revision"] = segments.prepare_rewrite_prompts(request, scope=scope)
-                else:
-                    segments.prepare_assembly(request, version)
-                return self.restart(record, request, launch_env)
+                with self._rollback_companion_files(
+                    Path(record["output_dir"]),
+                    record,
+                    ("segment-edit.json", "prompt-rewrite.json", "assembly-edit.json"),
+                    include_state=True,
+                    created_staged_revs=created_revs,
+                ):
+                    if operation == "segment":
+                        rev = segments.prepare_regeneration(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
+                        request["segment_revision"] = rev
+                        if isinstance(rev, str) and rev:
+                            created_revs.append(rev)
+                    elif operation == "rewrite_segment":
+                        request["segment_revision"] = segments.prepare_rewrite_segment(request, number, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version, edited=edited)
+                    elif operation == "rewrite_prompts":
+                        request["segment_revision"] = segments.prepare_rewrite_prompts(request, scope=scope)
+                    else:
+                        segments.prepare_assembly(request, version)
+                    return self.restart(record, request, launch_env)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:
@@ -4115,7 +4264,11 @@ class Jobs:
                 raise InputError("job_prefill_corrupt", detail="invalid JSON")
             if request is None:
                 raise InputError("job_prefill_missing")
-            request, pin_bad = _validate_and_pin_request(request, record)
+            request, pin_bad = _validate_and_pin_request(
+                request,
+                record,
+                allow_frame_failure_downgrade=_allow_frame_failure_downgrade(out_dir, request, record),
+            )
             if pin_bad or request is None:
                 raise InputError("job_prefill_corrupt", detail="request.json does not match job record")
             if snapshot.get("state_unreadable"):
@@ -4314,6 +4467,8 @@ class Jobs:
                     request.pop("drain_no_assemble", None)
                 if preserve_frame_edit_draft:
                     request["_restore_operation"] = "frame"
+                else:
+                    request.pop("_restore_operation", None)
             else:
                 request.pop("drain_only", None)
                 request.pop("drain_no_assemble", None)
@@ -4432,50 +4587,56 @@ class Jobs:
             if lock_handle is not None:
                 self._pending_worker_locks[identifier] = lock_handle
             try:
-                if remaining_pipeline:
-                    from . import segments
-                    segments.reconcile_pending_segment(out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments)
-                    segments.reconcile_pending_prompt_rewrite(out_dir, request, archive_single_except=0, clear_all=True, drain_siblings=has_inflight_segments)
-                if unblock_pipeline:
-                    from h3ref import film
-                    job = film.Job(out_dir)
-                    cleared_blocker = False
-                    for rec in job.state.get("segs", {}).values():
-                        if rec.pop("attempt_blocked", None) is not None:
-                            rec.pop("error", None)
-                            cleared_blocker = True
-                    if cleared_blocker:
-                        job.save()
-                if (
-                    not preserve_frame_edit_draft
-                    and request.get("operation") != "frame"
-                    and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
-                    and (out_dir / "inputs" / "frame-edit.json").exists()
+                with self._rollback_companion_files(
+                    out_dir,
+                    record,
+                    ("frame-edit.json", "segment-edit.json", "prompt-rewrite.json"),
+                    include_state=True,
                 ):
-                    from h3ref import film, frames
-                    from .storyboard import read_json, save_frame_failure
-                    pending_frame = read_json(out_dir / "inputs" / "frame-edit.json", {})
-                    if pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
-                        if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
-                            mod_err = pending_frame.get("moderation_error")
-                            err_text = pending_frame.get("error") or (
-                                str(frames.ContentPolicyError(mod_err)) if mod_err
-                                else message("frame_task_failed", record.get("lang", "en"), task=pending_frame.get("task"), reason="")
-                            )
-                            save_frame_failure(request, {**pending_frame, "prompt": pending_frame.get("prompt", "")}, err_text, mod_err)
-                        elif pending_frame.get("error") and not pending_frame.get("task"):
-                            prev_frame = pending_frame.get("previous") or {}
-                            has_valid_png = (
-                                (out_dir / "frames" / f"{pending_frame['key']}.png").is_file()
-                                and not prev_frame.get("error") and not prev_frame.get("moderation_error")
-                            )
-                            if not has_valid_png:
-                                film.Job(out_dir).put(
-                                    "frames", pending_frame["key"], prompt=pending_frame.get("prompt", ""),
-                                    error=pending_frame["error"], task=None, task_failed=False, moderation_error=None,
+                    if remaining_pipeline:
+                        from . import segments
+                        segments.reconcile_pending_segment(out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments)
+                        segments.reconcile_pending_prompt_rewrite(out_dir, request, archive_single_except=0, clear_all=True, drain_siblings=has_inflight_segments)
+                    if unblock_pipeline:
+                        from h3ref import film
+                        job = film.Job(out_dir)
+                        cleared_blocker = False
+                        for rec in job.state.get("segs", {}).values():
+                            if rec.pop("attempt_blocked", None) is not None:
+                                rec.pop("error", None)
+                                cleared_blocker = True
+                        if cleared_blocker:
+                            job.save()
+                    if (
+                        not preserve_frame_edit_draft
+                        and request.get("operation") != "frame"
+                        and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
+                        and (out_dir / "inputs" / "frame-edit.json").exists()
+                    ):
+                        from h3ref import film, frames
+                        from .storyboard import read_json, save_frame_failure
+                        pending_frame = read_json(out_dir / "inputs" / "frame-edit.json", {})
+                        if pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
+                            if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
+                                mod_err = pending_frame.get("moderation_error")
+                                err_text = pending_frame.get("error") or (
+                                    str(frames.ContentPolicyError(mod_err)) if mod_err
+                                    else message("frame_task_failed", record.get("lang", "en"), task=pending_frame.get("task"), reason="")
                                 )
-                    (out_dir / "inputs" / "frame-edit.json").unlink(missing_ok=True)
-                return self.restart(record, request, launch_env)
+                                save_frame_failure(request, {**pending_frame, "prompt": pending_frame.get("prompt", "")}, err_text, mod_err)
+                            elif pending_frame.get("error") and not pending_frame.get("task"):
+                                prev_frame = pending_frame.get("previous") or {}
+                                has_valid_png = (
+                                    (out_dir / "frames" / f"{pending_frame['key']}.png").is_file()
+                                    and not prev_frame.get("error") and not prev_frame.get("moderation_error")
+                                )
+                                if not has_valid_png:
+                                    film.Job(out_dir).put(
+                                        "frames", pending_frame["key"], prompt=pending_frame.get("prompt", ""),
+                                        error=pending_frame["error"], task=None, task_failed=False, moderation_error=None,
+                                    )
+                        (out_dir / "inputs" / "frame-edit.json").unlink(missing_ok=True)
+                    return self.restart(record, request, launch_env)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:
@@ -4532,11 +4693,8 @@ class Jobs:
     def _restore_drain_operation_if_needed(
         out_dir, record: dict, request: dict | None = None, *, persist_record=None
     ) -> None:
-        raw_fe = os.path.join(os.fspath(out_dir), "inputs", "frame-edit.json")
-        if not os.path.isfile(raw_fe):
-            return
-        fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-        if fe_path is None or not fe_path.is_file():
+        raw_req = os.path.join(os.fspath(out_dir), "inputs", "request.json")
+        if not os.path.isfile(raw_req):
             return
         req_path = control.safe_inputs_child(out_dir, "request.json")
         if req_path is None:
@@ -4552,7 +4710,16 @@ class Jobs:
             if bad or pinned is None:
                 return
             req = pinned
-        if req.get("_restore_operation") == "frame":
+        if req.get("_restore_operation") != "frame":
+            return
+        fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
+        if fe_path is None:
+            return
+        fe_doc, fe_bad = _safe_read_json_dict(fe_path)
+        if fe_bad:
+            return
+        has_unapplied_frame_edit = bool(isinstance(fe_doc, dict) and fe_doc and not fe_doc.get("applied"))
+        if has_unapplied_frame_edit:
             if persist_record is not None:
                 candidate = dict(record)
                 candidate["operation"] = "frame"
@@ -4570,10 +4737,22 @@ class Jobs:
                 write_json(req_path, restored_req)
             except (OSError, NotImplementedError):
                 pass
+        else:
+            cleaned_req = dict(req)
+            cleaned_req.pop("_restore_operation", None)
+            cleaned_req.pop("drain_only", None)
+            cleaned_req.pop("drain_no_assemble", None)
+            try:
+                write_json(req_path, cleaned_req)
+            except (OSError, NotImplementedError):
+                pass
 
     @staticmethod
     def _heal_frame_failure_downgrade_if_needed(out_dir, record: dict) -> None:
         if record.get("kind") != "film" or record.get("operation") != "frames":
+            return
+        raw_req = os.path.join(os.fspath(out_dir), "inputs", "request.json")
+        if not os.path.isfile(raw_req):
             return
         out_path = Path(out_dir)
         req_path = control.safe_inputs_child(out_path, "request.json")
@@ -4676,6 +4855,9 @@ class Jobs:
             record.pop("pid", None)
             record.pop("pid_identity", None)
             record.pop("stop_requested", None)
+        record.pop("restart_prev_operation", None)
+        record.pop("restart_prev_status", None)
+        record.pop("restart_prev_error", None)
         has_sub_unknown = False
         try:
             if not cleanup_failed and request.get("_restore_operation") and record.get("output_dir"):
@@ -4920,6 +5102,9 @@ class Jobs:
                               start_new_session=(os.name != "nt"), **popen_extra)
                 self.children[identifier] = child
                 pid_id = capture_process_identity(child.pid)
+                record.pop("restart_prev_operation", None)
+                record.pop("restart_prev_status", None)
+                record.pop("restart_prev_error", None)
                 record.update(status="running", pid=child.pid)
                 if pid_id:
                     record["pid_identity"] = pid_id
@@ -4993,11 +5178,34 @@ class Jobs:
                             self._run_states.pop(identifier, None)
                     else:
                         is_stopping = record.get("status") == "stopping"
+                        if not cleanup_failed and is_stopping and not self.closing:
+                            if exit_code == 0 and run_exception is None:
+                                self._sync_completed_outputs_on_zero_exit(request, record, lang, best_effort=True)
+                            if os.name != "nt" and lock_handle is not None and record.get("output_dir"):
+                                try:
+                                    lock_handle.close()
+                                except OSError:
+                                    pass
+                                lock_handle = None
+                                lock_busy = (
+                                    worker_locked(record["output_dir"])
+                                    if worker_locked is not _DEFAULT_WORKER_LOCKED
+                                    else probe_worker_lock(record["output_dir"]) != "unlocked"
+                                )
+                                if lock_busy:
+                                    cleanup_failed = True
+                                    local_cleanup_failed = True
+                                    cleanup_err = self.redact(
+                                        message(
+                                            "job_stop_cleanup_failed",
+                                            lang,
+                                            pid=record.get("pid") or identifier,
+                                            detail="POSIX worker.lock is still held by a detached child process",
+                                        )
+                                    )
                         if cleanup_failed:
                             record.update(status="failed", error=cleanup_err, cleanup_failed=True)
                         elif is_stopping:
-                            if not self.closing and exit_code == 0 and run_exception is None:
-                                self._sync_completed_outputs_on_zero_exit(request, record, lang, best_effort=True)
                             record.update(status="stopped", error=None)
                             self.append_job_log(identifier, message("job_stopped_logged", lang) + "\n", record=record)
                         elif self.closing:

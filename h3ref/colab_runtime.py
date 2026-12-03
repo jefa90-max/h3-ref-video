@@ -31,6 +31,7 @@ MAX_SLOT_LOGS = 200
 MIN_SLOT_LOGS = 20
 MAX_SLOT_LOGS_CEILING = 2000
 MAX_READER_LINE_BYTES = 64 * 1024
+_REDACT_OVERLAP_BYTES = 4096
 MAX_COLLECTED_BYTES = 2 * 1024 * 1024
 DRIVE_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_TIMEOUT_SEC = 600.0
@@ -236,7 +237,26 @@ class _BoundedTextCollector:
         self._tail: deque[tuple[str, int]] = deque()
         self._tail_bytes = 0
         self._pinned: deque[str] = deque(maxlen=4)
+        self._pinned_errors: deque[str] = deque(maxlen=24)
+        self._tb_capture_remaining = 0
         self._dropped = False
+
+    def _capture_traceback_lines(self, text: str) -> None:
+        if self._tb_capture_remaining <= 0 and "Traceback (most recent call last)" not in text:
+            return
+        for raw_line in text.splitlines(keepends=True):
+            if "Traceback (most recent call last)" in raw_line:
+                self._tb_capture_remaining = 12
+                snippet = raw_line[:512]
+                self._pinned_errors.append(snippet if snippet.endswith("\n") else snippet + "\n")
+                continue
+            if self._tb_capture_remaining > 0:
+                snippet = raw_line[:512]
+                self._pinned_errors.append(snippet if snippet.endswith("\n") else snippet + "\n")
+                self._tb_capture_remaining -= 1
+                stripped = raw_line.strip()
+                if stripped and not raw_line[0].isspace() and not stripped.startswith(("│", "╭", "╰")):
+                    self._tb_capture_remaining = 0
 
     def append(self, text: str) -> None:
         if not text:
@@ -244,6 +264,7 @@ class _BoundedTextCollector:
         with self._lock:
             if _TUNNEL_READY_RE.search(text):
                 self._pinned.append(text if text.endswith("\n") else text + "\n")
+            self._capture_traceback_lines(text)
             size = len(text.encode("utf-8", errors="replace"))
             if not self._dropped and self._head_bytes + size <= self._head_cap:
                 self._head.append(text)
@@ -265,9 +286,13 @@ class _BoundedTextCollector:
         with self._lock:
             if not self._dropped:
                 return "".join(self._head)
+            head_str = "".join(self._head)
             tail_str = "".join(item for item, _ in self._tail)
             pinned_str = "".join(m for m in self._pinned if m not in tail_str)
-            return "".join(self._head) + "\n...[output truncated]...\n" + pinned_str + tail_str
+            pinned_err_str = "".join(
+                m for m in self._pinned_errors if m not in tail_str and m not in head_str
+            )
+            return head_str + "\n...[output truncated]...\n" + pinned_err_str + pinned_str + tail_str
 
 
 def secondary_session_name(primary_session: str) -> str:
@@ -1109,6 +1134,26 @@ class ColabRuntimeManager:
         redactor = self._redactor
         return str(redactor(text)) if callable(redactor) else text
 
+    def _redact_truncated_head(self, head: str, overlap: str, limit: int) -> str:
+        """Redact head using bounded lookahead so secrets straddling the truncation boundary never leak."""
+        if not callable(self._redactor):
+            return head[:limit]
+        redacted_head = self._redact_text(head)
+        if overlap:
+            redacted_combined = self._redact_text(head + overlap)
+            if not redacted_combined.startswith(redacted_head):
+                max_cmp = min(len(redacted_head), len(redacted_combined))
+                diff_idx = max_cmp
+                for idx in range(max_cmp):
+                    if redacted_head[idx] != redacted_combined[idx]:
+                        diff_idx = idx
+                        break
+                marker = "[REDACTED]"
+                if limit >= len(marker):
+                    return redacted_head[: min(diff_idx, limit - len(marker))] + marker
+                return marker[:limit]
+        return redacted_head[:limit]
+
     def _bounded_logs_tail(self, slot: str = "primary", environ=None) -> tuple[list[str], bool]:
         st = self._slot(slot)
         with self._lock:
@@ -1204,8 +1249,16 @@ class ColabRuntimeManager:
                             discarding = False
                         continue
                     if not ends_nl and len(chunk) >= MAX_READER_LINE_BYTES:
-                        _handle_line(chunk + " [truncated]\n")
-                        discarding = True
+                        overlap = readline_fn(_REDACT_OVERLAP_BYTES)
+                        overlap_ends_nl = bool(overlap) and overlap.endswith("\n")
+                        safe_head = self._redact_truncated_head(
+                            chunk,
+                            (overlap or "").rstrip("\r\n"),
+                            MAX_READER_LINE_BYTES,
+                        )
+                        _handle_line(safe_head + " [truncated]\n")
+                        if overlap and not overlap_ends_nl:
+                            discarding = True
                     else:
                         _handle_line(chunk)
             except Exception:
@@ -2151,16 +2204,66 @@ class ColabRuntimeManager:
             try:
                 buf_parts: list[str] = []
                 buf_len = 0
+                pending_head: str | None = None
+                overlap_parts: list[str] = []
+                overlap_len = 0
                 tail_win = ""
                 discarding = False
                 while True:
                     ch = proc.stdout.read(1)
                     if not ch:
-                        if buf_parts:
+                        if pending_head is not None:
+                            safe_head = self._redact_truncated_head(
+                                pending_head,
+                                "".join(overlap_parts).rstrip("\r\n"),
+                                MAX_READER_LINE_BYTES,
+                            )
+                            _emit_drive_line(safe_head + " [truncated]\n")
+                        elif buf_parts:
                             _emit_drive_line("".join(buf_parts))
                         break
                     tail_win = (tail_win + ch)[-_DRIVE_PROMPT_LEN:]
                     hit_prompt = tail_win == _DRIVE_PROMPT
+                    if pending_head is not None:
+                        if ch == "\n":
+                            safe_head = self._redact_truncated_head(
+                                pending_head,
+                                "".join(overlap_parts).rstrip("\r\n"),
+                                MAX_READER_LINE_BYTES,
+                            )
+                            _emit_drive_line(safe_head + " [truncated]\n")
+                            pending_head = None
+                            overlap_parts.clear()
+                            overlap_len = 0
+                            tail_win = ""
+                        elif hit_prompt:
+                            overlap_parts.append(ch)
+                            safe_head = self._redact_truncated_head(
+                                pending_head,
+                                "".join(overlap_parts).rstrip("\r\n"),
+                                MAX_READER_LINE_BYTES,
+                            )
+                            _emit_drive_line(safe_head + " [truncated]\n")
+                            _emit_drive_line(_DRIVE_PROMPT)
+                            pending_head = None
+                            overlap_parts.clear()
+                            overlap_len = 0
+                            tail_win = ""
+                        else:
+                            overlap_parts.append(ch)
+                            overlap_len += len(ch)
+                            if overlap_len >= _REDACT_OVERLAP_BYTES:
+                                safe_head = self._redact_truncated_head(
+                                    pending_head,
+                                    "".join(overlap_parts).rstrip("\r\n"),
+                                    MAX_READER_LINE_BYTES,
+                                )
+                                _emit_drive_line(safe_head + " [truncated]\n")
+                                pending_head = None
+                                overlap_parts.clear()
+                                overlap_len = 0
+                                discarding = True
+                        continue
                     if discarding:
                         if ch == "\n":
                             discarding = False
@@ -2178,10 +2281,11 @@ class ColabRuntimeManager:
                         buf_len = 0
                         tail_win = ""
                     elif buf_len >= MAX_READER_LINE_BYTES:
-                        _emit_drive_line("".join(buf_parts) + " [truncated]\n")
+                        pending_head = "".join(buf_parts)
                         buf_parts.clear()
                         buf_len = 0
-                        discarding = True
+                        overlap_parts.clear()
+                        overlap_len = 0
             except Exception:
                 pass
 

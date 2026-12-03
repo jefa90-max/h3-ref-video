@@ -11387,6 +11387,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             req_c = self._seed_two_shot_film(out_c)
             req_c.update(operation="pipeline", drain_only=True, drain_no_assemble=True, _restore_operation="frame")
             (out_c / "inputs" / "request.json").write_text(json.dumps(req_c), encoding="utf-8")
+            (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
             (out_c / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             (st_c / "jobs" / "dgc1.json").write_text(
                 json.dumps({

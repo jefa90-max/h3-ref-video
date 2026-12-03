@@ -418,6 +418,70 @@ def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
     return resolved
 
 
+_DIR_FD_SUPPORTS = getattr(os, "supports_dir_fd", set())
+_POSIX_DIR_FD_CAPABLE = bool(
+    os.open in _DIR_FD_SUPPORTS
+    and os.lstat in _DIR_FD_SUPPORTS
+    and os.unlink in _DIR_FD_SUPPORTS
+    and (os.replace in _DIR_FD_SUPPORTS or os.rename in _DIR_FD_SUPPORTS)
+    and os.mkdir in _DIR_FD_SUPPORTS
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
+def _supports_posix_dir_fd_ops() -> bool:
+    return os.name != "nt" and _POSIX_DIR_FD_CAPABLE
+
+
+def _open_safe_inputs_dir_fd(out_dir: Path | str, *, create_inputs: bool = False) -> int:
+    """Traverse every path component of <out_dir>/inputs with O_DIRECTORY|O_NOFOLLOW and return its dir_fd."""
+    raw_root = os.fspath(out_dir)
+    if "\x00" in raw_root or ".." in Path(raw_root).parts:
+        raise PermissionError("unsafe output_dir traversal")
+    root = Path(raw_root)
+    if is_reparse_or_symlink(root) or is_reparse_or_symlink(root / "inputs"):
+        raise PermissionError(f"unsafe symlink or junction under {root}")
+    norm = _normalize_platform_root_alias(root)
+    parts = norm.parts
+    if not parts:
+        raise PermissionError("unsafe output_dir")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for part in (*parts[1:], "inputs"):
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                if not create_inputs:
+                    raise
+                try:
+                    os.mkdir(part, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+                try:
+                    nxt = os.open(part, dir_flags, dir_fd=dfd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise PermissionError(f"unsafe symlinked path component: {part}") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError(f"unsafe symlinked path component: {part}") from exc
+                raise
+            os.close(dfd)
+            dfd = nxt
+        out_fd = dfd
+        dfd = -1
+        return out_fd
+    finally:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
     """Open <out_dir>/inputs/<name> read-only by traversing every directory component with O_NOFOLLOW.
 
@@ -436,11 +500,6 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
         and hasattr(os, "O_DIRECTORY")
         and hasattr(os, "O_NOFOLLOW")
     ):
-        norm = _normalize_platform_root_alias(root)
-        parts = norm.parts
-        if not parts:
-            raise PermissionError("unsafe output_dir")
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         file_flags = (
             os.O_RDONLY
             | getattr(os, "O_BINARY", 0)
@@ -448,19 +507,8 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
             | os.O_NOFOLLOW
             | getattr(os, "O_CLOEXEC", 0)
         )
-        dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        dfd = _open_safe_inputs_dir_fd(root, create_inputs=False)
         try:
-            for part in (*parts[1:], "inputs"):
-                try:
-                    nxt = os.open(part, dir_flags, dir_fd=dfd)
-                except FileNotFoundError:
-                    raise
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        raise PermissionError(f"unsafe symlinked path component: {part}") from exc
-                    raise
-                os.close(dfd)
-                dfd = nxt
             try:
                 return os.open(name, file_flags, dir_fd=dfd)
             except FileNotFoundError:
@@ -470,11 +518,10 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
                     raise PermissionError(f"unsafe symlinked leaf: {name}") from exc
                 raise
         finally:
-            if dfd >= 0:
-                try:
-                    os.close(dfd)
-                except OSError:
-                    pass
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
     req_path = safe_inputs_child(root, name)
     if req_path is None:
         raise PermissionError("unsafe inputs path")
@@ -533,7 +580,7 @@ def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
 
 def write_control_file(job_dir: Path | str, payload: dict) -> Path:
     """Atomically write inputs/control.json without following symlinks or fixed .tmp paths."""
-    inputs_dir, ctrl_path = _assert_safe_control_parent(job_dir)
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -541,12 +588,62 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
+    if _supports_posix_dir_fd_ops():
+        root = Path(job_dir)
+        if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+            raise OSError(f"Refusing symlinked job directory: {root}")
+        ctrl_path = root / "inputs" / "control.json"
+        inputs_dfd = _open_safe_inputs_dir_fd(root, create_inputs=True)
+        tmp_name = f".control.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        fd = -1
+        created_tmp = False
+        try:
+            try:
+                st = os.lstat("control.json", dir_fd=inputs_dfd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(f"Refusing symlinked control file: {ctrl_path}")
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=inputs_dfd)
+            created_tmp = True
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(raw_bytes)
+                handle.flush()
+            try:
+                st = os.lstat("control.json", dir_fd=inputs_dfd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(f"Refusing symlinked control file: {ctrl_path}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, "control.json", src_dir_fd=inputs_dfd, dst_dir_fd=inputs_dfd)
+            created_tmp = False
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created_tmp:
+                try:
+                    os.unlink(tmp_name, dir_fd=inputs_dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                os.close(inputs_dfd)
+            except OSError:
+                pass
+        return ctrl_path
+
+    inputs_dir, ctrl_path = _assert_safe_control_parent(job_dir)
     tmp_path = inputs_dir / f".control.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     fd = os.open(str(tmp_path), flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
             fd = -1
-            handle.write(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+            handle.write(raw_bytes)
             handle.flush()
         if is_reparse_or_symlink(ctrl_path):
             raise OSError(f"Refusing symlinked control file: {ctrl_path}")
@@ -567,6 +664,33 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
 
 def unlink_control_file(job_dir: Path | str) -> None:
     root = Path(job_dir)
+    if _supports_posix_dir_fd_ops():
+        if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+            return
+        try:
+            inputs_dfd = _open_safe_inputs_dir_fd(root, create_inputs=False)
+        except OSError:
+            return
+        try:
+            try:
+                st = os.lstat("control.json", dir_fd=inputs_dfd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode):
+                return
+            try:
+                os.unlink("control.json", dir_fd=inputs_dfd)
+            except FileNotFoundError:
+                return
+        except OSError:
+            return
+        finally:
+            try:
+                os.close(inputs_dfd)
+            except OSError:
+                pass
+        return
+
     inputs_dir = root / "inputs"
     if _has_symlink_ancestor(root) or is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         return

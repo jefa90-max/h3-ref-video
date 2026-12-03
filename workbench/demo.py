@@ -127,11 +127,13 @@ def run(request):
     (out / "plan.json").write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
     if request["kind"] == "film":
         from .storyboard import frame_records, plan
-        from .jobs import write_json
-        records = frame_records(request)
+        from .jobs import _validate_json_payload_size, write_json
+        records = frame_records(request, strict=True)
         for description in plan(request)[3]:
             records.setdefault(description["key"], {"prompt": description["prompt"], "file": description["path"], "cny": 0})
-        write_json(out / "inputs" / "demo-frames.json", {"frames": records})
+        demo_payload = {"frames": records}
+        _validate_json_payload_size(demo_payload, field="request", max_bytes=control.SAFE_JSON_MAX_BYTES)
+        write_json(out / "inputs" / "demo-frames.json", demo_payload)
     if request.get("operation") == "frames":
         log("frames_ready")
         return

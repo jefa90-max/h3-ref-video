@@ -1534,8 +1534,12 @@ def create_app(storage=None, env_path=None):
             raise InputError("film_invalid", detail="unreadable request.json")
         if not isinstance(saved.get("output_dir"), str) or not saved["output_dir"].strip():
             raise InputError("film_invalid", detail="invalid request.json")
-        from .jobs import _validate_and_pin_request
-        safe_saved, pin_bad = _validate_and_pin_request(saved, record)
+        from .jobs import _allow_frame_failure_downgrade, _validate_and_pin_request
+        safe_saved, pin_bad = _validate_and_pin_request(
+            saved,
+            record,
+            allow_frame_failure_downgrade=_allow_frame_failure_downgrade(out, saved, record),
+        )
         if pin_bad or safe_saved is None:
             raise InputError("film_invalid", detail="invalid request.json")
         references = character_references(safe_saved, identifier)
@@ -1566,8 +1570,12 @@ def create_app(storage=None, env_path=None):
             or saved.get("frames") not in ("shot", "first", "none")
         ):
             raise InputError("film_invalid", detail="invalid request.json")
-        from .jobs import _validate_and_pin_request
-        safe_saved, pin_bad = _validate_and_pin_request(saved, record)
+        from .jobs import _allow_frame_failure_downgrade, _validate_and_pin_request
+        safe_saved, pin_bad = _validate_and_pin_request(
+            saved,
+            record,
+            allow_frame_failure_downgrade=_allow_frame_failure_downgrade(out, saved, record),
+        )
         if pin_bad or safe_saved is None:
             raise InputError("film_invalid", detail="invalid request.json")
         try:

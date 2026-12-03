@@ -1,6 +1,7 @@
 """Review individual frames using the original film/frames APIs, never a second generator."""
 import json
 import hashlib
+import math
 import os
 import shutil
 import stat
@@ -110,7 +111,17 @@ def plan(request, check_images=True, *, records=None):
     return script, segments, pictures, descriptions
 
 
-def frame_records(request):
+def _finite_cost(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def frame_records(request, *, strict: bool = False):
     out = Path(request["output_dir"])
     path = (
         control.safe_inputs_child(out, "demo-frames.json")
@@ -118,10 +129,24 @@ def frame_records(request):
         else control.safe_output_child(out, "state.json")
     )
     if path is None:
+        if strict:
+            raise OSError(f"Unsafe frame records path under {out}")
         return {}
-    raw, _ = read_json_safe(path, {"frames": {}})
-    frames_map = raw.get("frames") if isinstance(raw, dict) else {}
+    raw, bad = read_json_safe(path, {"frames": {}})
+    if bad:
+        if strict:
+            raise OSError(f"Unreadable frame records: {path}")
+        return {}
+    if not isinstance(raw, dict):
+        if strict:
+            raise OSError(f"Invalid frame records object: {path}")
+        return {}
+    frames_map = raw.get("frames")
+    if frames_map is None:
+        return {}
     if not isinstance(frames_map, dict):
+        if strict:
+            raise OSError(f"Invalid frames map in {path}")
         return {}
     return {k: v for k, v in frames_map.items() if isinstance(v, dict)}
 
@@ -208,7 +233,7 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
         raw_prompt = pending_for_key.get("prompt") or rec.get("failed_prompt") or rec.get("prompt", description["prompt"])
         description.update(prompt=frames.without_anchor_reference(raw_prompt),
                            url=urls.get(description["path"]), error=error,
-                           cny=rec.get("cny"),
+                           cny=_finite_cost(rec.get("cny")),
                            moderation_failed=bool(rec.get("moderation_error") or pending_for_key.get("moderation_error")),
                            task_pending=task_pending, submission_unknown=submission_unknown,
                            editable=can_edit and not missing, missing_references=missing,
@@ -389,15 +414,23 @@ def regenerate(request):
     if not target.exists():
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]
+    prev_cny = _finite_cost(previous.get("cny")) or 0.0
+    pend_cny = _finite_cost(pending.get("cny")) or 0.0
+    total_cny = prev_cny + pend_cny
+    if not math.isfinite(total_cny):
+        total_cny = 0.0
     updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
-               "cny": float(previous.get("cny") or 0) + float(pending["cny"]), "revision": pending["revision"],
+               "cny": total_cny, "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
     if "character_reference_paths" in pending:
         updated["character_reference_paths"] = pending["character_reference_paths"]
     if request["demo"]:
-        records = frame_records(request)
+        from .jobs import _validate_json_payload_size
+        records = frame_records(request, strict=True)
         records[pending["key"]] = updated
-        write_json(out / "inputs" / "demo-frames.json", {"frames": records})
+        demo_payload = {"frames": records}
+        _validate_json_payload_size(demo_payload, field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
+        write_json(out / "inputs" / "demo-frames.json", demo_payload)
     else:
         job = film.Job(out)
         job.put("frames", pending["key"], **updated)
