@@ -718,7 +718,7 @@ class Jobs:
             fallback_error = message("frame_submission_unlocked", lang)
             if pending_unknown:
                 updated_pending = {**pending_frame, "submission_unknown": False}
-                if not updated_pending.get("error") and not updated_pending.get("moderation_error") and not has_image:
+                if not updated_pending.get("error") and not updated_pending.get("moderation_error") and not updated_pending.get("downloaded"):
                     updated_pending["error"] = fallback_error
                 write_json(pending_path, updated_pending)
             if state_unknown:

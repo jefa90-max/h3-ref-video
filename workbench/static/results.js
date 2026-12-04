@@ -149,12 +149,11 @@ function createStoryboardCard(frame, job, carousel) {
     });
     unlockButton.addEventListener("click", async () => {
       if (unlockButton.disabled || !confirmBox.checked) return;
-      const wasExpanded = state.expandedFrames.has(frame.key);
-      state.expandedFrames.add(frame.key);
-      const updated = await runJobAction(`/api/jobs/${encodeURIComponent(job.id)}/frames/${encodeURIComponent(frame.key)}/unlock`, {
-        confirmed_not_accepted: true,
-      });
-      if (!updated && !wasExpanded) state.expandedFrames.delete(frame.key);
+      const updated = await runJobAction(
+        `/api/jobs/${encodeURIComponent(job.id)}/frames/${encodeURIComponent(frame.key)}/unlock`,
+        { confirmed_not_accepted: true },
+        () => { state.expandedFrames.add(frame.key); },
+      );
       if (updated && typeof showMessage === "function") showMessage(t("frameUnlockedNotice", { frame: frame.key }));
     });
     recovery.append(confirmLabel, unlockButton, element("p", "hint", t("frameUnlockHint")));
@@ -443,7 +442,7 @@ async function refreshJob() {
   }
 }
 
-async function runJobAction(url, payload) {
+async function runJobAction(url, payload, onAccepted = null) {
   if (state.submitting || running(state.selectedJob)) return;
   clearTimeout(state.pollTimer);
   state.jobRevision += 1;
@@ -454,6 +453,7 @@ async function runJobAction(url, payload) {
   try {
     state.selectedJob = await post(url, payload);
     accepted = state.selectedJob;
+    if (typeof onAccepted === "function") onAccepted(accepted);
     renderJob(state.selectedJob);
     if (running(state.selectedJob)) schedulePoll();
   } catch (error) { failed = true; showError(error); }
