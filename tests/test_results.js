@@ -424,6 +424,7 @@ for (const language of ["en", "zh-CN"]) {
     const baseFrame = {
       key: "s1-1", segment: 1, shot: 1, prompt: "Shot 1", version: null, url: null,
       error: null, moderation_failed: false, task_pending: false, submission_unknown: true,
+      unlock_token: "tok-s1-1",
       editable: false, references_editable: false, references: [], missing_references: [],
     };
     const baseJob = {
@@ -458,6 +459,7 @@ for (const language of ["en", "zh-CN"]) {
           storyboard: [{
             ...baseFrame,
             submission_unknown: false,
+            unlock_token: null,
             error: "Unlocked for manual retry",
             editable: true,
             references_editable: true,
@@ -494,7 +496,7 @@ for (const language of ["en", "zh-CN"]) {
     await unlockBtn.events.click();
     assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{
       url: "/api/jobs/job-unlock/frames/s1-1/unlock",
-      payload: { confirmed_not_accepted: true },
+      payload: { confirmed_not_accepted: true, unlock_token: "tok-s1-1" },
     }]);
     assert.equal(notices.at(-1), messages.frameUnlockedNotice.replace("{frame}", "s1-1"));
 
@@ -555,6 +557,7 @@ test("unlock failure rolls back auto-expand without false notice and locks contr
   const baseFrame = {
     key: "s1-1", segment: 1, shot: 1, prompt: "Shot 1", version: null, url: null,
     error: null, moderation_failed: false, task_pending: false, submission_unknown: true,
+    unlock_token: "tok-err-1",
     editable: false, references_editable: false, references: [], missing_references: [],
   };
   const baseJob = {
@@ -681,5 +684,123 @@ test("unlock failure rolls back auto-expand without false notice and locks contr
     "Errorless task_pending frame must display frameTaskPending guidance");
   assert.equal(pendingNodes.some((n) => n.textContent.startsWith(reasonPrefix)), false,
     "Errorless task_pending frame must not render a blank Reason line");
+});
+
+test("unlock resets checkbox when unlock_token changes and skips auto-expand when unlocked frame stays blocked", async () => {
+  const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+      value: "", checked: false, hidden: false, disabled: false, open: false,
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      replaceChild(nextNode, oldNode) {
+        const idx = this.children.indexOf(oldNode);
+        if (idx >= 0) this.children[idx] = nextNode;
+      },
+      addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      removeAttribute(k) { delete this.attributes[k]; },
+    };
+    nodes.push(node);
+    return node;
+  }
+  const ids = new Map();
+  const select = (id) => {
+    if (!ids.has(id)) ids.set(id, element("div"));
+    return ids.get(id);
+  };
+  select("results-page").dataset.jobId = "job-unlock-token";
+  const posted = [];
+  const notices = [];
+  const makeJob = (frameOverrides = {}) => ({
+    id: "job-unlock-token", kind: "film", status: "failed", demo: false, operation: "frame",
+    created_at: 1, output_dir: "/tmp/job-unlock-token", logs: "", report: "", artifacts: [],
+    progress: { frames: 0, clips: 0 }, can_continue: false, review_needed: false,
+    can_assemble: false, can_resume_video: false, can_resume_frames: false, can_resume_pipeline: false,
+    review: { kind: "frames", total: 2, ready: false, complete: false, version: "v1" },
+    character_references: [],
+    storyboard: [{
+      key: "s1-2", segment: 1, shot: 2, prompt: "Shot 2", version: null, url: null,
+      error: "SSL EOF", moderation_failed: false, task_pending: false, submission_unknown: true,
+      unlock_token: "tok-attempt-1",
+      editable: false, references_editable: false, references: [], missing_references: [],
+      ...frameOverrides,
+    }],
+    segments: [],
+  });
+  let currentJob = makeJob();
+  const state = { language: "en", messages };
+  const context = vm.createContext({
+    state, $: select, element, renderPage: null,
+    document: {
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((node) => node.className.split(" ").includes(selector.slice(1))),
+    },
+    window: { addEventListener() {} },
+    t: (key, values = {}) => messages[key].replace(/\{(\w+)\}/g, (_, name) => values[name] ?? ""),
+    running: (job) => ["queued", "running"].includes(job?.status),
+    renderConfig() {}, showError(e) { throw e; }, showMessage(m) { notices.push(m); }, clearNotices() {},
+    dateLabel: () => "", initializePagination() {}, renderPagination() {},
+    initializeVideoSegments() {}, renderResultTabs() {}, renderVideoSegments() {},
+    pauseSegmentPlayers() {}, destroySegmentPlayers() {},
+    setTimeout: () => 1, clearTimeout() {},
+    loadLanguage: async () => {},
+    request: async (url) => (url === "/api/bootstrap" ? { config: {}, jobs: [] } : structuredClone(currentJob)),
+    post: async (url, payload) => {
+      posted.push({ url, payload });
+      return makeJob({ submission_unknown: false, unlock_token: null, editable: false, references_editable: false });
+    },
+  });
+  for (const script of ["frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+  let cardNodes = descendants(select("storyboard-cards").children[0]);
+  let checkbox = cardNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  let unlockBtn = cardNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  checkbox.checked = true;
+  checkbox.events.change();
+  assert.equal(unlockBtn.disabled, false);
+
+  // When a newer unknown submission arrives with a new unlock_token, polling rebuilds the card and resets confirmation
+  currentJob = makeJob({ unlock_token: "tok-attempt-2" });
+  await context.refreshJob();
+  cardNodes = descendants(select("storyboard-cards").children[0]);
+  checkbox = cardNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  unlockBtn = cardNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  assert.equal(checkbox.checked, false, "New unlock_token must reset confirmation checkbox");
+  assert.equal(unlockBtn.disabled, true, "New unlock_token must re-disable unlock button");
+
+  // Re-confirm for attempt 2 and unlock; because s1-2 stays non-editable, do not auto-expand or claim ready to regenerate
+  checkbox.checked = true;
+  checkbox.events.change();
+  await unlockBtn.events.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{
+    url: "/api/jobs/job-unlock-token/frames/s1-2/unlock",
+    payload: { confirmed_not_accepted: true, unlock_token: "tok-attempt-2" },
+  }]);
+  assert.equal(state.expandedFrames.has("s1-2"), false, "Unlocked frame that remains non-editable must not auto-expand");
+  const afterNodes = descendants(select("storyboard-cards").children[0]);
+  assert.equal(afterNodes.find((n) => n.tag === "details").open, false);
+  assert.equal(notices.at(-1), messages.frameUnlockedStillBlockedNotice.replace("{frame}", "s1-2"));
+
+  // Missing unlock_token prevents enabling or submitting unlock
+  const missingTokenCard = context.createStoryboardCard(
+    { ...currentJob.storyboard[0], unlock_token: null },
+    currentJob,
+    false,
+  );
+  const missingNodes = descendants(missingTokenCard);
+  const missingCheckbox = missingNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  const missingUnlockBtn = missingNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  missingCheckbox.checked = true;
+  missingCheckbox.events.change();
+  assert.equal(missingUnlockBtn.disabled, true, "Missing unlock_token must keep unlock button disabled");
 });
 
