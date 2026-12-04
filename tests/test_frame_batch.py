@@ -1092,7 +1092,7 @@ class BatchTaskRecovery(unittest.TestCase):
         launch.assert_called_once()
 
     def _unknown_batch_unlock(self, status="interrupted"):
-        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", submission_unknown=True, submission_attempt="a1")
+        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", task=None, submission_unknown=True, submission_attempt="a1")
         record = self.jobs.find(self.identifier)
         record.update(status=status, has_unsettled_tasks=True, state_unreadable=False)
         self.jobs.save(record)
@@ -1100,6 +1100,66 @@ class BatchTaskRecovery(unittest.TestCase):
         return f"/api/jobs/{self.identifier}/frames/s1-1/unlock", {
             "confirmed_not_accepted": True, "unlock_token": lock_id,
         }
+
+    def test_unlock_rejects_stale_batch_attempt(self):
+        url, payload = self._unknown_batch_unlock()
+        stale_lock_id = payload["unlock_token"]
+        film.Job(self.out).put("frames", "s1-1", submission_attempt="a2")
+        state_path = self.out / "state.json"
+        before_state = state_path.read_bytes()
+        lock_id = self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"]
+        self.assertNotEqual(stale_lock_id, lock_id)
+
+        response = self.client.post(url, json=payload, headers={**self.headers, "Accept-Language": "en"})
+        self.assertEqual(response.status_code, 400, response.json)
+        self.assertEqual(response.json["error"], storyboard.message("frame_unlock_stale", "en", frame="s1-1"))
+        self.assertEqual(state_path.read_bytes(), before_state)
+        self.assertEqual(self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"], lock_id)
+
+    def _add_unknown_frame_edit(self):
+        pending_path = self.out / "inputs" / "frame-edit.json"
+        pending_path.write_text(json.dumps({
+            "key": "s1-1", "prompt": "Edited shot", "applied": False, "task": None,
+            "submission_unknown": True, "submission_attempt": "edit-a1",
+        }), encoding="utf-8")
+        return pending_path
+
+    def test_unlock_clears_both_unknown_submissions(self):
+        url, payload = self._unknown_batch_unlock()
+        pending_path = self._add_unknown_frame_edit()
+        payload["unlock_token"] = self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"]
+        self.assertRegex(payload["unlock_token"], r"^[0-9a-f]{24}$")
+
+        response = self.client.post(url, json=payload, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        pending = json.loads(pending_path.read_bytes())
+        batch = film.Job(self.out).state["frames"]["s1-1"]
+        lang = self.jobs.find(self.identifier)["lang"]
+        for saved in (pending, batch):
+            self.assertIs(saved["submission_unknown"], False)
+            self.assertIsNone(saved["submission_attempt"])
+            self.assertEqual(saved["error"], storyboard.message("frame_submission_unlocked", lang))
+        self.assertIs(pending["submission_unlocked"], True)
+        self.assertIsNone(response.json["storyboard"][0]["unlock_token"])
+        log_path = self.jobs.storage / "jobs" / f"{self.identifier}.log"
+        self.assertIn(storyboard.message("frame_submission_unlocked_log", lang, frame="s1-1"),
+                      log_path.read_text(encoding="utf-8"))
+
+    def test_unlock_rejects_single_source_token_when_both_submissions_unknown(self):
+        url, payload = self._unknown_batch_unlock()
+        pending_path = self._add_unknown_frame_edit()
+        state_path = self.out / "state.json"
+        before_pending = pending_path.read_bytes()
+        before_state = state_path.read_bytes()
+        lock_id = self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"]
+        self.assertNotEqual(payload["unlock_token"], lock_id)
+
+        response = self.client.post(url, json=payload, headers={**self.headers, "Accept-Language": "en"})
+        self.assertEqual(response.status_code, 400, response.json)
+        self.assertEqual(response.json["error"], storyboard.message("frame_unlock_stale", "en", frame="s1-1"))
+        self.assertEqual(pending_path.read_bytes(), before_pending)
+        self.assertEqual(state_path.read_bytes(), before_state)
+        self.assertEqual(self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"], lock_id)
 
     def test_unlock_paused_or_stopped_batch_allows_delete_and_downgrade(self):
         from scripts.prepare_downgrade import prepare_downgrade

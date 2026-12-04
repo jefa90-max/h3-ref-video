@@ -142,6 +142,21 @@ class ControlModuleTest(unittest.TestCase):
                     self.assertTrue(control.should_pause(job_dir))
             self.assertEqual(calls["n"], 3)
 
+    def test_should_pause_uses_safe_inputs_open_and_ignores_missing_control(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            _write_control(job_dir, "pause", "op-safe")
+            with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-safe"}), \
+                 mock.patch.object(control, "open_safe_inputs_file", wraps=control.open_safe_inputs_file) as safe_open, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertTrue(control.should_pause(job_dir))
+                safe_open.assert_called_once_with(job_dir, "control.json")
+                (job_dir / "inputs" / "control.json").unlink()
+                self.assertFalse(control.should_pause(job_dir))
+                self.assertEqual(stderr.getvalue(), "")
+
     def test_emit_paused_diagnostic_writes_only_to_stderr(self):
         from h3ref import control
 
@@ -2314,7 +2329,7 @@ class DowngradeAndWindowsPackageTest(unittest.TestCase):
                 rec = json.loads((storage / "jobs" / f"{jid}.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec["status"], "interrupted")
 
-    # Value: protects=scripts/prepare_downgrade.py blocks errorless pending inputs/frame-edit.json tasks and leaves disk untouched under --dry-run; fails_when=_find_errorless_pending_frames ignores unapplied frame-edit.json tasks or --dry-run mutates job records on disk; why_new=prior downgrade tests only seed pending tasks in state.json and never assert --dry-run CLI leaves job JSON unchanged; seam=none; no_claim=real Windows single-instance lock contention across processes (runs scripts/prepare_downgrade.py subprocess on temp storage)
+    # Value: protects=scripts/prepare_downgrade.py blocks errorless pending inputs/frame-edit.json tasks and leaves disk untouched under --dry-run; fails_when=the downgrade scan ignores unapplied frame-edit.json tasks or --dry-run mutates job records on disk; why_new=prior downgrade tests only seed pending tasks in state.json and never assert --dry-run CLI leaves job JSON unchanged; seam=none; no_claim=real Windows single-instance lock contention across processes (runs scripts/prepare_downgrade.py subprocess on temp storage)
     def test_prepare_downgrade_blocks_errorless_frame_edit_and_dry_run_leaves_disk_unchanged(self):
         import subprocess
 
@@ -6396,11 +6411,17 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
                 outside.write_text(json.dumps({"action": "pause", "operation_id": "op-1"}), encoding="utf-8")
                 ctrl.unlink()
                 os.symlink(outside, ctrl)
-                with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                     self.assertFalse(control.should_pause(job))
+                    self.assertIn("unsafe control file", stderr.getvalue())
 
-                # 4. FIFO at inputs/control.json does not hang should_pause().
+                # 4. Other non-regular control files are rejected, including a FIFO without hanging.
                 ctrl.unlink()
+                ctrl.mkdir()
+                with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertFalse(control.should_pause(job))
+                    self.assertIn("unsafe control file", stderr.getvalue())
+                ctrl.rmdir()
                 os.mkfifo(ctrl)
                 done = threading.Event()
                 res = {}
@@ -7116,8 +7137,7 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             self.assertEqual(r_fg.status_code, 400)
             self.assertEqual(r_fg.get_json()["code"], "job_delete_unsettled_tasks")
 
-            # 4. Symlinked out/inputs -> external dir must mark unreadable=True in unsettled_tasks(),
-            #    _snapshot(), AND prepare_downgrade._find_errorless_pending_frames()!
+            # 4. Symlinked inputs must be unreadable to snapshots and block downgrade.
             if os.name != "nt":
                 ext_inputs = root / "ext_inputs"
                 ext_inputs.mkdir()
@@ -7130,8 +7150,6 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
                 os.symlink(ext_inputs, sym_out / "inputs")
                 _, unr_ut = jobs_mod.unsettled_tasks(sym_out, "film")
                 self.assertTrue(unr_ut)
-                _, unr_dg = dg_mod._find_errorless_pending_frames(sym_out)
-                self.assertTrue(unr_dg)
                 rec_sym = {
                     "id": "sym1", "kind": "one", "demo": False, "output_dir": str(sym_out),
                     "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,
@@ -7139,6 +7157,9 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
                 }
                 jobs.records["sym1"] = rec_sym
                 jobs.save(rec_sym)
+                count, _, blockers = dg_mod.prepare_downgrade(jobs.storage, dry_run=True)
+                self.assertEqual(count, 0)
+                self.assertTrue(any("job sym1: inputs directory is unreadable" in item for item in blockers), blockers)
                 snap_sym = client.get("/api/jobs/sym1", headers=headers).get_json()
                 self.assertTrue(snap_sym["state_unreadable"])
                 self.assertNotIn("SECRET_EXT", str(snap_sym.get("title") or ""))
@@ -8313,7 +8334,9 @@ class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCas
 
             # 2. unsettled_tasks, disk summary, and prepare_downgrade mark ancestor symlink unreadable.
             self.assertEqual(jobs_mod.unsettled_tasks(aliased_out, "film"), ([], True))
-            self.assertEqual(dg_mod._find_errorless_pending_frames(aliased_out), ([], True))
+            count, _, blockers = dg_mod.prepare_downgrade(runner.storage, dry_run=True)
+            self.assertEqual(count, 0)
+            self.assertTrue(any("job anc1: output_dir is unreadable" in item for item in blockers), blockers)
             snap = runner.snapshot("anc1", include_logs=False)
             self.assertTrue(snap["state_unreadable"])
             self.assertEqual(snap["report"], "")
@@ -14372,6 +14395,37 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
             self.assertNotIn(near_prefix, dm_logs)
             self.assertIn("[REDACTED]", dm_logs)
 
+    def test_colab_readers_redact_before_pinning_truncated_traceback(self):
+        from h3ref import colab_runtime
+
+        redacted_needle = "demo-colab-marker-00001"
+        needle_prefix = redacted_needle[:12]
+        stream = (
+            "Traceback (most recent call last)\n"
+            + " " * (512 - len(needle_prefix)) + redacted_needle + "\n"
+            + "Tail output " + "x" * 1024 + "\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(
+                Path(tmp), redactor=lambda text: text.replace(redacted_needle, "[REDACTED]"),
+            )
+            for command in ("exec", "drivemount"):
+                with self.subTest(command=command):
+                    proc = mock.Mock(stdout=io.StringIO(stream), stdin=None, returncode=0)
+                    proc.poll.return_value = 0
+                    proc.wait.return_value = 0
+                    with mock.patch.object(colab_runtime, "MAX_COLLECTED_BYTES", 2048), \
+                         mock.patch.object(colab_runtime.subprocess, "Popen", return_value=proc):
+                        if command == "exec":
+                            rc, collected = mgr._run_command("colab", "oauth", ["exec", "-s", "s1"], environ={})
+                        else:
+                            rc, collected, timed_out = mgr._run_drivemount_once("colab", "oauth", "s1", {})
+                            self.assertFalse(timed_out)
+                    self.assertEqual(rc, 0)
+                    self.assertIn("[output truncated]", collected)
+                    self.assertIn("[REDACTED]", collected)
+                    self.assertNotIn(needle_prefix, collected)
+
     @unittest.skipIf(os.name == "nt", "POSIX dir_fd TOCTOU symlink-swap test")
     def test_07_write_control_file_pins_inputs_dirfd_against_toctou_symlink_swap(self):
         """Item 7: write_control_file pins inputs dir_fd so swapping job_dir/inputs to a symlink mid-write never redirects to victim dir."""
@@ -16608,6 +16662,195 @@ class ShipStep7Pass3AuditGapsTest(unittest.TestCase):
             control.safe_unlink_child(parent, "data.bin")
             self.assertFalse(reg.exists())
             self.assertEqual(sorted(control.safe_list_children(parent)), ["dir-link", "leaf-link", "real-sub"])
+
+
+class PreLandingRecoveryRegressionsTest(unittest.TestCase):
+    def setUp(self):
+        from workbench.server import create_app
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.comfy_url = "http://127.0.0.1:8188"
+        env_path = self.root / ".env"
+        env_path.write_text(f"COMFYUI_URL={self.comfy_url}\nAPIMART_API_KEY=test-am\n", encoding="utf-8")
+        self.app = create_app(self.root / "storage", env_path)
+        self.jobs = self.app.extensions["jobs"]
+        self.addCleanup(self.jobs.close)
+
+    def _film_job(self, identifier, operation, *, status="paused", separate_segments=False, **request_fields):
+        script = _sample_film(self.root, shots=2)
+        if separate_segments:
+            for index, shot in enumerate(script["shots"]):
+                shot.update(start=index * 10, end=(index + 1) * 10)
+        out = self.root / identifier
+        inputs_dir = out / "inputs"
+        inputs_dir.mkdir(parents=True)
+        request = {
+            "kind": "film", "demo": False, "operation": operation, "frames": "shot",
+            "output_dir": str(out), "film": script, "lang": "en", **request_fields,
+        }
+        (inputs_dir / "film.json").write_text(json.dumps(script), encoding="utf-8")
+        (inputs_dir / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        record = {
+            "id": identifier, "kind": "film", "demo": False, "output_dir": str(out), "status": status,
+            "created_at": "2026-12-01T00:00:00+0000", "error": None,
+            "lang": "en", "operation": operation, "operation_id": f"op-{identifier}",
+        }
+        self.jobs.records[identifier] = record
+        self.jobs.save(record)
+        return out, request
+
+    def _stage_segment(self, out, number, staged, **pending_fields):
+        revision = "prelanding"
+        inputs_dir = out / "inputs"
+        staged_dir = inputs_dir / f"segment-{revision}"
+        staged_dir.mkdir()
+        (inputs_dir / "segment-edit.json").write_text(json.dumps({
+            "number": number, "revision": revision, "applied": False, **pending_fields,
+        }), encoding="utf-8")
+        (staged_dir / "state.json").write_text(json.dumps({"segs": {str(number - 1): staged}}), encoding="utf-8")
+
+    @unittest.skipIf(os.name == "nt", "POSIX directory symlink test")
+    def test_delete_refuses_symlinked_jobs_directory(self):
+        from workbench.jobs import JobLogUnsafeError
+
+        self._film_job("delete-linked", "pipeline", status="succeeded")
+        self.jobs.append_job_log("delete-linked", "original log\n")
+        jobs_dir = self.jobs.storage / "jobs"
+        external_dir = self.root / "external"
+        jobs_dir.rename(external_dir)
+        jobs_dir.symlink_to(external_dir, target_is_directory=True)
+        paths = [external_dir / "delete-linked.json", external_dir / "delete-linked.log"]
+        before = [path.read_bytes() for path in paths]
+
+        with self.assertRaises(JobLogUnsafeError):
+            self.jobs.delete("delete-linked", force=True, acknowledge_unsettled=True)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_downloaded_frame_edit_drains_with_unknown_sibling_without_keys(self):
+        for status in ("stopped", "succeeded"):
+            with self.subTest(status=status):
+                identifier = f"downloaded-{status}"
+                out, _ = self._film_job(identifier, "frame", status=status)
+                (out / "state.json").write_text(json.dumps({
+                    "frames": {"s1-2": {"submission_unknown": True, "task": None}}, "segs": {},
+                }), encoding="utf-8")
+                (out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                    "key": "s1-1", "prompt": "Edited", "downloaded": True, "task": None, "applied": False,
+                }), encoding="utf-8")
+                self.assertEqual(self.jobs.snapshot(identifier)["recovery_action"], "retrieve_only")
+                with mock.patch.object(self.jobs, "launch") as launch:
+                    self.jobs.resume(identifier, {}, intent="retrieve_only")
+                launch.assert_called_once()
+                launched = launch.call_args.args[1]
+                self.assertEqual(launched["operation"], "frame")
+                self.assertIs(launched["drain_only"], True)
+                self.jobs.find(identifier)["status"] = status
+
+    def test_locked_segment_edit_leaves_batch_frame_retrievable(self):
+        for operation in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
+            for edit_state in ("submission_unknown", "publishing", "generated"):
+                with self.subTest(operation=operation, edit_state=edit_state):
+                    identifier = f"{operation}-{edit_state}"
+                    out, _ = self._film_job(identifier, operation, status="stopped", separate_segments=True,
+                                            segment=2, segment_revision="prelanding", rewrite_scope="missing")
+                    (out / "state.json").write_text(json.dumps({
+                        "frames": {"s1-1": {"task": "frame-task"}},
+                        "segs": {"0": {"task": "runninghub-task", "provider": "runninghub"}},
+                    }), encoding="utf-8")
+                    if edit_state == "submission_unknown":
+                        self._stage_segment(out, 2, {"submission_unknown": True, "task": None})
+                    else:
+                        self._stage_segment(out, 2, {}, **{edit_state: True})
+                    snapshot = self.jobs.snapshot(identifier)
+                    self.assertTrue(snapshot["can_resume_frames"], snapshot)
+                    self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+                    with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                         mock.patch.object(self.jobs, "launch") as launch:
+                        self.jobs.resume(identifier, {"APIMART_API_KEY": "test-am"}, intent="retrieve_only")
+                    self.jobs.find(identifier)["status"] = "stopped"
+                    launch.assert_called_once()
+                    launched = launch.call_args.args[1]
+                    expected_operation = "segment" if operation == "segment" and edit_state != "submission_unknown" else "frames"
+                    self.assertEqual(launched["operation"], expected_operation)
+                    self.assertIs(launched["drain_only"], True)
+                    if expected_operation == "frames":
+                        for field in ("segment", "segment_revision", "rewrite_scope"):
+                            self.assertNotIn(field, launched)
+
+    def test_segment_retrieval_keeps_comfy_guards_with_pending_batch_frame(self):
+        from h3ref import colab_runtime
+
+        client = self.app.test_client()
+        for code, probe_result, stopping_urls in (
+            ("comfy_offline", {"online": False}, set()),
+            ("comfy_auth_failed", {"online": False, "auth_failed": True, "status_code": 401}, set()),
+            ("comfy_runtime_action", {"online": False}, {self.comfy_url}),
+        ):
+            with self.subTest(code=code), mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", return_value=probe_result), \
+                 mock.patch.object(self.app.extensions["colab_runtime"], "stopping_urls", return_value=stopping_urls), \
+                 mock.patch.object(self.jobs, "launch") as launch:
+                identifier = code.replace("_", "-")
+                out, _ = self._film_job(identifier, "segment", segment=1, segment_revision="prelanding")
+                self._stage_segment(out, 1, {"task": "comfy-task", "provider": "comfyui", "comfyui_url": self.comfy_url})
+                (out / "state.json").write_text(json.dumps({
+                    "frames": {"s1-1": {"task": "frame-task"}}, "segs": {},
+                }), encoding="utf-8")
+                response = client.post(f"/api/jobs/{identifier}/resume", json={"intent": "retrieve_only"},
+                                       headers={"X-Workbench": "1", "Accept-Language": "en"})
+                self.jobs.find(identifier)["status"] = "paused"
+                self.assertEqual(response.status_code, 400, response.json)
+                self.assertEqual(response.json["code"], code)
+                if code == "comfy_auth_failed":
+                    self.assertIn("401", response.json["detail"])
+                launch.assert_not_called()
+
+    def test_pipeline_comfy_guard_ignores_edit_task_and_stale_batch_key(self):
+        from h3ref import colab_runtime
+        from workbench import inputs
+        from workbench.i18n import InputError
+
+        client = self.app.test_client()
+        for identifier, batch in (("pipeline-edit", {}), ("pipeline-stale", {"s9-9": {"task": "stale-frame"}})):
+            with self.subTest(identifier=identifier):
+                out, request = self._film_job(identifier, "pipeline")
+                if identifier == "pipeline-edit":
+                    (out / "inputs" / "frame-edit.json").write_text(json.dumps({
+                        "key": "s1-1", "task": "frame-edit-task", "applied": False,
+                    }), encoding="utf-8")
+                (out / "state.json").write_text(json.dumps({
+                    "frames": batch, "segs": {"0": {"task": "comfy-task", "provider": "comfyui"}},
+                }), encoding="utf-8")
+                with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                     mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False}), \
+                     mock.patch.object(self.jobs, "launch") as launch:
+                    response = client.post(f"/api/jobs/{identifier}/resume", json={"intent": "retrieve_only"},
+                                           headers={"X-Workbench": "1"})
+                    self.jobs.find(identifier)["status"] = "paused"
+                    self.assertEqual(response.status_code, 400, response.json)
+                    self.assertEqual(response.json["code"], "comfy_offline")
+                    launch.assert_not_called()
+                    with self.assertRaisesRegex(InputError, "^keys$") as missing:
+                        inputs.preflight({**request, "drain_only": True}, {})
+                    self.assertIn("COMFYUI_URL", missing.exception.values["names"])
+
+    def test_downgrade_reports_unapplied_unknown_frame_edit(self):
+        from scripts.prepare_downgrade import prepare_downgrade
+
+        out, _ = self._film_job("unknown-edit", "frame")
+        (out / "state.json").write_text('{"frames": {}, "segs": {}}', encoding="utf-8")
+        pending_path = out / "inputs" / "frame-edit.json"
+        pending_path.write_text(json.dumps({
+            "key": "s1-1", "applied": False, "submission_unknown": True, "task": None,
+        }), encoding="utf-8")
+        before = pending_path.read_bytes()
+        count, identifiers, blockers = prepare_downgrade(self.jobs.storage, dry_run=True)
+        self.assertEqual((count, identifiers), (0, []))
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("inputs/frame-edit.json:s1-1", blockers[0])
+        self.assertEqual(pending_path.read_bytes(), before)
 
 
 if __name__ == "__main__":
