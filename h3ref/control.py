@@ -35,10 +35,18 @@ _WARN_LINE_RE = re.compile(
     r"|(?:^|\s)(?:WARN|WARNING):"
     r"|\bSUBTITLES\b"
     r"|\bSTAGING_PLAN_NETWORK_FAILED\b"
-    r"|staging fallback"
-    r"|节点.*(?:不可用|隔离)",
+    r"|staging fallback",
     re.I,
 )
+
+
+def _has_node_warning(text: str) -> bool:
+    # The old regex wildcard stopped at LF, even when feed_line received multiple lines.
+    for line in text.split("\n"):
+        node = line.find("节点")
+        if node >= 0 and (line.find("不可用", node + 2) >= 0 or line.find("隔离", node + 2) >= 0):
+            return True
+    return False
 
 
 class LogAlertTracker:
@@ -80,7 +88,7 @@ class LogAlertTracker:
             self._error += 1
             self._seq += 1
             return "error"
-        if _WARN_LINE_RE.search(stripped):
+        if _WARN_LINE_RE.search(stripped) or _has_node_warning(stripped):
             self._warn += 1
             self._seq += 1
             return "warn"
@@ -258,6 +266,51 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
+def write_posix_worker_lock_meta(fd: int, payload: dict) -> None:
+    """Store ownership metadata while holding the worker flock."""
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.write(fd, raw) != len(raw):
+            raise OSError("Incomplete worker lock metadata write")
+        os.fsync(fd)
+    except OSError:
+        # Missing or incomplete metadata prevents descendant-only recovery.
+        clear_posix_worker_lock_meta(fd)
+
+
+def clear_posix_worker_lock_meta(fd: int) -> None:
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+
+
+def read_posix_worker_lock_meta(job_dir: Path | str) -> tuple[dict | None, tuple[int, int] | None]:
+    try:
+        fd = open_safe_posix_worker_lock(job_dir, create=False)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino)
+        if not 0 < st.st_size <= 4096:
+            return None, identity
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            return None, identity
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None, identity
+        return (payload if isinstance(payload, dict) else None), identity
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+
+
 _DEFAULT_SAFE_JSON_MAX_BYTES = 10 * 1024 * 1024
 SAFE_JSON_MAX_BYTES = _DEFAULT_SAFE_JSON_MAX_BYTES
 SAFE_STATE_JSON_MAX_BYTES = 64 * 1024 * 1024
@@ -409,8 +462,105 @@ def _open_safe_dir_fd(directory: Path | str) -> int:
                 pass
 
 
+@contextmanager
+def _safe_child_location(parent_dir: Path | str, name: str):
+    if (
+        not isinstance(name, str) or not name or name in (".", "..")
+        or any(mark in name for mark in ("/", "\\", "\x00"))
+        or (os.name == "nt" and ":" in name)
+    ):
+        raise OSError(f"Refusing unsafe child filename: {name!r}")
+    if _supports_posix_dir_fd_ops():
+        dfd = _open_safe_dir_fd(parent_dir)
+        try:
+            yield name, dfd
+        finally:
+            os.close(dfd)
+        return
+    parent = Path(parent_dir)
+    child = parent / name
+    if _has_symlink_ancestor(parent) or is_reparse_or_symlink(child):
+        raise OSError(f"Refusing symlink or reparse child: {child}")
+    yield child, None
+
+
+def safe_read_child_bytes(parent_dir: Path | str, name: str, *, max_bytes: int) -> tuple[bool, bytes | None]:
+    """Read a bounded regular file without following links or blocking on FIFOs."""
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        with _safe_child_location(parent_dir, name) as (child, dfd):
+            fd = os.open(child, flags, dir_fd=dfd)
+    except FileNotFoundError:
+        return False, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular child: {parent_dir}/{name}")
+        if st.st_size > max_bytes:
+            raise OSError(f"Child {parent_dir}/{name} exceeds {max_bytes} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise OSError(f"Child {parent_dir}/{name} exceeds {max_bytes} bytes")
+        return True, raw
+    finally:
+        os.close(fd)
+
+
+def safe_child_exists(parent_dir: Path | str, name: str) -> bool:
+    """Check for a regular child without opening it."""
+    try:
+        with _safe_child_location(parent_dir, name) as (child, dfd):
+            st = os.lstat(child, dir_fd=dfd)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"Refusing non-regular child: {parent_dir}/{name}")
+    return True
+
+
+def safe_unlink_child(parent_dir: Path | str, name: str) -> None:
+    try:
+        with _safe_child_location(parent_dir, name) as (child, dfd):
+            if not stat.S_ISREG(os.lstat(child, dir_fd=dfd).st_mode):
+                raise OSError(f"Refusing to unlink non-regular child: {parent_dir}/{name}")
+            os.unlink(child, dir_fd=dfd)
+    except FileNotFoundError:
+        return
+
+
+def safe_list_children(directory: Path | str) -> list[str]:
+    """List names in a directory opened without following links."""
+    if _supports_posix_dir_fd_ops() and os.listdir in os.supports_fd:
+        dfd = _open_safe_dir_fd(directory)
+        try:
+            return os.listdir(dfd)
+        finally:
+            os.close(dfd)
+    if _has_symlink_ancestor(Path(directory)):
+        raise OSError(f"Refusing symlink or reparse directory: {directory}")
+    return os.listdir(directory)
+
+
+def safe_mkdir_child(parent_dir: Path | str, name: str) -> None:
+    with _safe_child_location(parent_dir, name) as (child, dfd):
+        try:
+            os.mkdir(child, dir_fd=dfd)
+        except FileExistsError:
+            if not stat.S_ISDIR(os.lstat(child, dir_fd=dfd).st_mode):
+                raise
+
+
 def atomic_write_text_safe(path: Path | str, text: str) -> None:
-    """Atomically write UTF-8 text via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
+    """Atomically write UTF-8 text."""
+    atomic_write_bytes_safe(path, text.encode("utf-8"))
+
+
+def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
+    """Atomically write bytes via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
     path_cls = type(path) if isinstance(path, Path) else Path
     target_str = os.fspath(path)
     if "\x00" in target_str or ".." in path_cls(target_str).parts:
@@ -425,7 +575,6 @@ def atomic_write_text_safe(path: Path | str, text: str) -> None:
         or is_reparse_or_symlink(path_cls(target_str))
     ):
         raise OSError(f"Refusing symlink or reparse write target: {target_str}")
-    raw_bytes = text.encode("utf-8")
     tmp_name = f".{base_name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     flags = (
         os.O_WRONLY

@@ -21,7 +21,10 @@ from werkzeug.exceptions import HTTPException
 from h3ref import colab_runtime, config, control, film
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
-from .inputs import array, invalid, needed_video_providers, resumable_comfyui_state, text, verify_image
+from .inputs import (
+    array, has_alternate_drain_work, invalid, needed_video_providers,
+    resumable_comfyui_state, text, verify_image,
+)
 from .jobs import (
     ARTIFACT_TYPES,
     ControlWriteError,
@@ -246,8 +249,10 @@ def create_app(storage=None, env_path=None):
     jobs.close = close_with_runtime
 
     def ensure_video_runtime(job_request, job_env):
-        if "comfyui" not in needed_video_providers(job_request, job_env):
+        video_providers = needed_video_providers(job_request, job_env)
+        if "comfyui" not in video_providers:
             return
+        allow_partial_drain = has_alternate_drain_work(job_request, video_providers)
         lang = job_request.get("lang") or language()
         env_with_lang = {**job_env, "H3_LANG": lang}
         with use_lang(lang):
@@ -263,11 +268,17 @@ def create_app(storage=None, env_path=None):
                 vcfg = {**config.video_settings(runtime_env), "colab_auto_start": False}
             saved_resume_urls, needs_pool_url = resumable_comfyui_state(job_request, env_with_lang)
             check_urls = set(vcfg["comfyui_urls"]) | set(saved_resume_urls)
-            def _check_not_stopping():
+
+            def _can_probe_comfy():
                 stopping = runtime.stopping_urls(runtime_env)
                 if stopping and (stopping & check_urls):
+                    if allow_partial_drain:
+                        return False
                     raise InputError("comfy_runtime_action", detail=colab_runtime.message("colab_busy"))
-            _check_not_stopping()
+                return True
+
+            if not _can_probe_comfy():
+                return
             probe_urls = list(vcfg["comfyui_urls"])
             if vcfg_invalid:
                 if needs_pool_url:
@@ -279,6 +290,8 @@ def create_app(storage=None, env_path=None):
                 else:
                     probe_urls = []
                 if not probe_urls:
+                    if allow_partial_drain:
+                        return
                     raise InputError("comfy_offline")
                 probe_env = config.drain_video_env(env_with_lang, comfyui_urls=probe_urls)
             elif not needs_pool_url and saved_resume_urls:
@@ -293,10 +306,13 @@ def create_app(storage=None, env_path=None):
                 probe_env = env_with_lang
             probe = colab_runtime.probe_comfyui(probe_env)
             if probe["online"]:
-                _check_not_stopping()
+                if not _can_probe_comfy():
+                    return
                 runtime.mark_local_activity()
                 ensure_keepalive_monitor()
                 runtime.trigger_keepalive_async(runtime_env, force_busy=True)
+                return
+            if allow_partial_drain:
                 return
             if probe.get("auth_failed"):
                 raise InputError("comfy_auth_failed", code=probe.get("status_code", 401))
@@ -1430,10 +1446,11 @@ def create_app(storage=None, env_path=None):
                 context={"job_id": identifier, "file": "inputs/request.json", "line": exc.lineno},
                 recovery={"action": "ask_human", "side_effects": "none"},
             )
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
+            detail = "request.json is nested too deeply" if isinstance(exc, RecursionError) else str(exc)
             return job_problem(
                 "job_prefill_corrupt",
-                message("job_prefill_corrupt", lang, detail=str(exc)),
+                message("job_prefill_corrupt", lang, detail=detail),
                 400,
                 fix=message("job_prefill_fix", lang),
                 context={"job_id": identifier, "file": "inputs/request.json"},

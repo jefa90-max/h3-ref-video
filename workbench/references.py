@@ -153,6 +153,9 @@ def project_prefill(saved, *, lang="zh-CN"):
         raise InputError("job_prefill_corrupt", detail="invalid kind")
     demo = bool(saved.get("demo", False))
     if kind == "one":
+        prompt = saved.get("prompt")
+        if prompt is not None and not isinstance(prompt, str):
+            raise InputError("job_prefill_corrupt", detail="prompt is not a string")
         raw_images = saved.get("images")
         omitted = len([p for p in raw_images if p]) if isinstance(raw_images, list) else 0
         seed = saved.get("seed")
@@ -164,7 +167,7 @@ def project_prefill(saved, *, lang="zh-CN"):
         return {
             "kind": "one",
             "demo": demo,
-            "prompt": str(saved.get("prompt") or ""),
+            "prompt": prompt if prompt is not None else "",
             "seconds": int(seconds),
             "aspect": aspect,
             "seed": seed,

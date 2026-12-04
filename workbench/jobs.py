@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
@@ -138,8 +139,8 @@ class RunState:
         self.outcome: RunOutcome | None = None
 
 
-SUBMISSION_STOP_GRACE_MAX_SECONDS = 10.0
-SUBMISSION_STOP_GRACE_SECONDS = 2.5
+SUBMISSION_STOP_GRACE_MAX_SECONDS = 120.0
+SUBMISSION_STOP_GRACE_SECONDS = 30.0
 SUBMISSION_STOP_GRACE_ASYNC_SECONDS = SUBMISSION_STOP_GRACE_SECONDS
 
 
@@ -532,8 +533,84 @@ def _pid_identity_matches(pid, expected_identity) -> bool:
     return actual == expected_identity
 
 
-def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
-    """Terminate an orphan worker recovered on startup ONLY after verifying live process identity or held lock."""
+def _linux_group_has_lock_fd(pgid: int, lock_identity: tuple[int, int]) -> bool:
+    expected_pgrp = str(pgid).encode("ascii")
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            raw = (proc / "stat").read_bytes()
+            _, separator, fields = raw.rpartition(b") ")
+            parts = fields.split()
+            if not separator or len(parts) < 3 or parts[0] in (b"Z", b"X") or parts[2] != expected_pgrp:
+                continue
+            for fd_path in (proc / "fd").iterdir():
+                try:
+                    st = fd_path.stat()
+                except FileNotFoundError:
+                    continue
+                if (st.st_dev, st.st_ino) == lock_identity and os.getpgid(int(proc.name)) == pgid:
+                    return True
+        except OSError:
+            continue  # A process can exit or belong to another user.
+    return False
+
+
+def _darwin_group_has_lock_fd(pgid: int, lock_identity: tuple[int, int]) -> bool:
+    import ctypes
+    import struct
+
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    proc_pidlistfds, prox_fdtype_vnode, proc_pidfdvnodepathinfo = 1, 1, 2
+    members = (ctypes.c_int * 1024)()
+    count = lib.proc_listpgrppids(pgid, members, ctypes.sizeof(members))
+    if not 0 < count <= len(members):
+        return False
+    descriptors = ctypes.create_string_buffer(8 * 4096)  # struct proc_fdinfo
+    vnode = ctypes.create_string_buffer(1200)  # struct vnode_fdinfowithpath
+    for member in members[:count]:
+        size = lib.proc_pidinfo(member, proc_pidlistfds, 0, descriptors, len(descriptors))
+        if not 0 < size <= len(descriptors) or size % 8:
+            continue
+        for fd, fd_type in struct.iter_unpack("=iI", descriptors.raw[:size]):
+            if fd_type != prox_fdtype_vnode:
+                continue
+            size_read = lib.proc_pidfdinfo(member, fd, proc_pidfdvnodepathinfo, vnode, len(vnode))
+            if size_read != len(vnode):
+                continue
+            # pvip.vip_vi.vi_stat in <sys/proc_info.h>.
+            dev = struct.unpack_from("=I", vnode, 24)[0]
+            ino = struct.unpack_from("=Q", vnode, 32)[0]
+            if (dev, ino) == lock_identity and os.getpgid(member) == pgid:
+                return True
+    return False
+
+
+def _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id=None) -> bool:
+    if not out_dir or probe_worker_lock(out_dir) != "held":
+        return False
+    meta, lock_identity = control.read_posix_worker_lock_meta(out_dir)
+    if (
+        not isinstance(meta, dict) or lock_identity is None
+        or meta.get("source") != "workbench" or meta.get("pgid") != pid
+        or (expected_operation_id is not None and meta.get("operation_id") != expected_operation_id)
+    ):
+        return False
+    try:
+        if sys.platform.startswith("linux"):
+            return _linux_group_has_lock_fd(pid, lock_identity)
+        if sys.platform == "darwin":
+            return _darwin_group_has_lock_fd(pid, lock_identity)
+    except (OSError, AttributeError, ValueError, OverflowError):
+        return False
+    return False
+
+
+def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected_operation_id=None) -> None:
+    """Terminate only after verifying the leader identity or a descendant's worker lock."""
     if os.name == "nt":
         from .processes import windows_terminate_verified_pid
 
@@ -560,9 +637,7 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
             if _lock_busy():
                 raise TimeoutError(f"Orphan worker lock still held or unreadable after pid={pid} reuse")
             return
-        lock_state = probe_worker_lock(out_dir) if out_dir else "unlocked"
-        lock_held = lock_state == "held"
-        lock_busy = lock_state != "unlocked"
+        lock_busy = _lock_busy()
         leader_alive = process_alive(pid)
         group_alive = _posix_group_alive(pid)
         if not leader_alive and not group_alive:
@@ -573,9 +648,9 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None) -> None:
             if not _pid_identity_matches(pid, expected_identity):
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
             group_verified = True
-        elif not (can_killpg and (lock_held or group_verified)):
-            raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
-        elif can_killpg and lock_held:
+        else:
+            if not (can_killpg and (group_verified or _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id))):
+                raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
             group_verified = True
         try:
             if can_killpg:
@@ -1145,6 +1220,7 @@ class Jobs:
         self._pending_worker_locks = {}
         self._run_states = {}
         self._log_trackers = {}
+        self._log_cursor_anchors: OrderedDict[tuple[str, int, int], str] = OrderedDict()
         self._summary_cache = {}
         self._summary_cache_lock = threading.Lock()
         self._record_generation = {}
@@ -1334,7 +1410,17 @@ class Jobs:
         """Bounded stop grace when a remote submit is mid-flight so task_id can land before termination."""
         if not out_dir:
             return
-        grace_sec = min(SUBMISSION_STOP_GRACE_ASYNC_SECONDS, SUBMISSION_STOP_GRACE_MAX_SECONDS)
+        grace_sec = SUBMISSION_STOP_GRACE_ASYNC_SECONDS
+        if grace_sec == SUBMISSION_STOP_GRACE_SECONDS:
+            override = os.environ.get("H3_STOP_SUBMISSION_GRACE_SECONDS")
+            if override is not None:
+                try:
+                    override_sec = float(override)
+                except ValueError:
+                    override_sec = -1.0
+                if math.isfinite(override_sec) and override_sec >= 0.0:
+                    grace_sec = override_sec
+        grace_sec = min(grace_sec, SUBMISSION_STOP_GRACE_MAX_SECONDS)
         grace_deadline = time.monotonic() + grace_sec
         saw_unknown = False
         still_unknown = False
@@ -1375,7 +1461,7 @@ class Jobs:
 
             try:
                 self._wait_submission_unknown_grace(identifier, out_dir, rec_kind, _orphan_alive)
-                _terminate_verified_orphan(pid, pid_identity, out_dir)
+                _terminate_verified_orphan(pid, pid_identity, out_dir, expected_operation_id=expected_op)
             except Exception as exc:
                 cleanup_failed = True
                 with self.lock:
@@ -1615,6 +1701,7 @@ class Jobs:
         early_reset = bool(offset > 0 or generation is not None)
         fd = self._open_safe_log_fd(identifier, for_append=False)
         if fd is None:
+            self._purge_log_cursor_anchors(identifier)
             return {
                 "status": status, "offset": 0, "next_offset": 0,
                 "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
@@ -1624,6 +1711,7 @@ class Jobs:
             st = os.fstat(fd)
             file_size = st.st_size
             if file_size == 0:
+                self._purge_log_cursor_anchors(identifier)
                 return {
                     "status": status, "offset": 0, "next_offset": 0,
                     "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
@@ -1632,6 +1720,7 @@ class Jobs:
             nl_idx = head_raw.find(b"\n")
             if nl_idx == -1:
                 if status in ACTIVE_STATUSES and file_size < 512:
+                    self._purge_log_cursor_anchors(identifier)
                     return {
                         "status": status, "offset": 0, "next_offset": 0,
                         "chunk": "", "truncated": False, "reset": early_reset, "generation": None,
@@ -1643,8 +1732,30 @@ class Jobs:
             current_gen = f"{st.st_ino}:{line_hash}"
 
             reset = bool(offset > 0 and (offset > file_size or (generation is not None and generation != current_gen)))
+            if offset > 0 and generation is not None and not reset:
+                with self.lock:
+                    anchor = self._log_cursor_anchors.get((identifier, st.st_ino, offset))
+                if anchor is not None and self._compute_log_cursor_anchor(fd, offset) != anchor:
+                    reset = True
+            if reset:
+                self._purge_log_cursor_anchors(identifier)
+
+            def _remember_cursor(cursor: int) -> None:
+                if cursor <= 0:
+                    return
+                key = (identifier, st.st_ino, cursor)
+                anchor = self._compute_log_cursor_anchor(fd, cursor)
+                with self.lock:
+                    if self.closing or identifier not in self.records:
+                        return
+                    self._log_cursor_anchors[key] = anchor
+                    self._log_cursor_anchors.move_to_end(key)
+                    if len(self._log_cursor_anchors) > 256:
+                        self._log_cursor_anchors.popitem(last=False)
+
             start_offset = 0 if reset else offset
             if start_offset >= file_size:
+                _remember_cursor(file_size)
                 return {
                     "status": status, "offset": start_offset, "next_offset": file_size,
                     "chunk": "", "truncated": False, "reset": reset, "generation": current_gen,
@@ -1686,6 +1797,7 @@ class Jobs:
                         # Scan forward from true line_start to find the end of this enclosing line.
                         line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size)
                         if not reached_nl and status in ACTIVE_STATUSES and line_end == file_size and line_len <= limit:
+                            _remember_cursor(start_offset)
                             return {
                                 "status": status, "offset": start_offset, "next_offset": start_offset,
                                 "chunk": "", "truncated": False, "reset": reset, "generation": current_gen,
@@ -1733,6 +1845,7 @@ class Jobs:
                             cursor += len(raw)
                         else:
                             withheld_active_eof = True
+            _remember_cursor(cursor)
             return {
                 "status": status,
                 "offset": start_offset,
@@ -1744,6 +1857,21 @@ class Jobs:
             }
         finally:
             os.close(fd)
+
+    def _purge_log_cursor_anchors(self, identifier: str) -> None:
+        with self.lock:
+            for key in tuple(self._log_cursor_anchors):
+                if key[0] == identifier:
+                    del self._log_cursor_anchors[key]
+
+    @staticmethod
+    def _compute_log_cursor_anchor(fd: int, cursor: int) -> str:
+        tail_start = max(0, cursor - 64)
+        mid_start = max(0, cursor // 2 - 32)
+        mid_end = min(cursor, cursor // 2 + 32)
+        mid = Jobs._fd_read_at(fd, mid_start, mid_end - mid_start)
+        tail = Jobs._fd_read_at(fd, tail_start, cursor - tail_start)
+        return hashlib.sha256(f"{cursor}:".encode("ascii") + mid + b"\x00" + tail).hexdigest()[:16]
 
     @staticmethod
     def _fd_read_at(fd: int, pos: int, size: int) -> bytes:
@@ -2048,7 +2176,7 @@ class Jobs:
             return "resume_frames", blocking_target
         if (
             has_inflight_frame
-            and has_unknown_frame
+            and (has_unknown_frame or result.get("can_resume_video") is False)
             and not (op == "frame" and (active_frame.get("submission_unknown") or active_frame.get("downloaded")))
             and not result.get("state_unreadable")
             and record["status"] in SETTLED_STATUSES
@@ -2057,11 +2185,17 @@ class Jobs:
         if (
             has_inflight_seg
             and not unroutable_seg_op
-            and not (op == "frame" and (has_unknown_frame or active_frame.get("downloaded")))
+            and not (
+                op == "frame"
+                and ((active_frame.get("submission_unknown") and not active_frame.get("task")) or active_frame.get("downloaded"))
+            )
             and not result.get("state_unreadable")
             and (result.get("can_resume_pipeline") or record["status"] in SETTLED_STATUSES)
         ):
-            if has_blocking_seg or not has_unsubmitted_seg or (record["status"] == "succeeded" and not result.get("can_resume_pipeline")):
+            if (
+                has_blocking_seg or not has_unsubmitted_seg or result.get("can_resume_video") is False
+                or (record["status"] == "succeeded" and not result.get("can_resume_pipeline"))
+            ):
                 return "retrieve_only", blocking_target
         if (result.get("can_resume_pipeline") or (record["status"] in RESUMABLE_STATUSES and not result.get("can_continue") and not (result.get("can_assemble") and result.get("pending_assembly")))) and result.get("can_resume_video") is not False:
             if op == "frame" and active_frame and not active_frame.get("applied"):
@@ -2520,7 +2654,12 @@ class Jobs:
                     elif raw_redo:
                         first_redo = min(raw_redo)
                         redo_covered = {n for n in range(first_redo, total_segs + 1)}
-                has_terminal = any(
+                resuming_pipeline_frames = (
+                    saved.get("operation") == "pipeline"
+                    and not result["review"]["complete"]
+                    and result["can_resume_frames"]
+                )
+                has_terminal = not resuming_pipeline_frames and any(
                     card["terminal_failed"]
                     and not (is_pipeline_target and (card["url"] or card["number"] in redo_covered))
                     for card in targets
@@ -3532,49 +3671,74 @@ class Jobs:
         include_state: bool = True,
         created_staged_revs: list[str] | None = None,
     ):
-        """Snapshot companion state/inputs files before pre-restart mutations and restore if restart() fails before commit."""
+        """Restore companion files if pre-restart changes fail before the new operation commits."""
         prior_op_id = record.get("operation_id")
-        snapshots: list[tuple[str, str, bool, str | None]] = []
+        snapshots: list[tuple[Path, str, bytes | None]] = []
+        prompts_dir = out_dir / "prompts"
+        original_prompts = None
+        prompts_listed = False
 
-        def _capture(kind: str, name: str, path: Path | None, max_bytes: int) -> None:
-            if path is None:
-                return
+        def _capture(parent: Path, name: str, max_bytes: int) -> None:
             try:
-                if not path.is_file():
-                    snapshots.append((kind, name, False, None))
-                    return
-                if path.stat().st_size <= max_bytes:
-                    snapshots.append((kind, name, True, path.read_text(encoding="utf-8")))
+                _, raw = control.safe_read_child_bytes(parent, name, max_bytes=max_bytes)
             except OSError:
                 return
+            if parent != prompts_dir or raw is not None:
+                snapshots.append((parent, name, raw))
+
+        def _prompt_names() -> set[str] | None:
+            try:
+                return {name for name in control.safe_list_children(prompts_dir)
+                        if re.fullmatch(r"seg\d+\.(?:zh|h3)\.txt", name)}
+            except FileNotFoundError:
+                return None
+
+        def _warn(name: str, exc: OSError) -> None:
+            self.append_job_log(
+                record["id"],
+                f"[WARN] Failed to roll back {name} after restart error: {type(exc).__name__}: {exc}\n",
+                record=record,
+            )
+
+        def _restore(parent: Path, name: str, raw: bytes | None) -> None:
+            try:
+                if raw is None:
+                    control.safe_unlink_child(parent, name)
+                else:
+                    control.atomic_write_bytes_safe(parent / name, raw)
+            except OSError as exc:
+                _warn(name, exc)
 
         if include_state:
-            _capture("output", "state.json", control.safe_output_child(out_dir, "state.json"), control.effective_state_json_max_bytes())
+            _capture(out_dir, "state.json", control.effective_state_json_max_bytes())
+            try:
+                original_prompts = _prompt_names()
+                prompts_listed = True
+            except OSError:
+                pass  # Without an original listing, we cannot identify newly created prompts.
+            for name in sorted(original_prompts or ()):
+                _capture(prompts_dir, name, control.SAFE_JSON_MAX_BYTES)
         for name in input_names:
-            _capture("inputs", name, control.safe_inputs_child(out_dir, name), control.SAFE_JSON_MAX_BYTES)
+            _capture(out_dir / "inputs", name, control.SAFE_JSON_MAX_BYTES)
         try:
             yield
         except BaseException:
             if record.get("operation_id") == prior_op_id:
-                for kind, name, existed, raw_text in snapshots:
-                    target = (
-                        control.safe_output_child(out_dir, name)
-                        if kind == "output"
-                        else control.safe_inputs_child(out_dir, name)
-                    )
-                    if target is None:
-                        continue
+                if original_prompts is not None:
                     try:
-                        if existed and raw_text is not None:
-                            control.atomic_write_text_safe(target, raw_text)
-                        elif not existed:
-                            target.unlink(missing_ok=True)
-                    except OSError as rb_exc:
-                        self.append_job_log(
-                            record["id"],
-                            f"[WARN] Failed to roll back {name} after restart error: {type(rb_exc).__name__}: {rb_exc}\n",
-                            record=record,
-                        )
+                        control.safe_mkdir_child(out_dir, "prompts")
+                    except OSError as exc:
+                        _warn("prompts", exc)
+                for parent, name, raw in snapshots:
+                    _restore(parent, name, raw)
+                if prompts_listed:
+                    try:
+                        new_prompts = (_prompt_names() or set()) - (original_prompts or set())
+                    except OSError as exc:
+                        _warn("prompts", exc)
+                    else:
+                        for name in sorted(new_prompts):
+                            _restore(prompts_dir, name, None)
                 for rev in (created_staged_revs or ()):
                     staged_dir = control.safe_staged_dir(out_dir, rev)
                     if staged_dir is not None and staged_dir.is_dir():
@@ -3597,27 +3761,23 @@ class Jobs:
         safe_rev = None
         review_doc = None
         prior_rev_existed = False
-        prior_rev_text = None
+        prior_rev_bytes = None
         if record["kind"] == "film":
             safe_rev = control.safe_inputs_child(out_dir, "review.json")
             if safe_rev is None:
                 raise OSError("Unsafe review.json path")
             from .storyboard import review_state
             review_doc = review_state(out_dir, strict=True)
-            if safe_rev.is_file():
-                prior_rev_existed = True
-                try:
-                    if safe_rev.stat().st_size <= control.SAFE_JSON_MAX_BYTES:
-                        prior_rev_text = safe_rev.read_text(encoding="utf-8")
-                except OSError:
-                    prior_rev_text = None
+            prior_rev_existed, prior_rev_bytes = control.safe_read_child_bytes(
+                out_dir / "inputs", "review.json", max_bytes=control.SAFE_JSON_MAX_BYTES,
+            )
         safe_st = None
         prior_st_existed = False
         if not record.get("demo"):
             safe_st = control.safe_output_child(out_dir, "state.json")
             if safe_st is None:
                 raise OSError("Unsafe state.json path")
-            prior_st_existed = safe_st.exists()
+            prior_st_existed = control.safe_child_exists(out_dir, "state.json")
         prior_record = dict(record)
         candidate = dict(record)
         if not record.get("demo"):
@@ -3642,23 +3802,32 @@ class Jobs:
         # Persist queued record BEFORE mutating request.json so a crash between the two
         # writes lands in ACTIVE_STATUSES ('queued') and heals cleanly on startup.
         self.save(candidate)
+        seed_state_attempted = False
         try:
             if record["kind"] == "film":
                 write_json(safe_rev, review_doc)
             if not record.get("demo") and not prior_st_existed:
+                seed_state_attempted = True
                 write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
             write_json(safe_req, request)
         except BaseException:
+            rollback_files = []
             if record["kind"] == "film":
-                restore_rev = control.safe_inputs_child(out_dir, "review.json")
-                if restore_rev is not None:
-                    try:
-                        if prior_rev_existed and prior_rev_text is not None:
-                            control.atomic_write_text_safe(restore_rev, prior_rev_text)
-                        elif not prior_rev_existed:
-                            restore_rev.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                rollback_files.append((out_dir / "inputs", "review.json", prior_rev_bytes if prior_rev_existed else None))
+            if seed_state_attempted:
+                rollback_files.append((out_dir, "state.json", None))
+            for parent, name, raw in rollback_files:
+                try:
+                    if raw is None:
+                        control.safe_unlink_child(parent, name)
+                    else:
+                        control.atomic_write_bytes_safe(parent / name, raw)
+                except OSError as rb_exc:
+                    self.append_job_log(
+                        record["id"],
+                        f"[WARN] Failed to roll back {name} after restart write error: {type(rb_exc).__name__}: {rb_exc}\n",
+                        record=prior_record,
+                    )
             try:
                 self.save(prior_record)
             except OSError as rb_exc:
@@ -4236,6 +4405,7 @@ class Jobs:
                     raise DeleteIOError(json_path, str(exc), side_effects="partial") from exc
                 self.records.pop(identifier, None)
                 self._log_trackers.pop(identifier, None)
+                self._purge_log_cursor_anchors(identifier)
                 self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                 self.invalidate_summary_cache(identifier)
             finally:
@@ -4575,7 +4745,7 @@ class Jobs:
                 request["kind"] == "film"
                 and request.get("operation") in ("frames", "frame", "segment", "pipeline", "rewrite_segment", "rewrite_prompts", "assemble")
                 and (
-                    frames_blocked
+                    (frames_blocked or any(c["submission_unknown"] for c in snapshot["segments"]))
                     if downgraded_to_frames
                     else ((frames_blocked and op_is_frames) or snapshot.get("can_resume_video") is False)
                 )
@@ -4920,6 +5090,10 @@ class Jobs:
         finally:
             if worker_lock_handle is not None:
                 try:
+                    child_poll = getattr(child, "poll", None)
+                    child_exited = child is None or (child_poll() is not None if callable(child_poll) else True)
+                    if os.name != "nt" and not cleanup_failed and child_exited:
+                        control.clear_posix_worker_lock_meta(worker_lock_handle.fileno())
                     worker_lock_handle.close()
                 except OSError:
                     pass
@@ -5136,6 +5310,11 @@ class Jobs:
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                               start_new_session=(os.name != "nt"), **popen_extra)
                 self.children[identifier] = child
+                if lock_handle is not None and os.name != "nt":
+                    control.write_posix_worker_lock_meta(lock_handle.fileno(), {
+                        "source": "workbench", "operation_id": run_state.operation_id,
+                        "pgid": child.pid, "pid": child.pid,
+                    })
                 pid_id = capture_process_identity(child.pid)
                 record.pop("restart_prev_operation", None)
                 record.pop("restart_prev_status", None)
@@ -5283,6 +5462,7 @@ class Jobs:
     def close(self):
         with self.lock:
             self.closing = True
+            self._log_cursor_anchors.clear()
             children = list({id(c): c for c in (*self.children.values(), *self._uncleaned_children.values())}.values())
             lock_handles = list(self._uncleaned_worker_locks.values()) + list(self._pending_worker_locks.values())
             self._uncleaned_worker_locks.clear()

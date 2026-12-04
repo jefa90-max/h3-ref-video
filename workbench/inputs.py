@@ -465,6 +465,22 @@ def resumable_comfyui_state(job, env):
     return list(dict.fromkeys(saved_urls)), needs_pool
 
 
+def has_alternate_drain_work(job, video_providers):
+    if not job.get("drain_only"):
+        return False
+    if any(provider != "comfyui" for provider in video_providers):
+        return True
+    if job.get("kind") != "film" or not job.get("output_dir"):
+        return False
+    from .jobs import unsettled_tasks
+
+    tasks, _ = unsettled_tasks(job["output_dir"], "film")
+    return any(
+        task["kind"] in ("frame", "frame_edit") and task["state"] == "task_pending"
+        for task in tasks
+    )
+
+
 def preflight(job, env):
     if job.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
         from .segments import preflight as segment_preflight
@@ -555,9 +571,12 @@ def preflight(job, env):
                 needs_frames = True
         # film.stage_check catches missing vision configuration and records it,
         # so the UI must not turn that optional check into a blocking key requirement.
+    allow_partial_drain = "comfyui" in video_providers and has_alternate_drain_work(job, video_providers)
     for provider in video_providers:
         check_env = env
         if provider == "comfyui":
+            if allow_partial_drain:
+                continue
             saved_urls, needs_pool = resumable_comfyui_state(job, env)
             if saved_urls:
                 if not needs_pool:

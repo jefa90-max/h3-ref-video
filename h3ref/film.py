@@ -1606,9 +1606,13 @@ def hold_posix_worker_lock(job_dir: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, OSError) as exc:
             raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+        control.write_posix_worker_lock_meta(handle.fileno(), {
+            "source": "cli", "pgid": os.getpgrp(), "pid": os.getpid(),
+        })
         try:
             yield lock_path
         finally:
+            control.clear_posix_worker_lock_meta(handle.fileno())
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except OSError:
