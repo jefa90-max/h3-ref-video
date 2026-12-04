@@ -16310,5 +16310,252 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], pass_fd
         self.assertIn("ERROR: new failure", rotated["chunk"])
 
 
+class ShipStep7Pass3AuditGapsTest(unittest.TestCase):
+    """Step 7 audit coverage for Pass 3 worker.lock metadata lifecycle, instance lock paths, and dir_fd child helpers."""
+
+    # Value: protects=h3ref/control.py write/clear/read_posix_worker_lock_meta integrated with Jobs.run, _finalize_run_locked, and film.hold_posix_worker_lock; fails_when=Jobs.run omits or mismatches workbench metadata schema, clean exit leaves stale metadata, CLI lock is misclassified as workbench-owned, or read/write fail open on corrupt/oversized/symlink/partial lock writes; why_new=prior tests wrote worker.lock JSON manually in standalone snippets and never exercised Jobs.run/film.hold_posix_worker_lock metadata production/clearing or read/write_posix_worker_lock_meta edge cases; seam=none; no_claim=Windows locking semantics (POSIX-only helpers)
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock metadata only")
+    def test_posix_worker_lock_meta_lifecycle_and_fail_closed_reads(self):
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+        from workbench.jobs import Jobs, RunState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            storage = root / "storage"
+            out = root / "wb-job"
+            (out / "inputs").mkdir(parents=True)
+            ready = root / "ready.flag"
+            release = root / "release.flag"
+            worker_script = (
+                "import pathlib, sys, time; "
+                "pathlib.Path(sys.argv[1]).write_text('ok', encoding='utf-8'); "
+                "deadline = time.monotonic() + 10.0\n"
+                "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+            )
+            jobs = Jobs(root, storage)
+            self.addCleanup(jobs.close)
+            op_id = "op-meta-live"
+            record = {
+                "id": "meta-job", "kind": "one", "demo": True, "output_dir": str(out),
+                "status": "queued", "lang": "en", "operation": "pipeline", "operation_id": op_id,
+            }
+            request = {
+                "kind": "one", "demo": True, "output_dir": str(out), "lang": "en", "operation": "pipeline",
+            }
+            jobs.records["meta-job"] = record
+            jobs.save(record)
+            run_state = RunState(op_id)
+            jobs._run_states["meta-job"] = run_state
+
+            with mock.patch.object(
+                jobs_mod,
+                "command",
+                return_value=[sys.executable, "-c", worker_script, str(ready), str(release)],
+            ):
+                runner = threading.Thread(target=jobs.run, args=(record, request, {}, run_state), daemon=True)
+                runner.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and not (ready.exists() and record.get("pid")):
+                        time.sleep(0.02)
+                    self.assertTrue(ready.exists(), "worker did not start")
+                    pid = record["pid"]
+                    meta, lock_id = control.read_posix_worker_lock_meta(out)
+                    self.assertIsNotNone(lock_id)
+                    self.assertEqual(
+                        meta,
+                        {"source": "workbench", "operation_id": op_id, "pgid": pid, "pid": pid},
+                    )
+                    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+                        self.assertTrue(jobs_mod._verify_posix_lock_group_ownership(out, pid, op_id))
+                        self.assertFalse(jobs_mod._verify_posix_lock_group_ownership(out, pid, "wrong-op"))
+                finally:
+                    release.write_text("go", encoding="utf-8")
+                    runner.join(timeout=10.0)
+                    self.assertFalse(runner.is_alive())
+
+            self.assertEqual(record["status"], "succeeded")
+            cleared_meta, cleared_id = control.read_posix_worker_lock_meta(out)
+            self.assertIsNone(cleared_meta)
+            self.assertIsNotNone(cleared_id)
+            self.assertEqual(jobs_mod.probe_worker_lock(out), "unlocked")
+
+            # CLI lock writes source="cli" (refused by workbench orphan verifier) and clears on exit.
+            cli_out = root / "cli-job"
+            with film.hold_posix_worker_lock(cli_out):
+                cli_meta, cli_id = control.read_posix_worker_lock_meta(cli_out)
+                self.assertIsNotNone(cli_id)
+                self.assertEqual(cli_meta, {"source": "cli", "pgid": os.getpgrp(), "pid": os.getpid()})
+                self.assertFalse(jobs_mod._verify_posix_lock_group_ownership(cli_out, os.getpgrp()))
+            self.assertIsNone(control.read_posix_worker_lock_meta(cli_out)[0])
+
+            # Corrupt, non-dict, oversized, symlinked, and short-written worker.lock files fail closed.
+            edge_out = root / "edge-job"
+            (edge_out / "inputs").mkdir(parents=True)
+            lock_file = edge_out / "inputs" / "worker.lock"
+            for bad_payload in (b"{broken", b"[1, 2, 3]", b" " * 4097):
+                lock_file.write_bytes(bad_payload)
+                bad_meta, bad_id = control.read_posix_worker_lock_meta(edge_out)
+                self.assertIsNone(bad_meta)
+                self.assertIsNotNone(bad_id)
+
+            fd = control.open_safe_posix_worker_lock(edge_out, create=True)
+            real_write = os.write
+            try:
+                with mock.patch.object(control.os, "write", side_effect=lambda f, buf: real_write(f, buf[:2])):
+                    control.write_posix_worker_lock_meta(fd, {"source": "workbench", "pgid": 1, "pid": 1})
+            finally:
+                os.close(fd)
+            self.assertEqual(lock_file.stat().st_size, 0)
+            self.assertIsNone(control.read_posix_worker_lock_meta(edge_out)[0])
+
+            outside = root / "outside-lock.json"
+            outside.write_text('{"source":"workbench","pgid":1,"pid":1}', encoding="utf-8")
+            lock_file.unlink()
+            os.symlink(outside, lock_file)
+            self.assertEqual(control.read_posix_worker_lock_meta(edge_out), (None, None))
+
+    # Value: protects=workbench/instance.py validate_instance_path, _open_storage_dir, and _open_lock_file symlink confinement, nested creation, and read-only create=False fallback; fails_when=symlinked storage or ancestor allows creating server.lock outside root, non-directory storage is accepted, nested missing storage fails creation, or read-only server.lock breaks dry-run lock checks; why_new=existing tests only cover directory/symlink server.lock leaves and empty-storage dry-run; seam=none; no_claim=Windows msvcrt locking paths (POSIX-only test)
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks and chmod permissions")
+    def test_single_instance_blocks_symlink_storage_and_supports_readonly_dry_run(self):
+        import fcntl
+        from scripts import prepare_downgrade as pd
+        from workbench.instance import single_instance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_target = root / "real-target"
+            real_target.mkdir()
+            link_storage = root / "link-storage"
+            os.symlink(real_target, link_storage)
+            with self.assertRaises(OSError):
+                with single_instance(link_storage, create=True):
+                    self.fail("accepted symlinked storage directory")
+            self.assertFalse((real_target / "server.lock").exists())
+
+            count, ids, blockers = pd.prepare_downgrade(link_storage, dry_run=False)
+            self.assertEqual((count, ids), (0, []))
+            self.assertTrue(blockers)
+            self.assertFalse((real_target / "server.lock").exists())
+
+            ancestor_storage = link_storage / "child-storage"
+            with self.assertRaises(OSError):
+                with single_instance(ancestor_storage, create=True):
+                    self.fail("accepted symlinked storage ancestor")
+            self.assertFalse((real_target / "child-storage").exists())
+
+            file_storage = root / "not-a-dir"
+            file_storage.write_text("plain", encoding="utf-8")
+            with self.assertRaises(OSError):
+                with single_instance(file_storage, create=True):
+                    self.fail("accepted regular file as storage")
+
+            nested = root / "nested" / "deep" / "storage"
+            with single_instance(nested, create=True):
+                self.assertTrue((nested / "server.lock").is_file())
+                with self.assertRaises(SystemExit):
+                    with single_instance(nested, create=True):
+                        self.fail("allowed concurrent single_instance lock")
+
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                ro_lock = nested / "server.lock"
+                ro_lock.chmod(0o444)
+                try:
+                    with single_instance(nested, create=False):
+                        pass
+                    self.assertEqual(pd.prepare_downgrade(nested, dry_run=True), (0, [], []))
+                    holder_fd = os.open(str(ro_lock), os.O_RDONLY)
+                    try:
+                        fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        with self.assertRaises(SystemExit):
+                            with single_instance(nested, create=False):
+                                self.fail("read-only create=False lock missed active LOCK_EX holder")
+                    finally:
+                        os.close(holder_fd)
+                finally:
+                    ro_lock.chmod(0o600)
+
+    # Value: protects=h3ref/control.py safe_read_child_bytes, safe_child_exists, safe_unlink_child, safe_list_children, and safe_mkdir_child against traversal, oversize reads, symlinked parents/leaves, and non-regular/non-dir swaps; fails_when=safe_child_exists treats a symlink as missing, safe_unlink_child removes a symlink or directory, safe_mkdir_child ignores an existing symlink/file, or safe_read_child_bytes exceeds max_bytes; why_new=prior tests only exercised happy paths and FIFO/symlink safe_read_child_bytes indirectly through companion rollback; seam=none; no_claim=Windows reparse point fallback when POSIX dir_fd is unavailable
+    @unittest.skipIf(os.name == "nt", "POSIX dir_fd and symlink safety checks")
+    def test_control_safe_child_helpers_refuse_symlinks_dirs_oversize_and_traversal(self):
+        from h3ref import control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "parent"
+            parent.mkdir()
+            outside = root / "outside.txt"
+            outside.write_bytes(b"secret")
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+
+            for bad_name in ("", ".", "..", "a/b", "a\\b", "bad\x00name"):
+                with self.subTest(bad_name=bad_name):
+                    with self.assertRaises(OSError):
+                        control.safe_read_child_bytes(parent, bad_name, max_bytes=64)
+                    with self.assertRaises(OSError):
+                        control.safe_child_exists(parent, bad_name)
+                    with self.assertRaises(OSError):
+                        control.safe_unlink_child(parent, bad_name)
+                    with self.assertRaises(OSError):
+                        control.safe_mkdir_child(parent, bad_name)
+
+            link_parent = root / "link-parent"
+            os.symlink(parent, link_parent)
+            with self.assertRaises(OSError):
+                control.safe_read_child_bytes(link_parent, "missing.txt", max_bytes=64)
+            with self.assertRaises(OSError):
+                control.safe_child_exists(link_parent, "missing.txt")
+            with self.assertRaises(OSError):
+                control.safe_unlink_child(link_parent, "missing.txt")
+            with self.assertRaises(OSError):
+                control.safe_list_children(link_parent)
+            with self.assertRaises(OSError):
+                control.safe_mkdir_child(link_parent, "sub")
+
+            self.assertEqual(control.safe_read_child_bytes(parent, "absent.bin", max_bytes=16), (False, None))
+            self.assertFalse(control.safe_child_exists(parent, "absent.bin"))
+            control.safe_unlink_child(parent, "absent.bin")
+
+            reg = parent / "data.bin"
+            reg.write_bytes(b"1234567890")
+            self.assertEqual(control.safe_read_child_bytes(parent, "data.bin", max_bytes=10), (True, b"1234567890"))
+            with self.assertRaises(OSError):
+                control.safe_read_child_bytes(parent, "data.bin", max_bytes=5)
+            self.assertTrue(control.safe_child_exists(parent, "data.bin"))
+            with self.assertRaises(FileExistsError):
+                control.safe_mkdir_child(parent, "data.bin")
+
+            leaf_link = parent / "leaf-link"
+            os.symlink(outside, leaf_link)
+            dir_link = parent / "dir-link"
+            os.symlink(outside_dir, dir_link)
+            sub_dir = parent / "real-sub"
+            control.safe_mkdir_child(parent, "real-sub")
+            control.safe_mkdir_child(parent, "real-sub")
+            self.assertTrue(sub_dir.is_dir())
+
+            for non_reg in ("leaf-link", "dir-link", "real-sub"):
+                with self.subTest(non_reg=non_reg):
+                    with self.assertRaises(OSError):
+                        control.safe_read_child_bytes(parent, non_reg, max_bytes=64)
+                    with self.assertRaises(OSError):
+                        control.safe_child_exists(parent, non_reg)
+                    with self.assertRaises(OSError):
+                        control.safe_unlink_child(parent, non_reg)
+
+            with self.assertRaises(FileExistsError):
+                control.safe_mkdir_child(parent, "dir-link")
+            self.assertTrue(leaf_link.is_symlink())
+            self.assertEqual(outside.read_bytes(), b"secret")
+            self.assertTrue(sub_dir.is_dir())
+
+            control.safe_unlink_child(parent, "data.bin")
+            self.assertFalse(reg.exists())
+            self.assertEqual(sorted(control.safe_list_children(parent)), ["dir-link", "leaf-link", "real-sub"])
+
+
 if __name__ == "__main__":
     unittest.main()
