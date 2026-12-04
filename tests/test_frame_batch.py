@@ -989,3 +989,264 @@ class BatchTaskRecovery(unittest.TestCase):
                 cli_mod.main()
             cli_poll.assert_called_once_with("cli-flag-inflight")
             self.assertTrue((cli_dir / "frames/s1-1.png").is_file())
+
+    def test_unlock_batch_frame_submission_unknown_enables_manual_regeneration(self):
+        film.Job(self.out).put(
+            "frames", "s1-1",
+            prompt="Shot one",
+            submission_unknown=True,
+            error="TransportError: https://api.apimart.ai/v1/images/generations: URLError: [SSL: UNEXPECTED_EOF_WHILE_READING]",
+        )
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        before_state = (self.out / "state.json").read_bytes()
+
+        # Before unlock: card is locked and regeneration is blocked
+        snap_before = self.jobs.snapshot(self.identifier)
+        self.assertTrue(snap_before["storyboard"][0]["submission_unknown"])
+        self.assertFalse(snap_before["storyboard"][0]["editable"])
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch") as launch:
+            blocked = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Retry"}, headers=self.headers)
+        self.assertEqual(blocked.status_code, 400)
+        launch.assert_not_called()
+
+        # Missing / false / non-bool / extra fields must be rejected without touching state
+        for bad_payload in ({}, {"confirmed_not_accepted": False}, {"confirmed_not_accepted": "true"},
+                            {"confirmed_not_accepted": True, "extra": 1}):
+            res = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1/unlock", json=bad_payload, headers=self.headers)
+            self.assertEqual(res.status_code, 400, bad_payload)
+        self.assertEqual((self.out / "state.json").read_bytes(), before_state)
+
+        # Explicit confirmation unlocks without launching a paid task
+        with patch.object(self.jobs, "launch") as launch:
+            unlocked = self.client.post(
+                f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+                json={"confirmed_not_accepted": True},
+                headers=self.headers,
+            )
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        launch.assert_not_called()
+        frame = unlocked.json["storyboard"][0]
+        self.assertFalse(frame["submission_unknown"])
+        self.assertTrue(frame["editable"])
+        self.assertTrue(frame["references_editable"])
+        self.assertIn("UNEXPECTED_EOF_WHILE_READING", frame["error"])
+        self.assertIn("s1-1", unlocked.json["logs"])
+
+        # Unlocking again fails cleanly
+        again = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(again.status_code, 400)
+
+        # Manual regeneration from the card now succeeds
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch") as launch:
+            regen = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Retry shot one"}, headers=self.headers)
+        self.assertEqual(regen.status_code, 200, regen.json)
+        launch.assert_called_once()
+
+    def test_unlock_batch_frame_without_error_sets_fallback_and_enables_edit(self):
+        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", submission_unknown=True)
+        self.jobs.find(self.identifier)["status"] = "interrupted"
+
+        unlocked = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        frame = unlocked.json["storyboard"][0]
+        self.assertFalse(frame["submission_unknown"])
+        self.assertTrue(frame["error"])
+        self.assertTrue(frame["editable"])
+        self.assertTrue(frame["references_editable"])
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch") as launch:
+            regen = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Retry after crash"}, headers=self.headers)
+        self.assertEqual(regen.status_code, 200, regen.json)
+        launch.assert_called_once()
+
+    def test_unlock_single_frame_edit_submission_unknown_restores_edit_and_resume(self):
+        target = self.out / "frames" / "s1-1.png"
+        target.parent.mkdir()
+        Image.new("RGB", (8, 8), "red").save(target)
+        orig = target.read_bytes()
+        film.Job(self.out).put("frames", "s1-1", prompt="Original", file=str(target), cny=0.2, task="done-old-task")
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
+            self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Ambiguous"}, headers=self.headers)
+        with patch.object(frames.config, "apimart_key", return_value="k"), \
+             patch.object(frames.http, "request", side_effect=frames.http.TransportError("SSL EOF")):
+            with self.assertRaises(frames.http.TransportError):
+                storyboard.regenerate(json.loads(self.request_path.read_text(encoding="utf-8")))
+        self.jobs.find(self.identifier)["status"] = "failed"
+
+        snap_before = self.jobs.snapshot(self.identifier)
+        self.assertFalse(snap_before["can_resume_video"])
+        self.assertTrue(snap_before["storyboard"][0]["submission_unknown"])
+        self.assertFalse(snap_before["storyboard"][0]["editable"])
+
+        unlocked = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        self.assertTrue(unlocked.json["can_resume_video"])
+        self.assertFalse(unlocked.json["storyboard"][0]["submission_unknown"])
+        self.assertTrue(unlocked.json["storyboard"][0]["editable"])
+        # Original completed state.json record and image remain untouched
+        self.assertEqual(target.read_bytes(), orig)
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-1"]["task"], "done-old-task")
+        pending = json.loads((self.out / "inputs/frame-edit.json").read_text(encoding="utf-8"))
+        self.assertIs(pending["submission_unknown"], False)
+
+        # Manual regeneration now succeeds
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch") as launch:
+            regen = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Retry edit"}, headers=self.headers)
+        self.assertEqual(regen.status_code, 200, regen.json)
+        launch.assert_called_once()
+
+    def test_unlock_frame_rejects_known_task_running_job_and_wrong_key(self):
+        self._enable_two_shots()
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        film.Job(self.out).put("frames", "s1-1", prompt="p1", submission_unknown=True, error="SSL EOF")
+        film.Job(self.out).put("frames", "s1-2", prompt="p2", submission_unknown=True, task="already-accepted", error="poll lost")
+
+        # Known task must never be unlocked
+        has_task = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-2/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(has_task.status_code, 400)
+        self.assertIn("s1-2", has_task.json["error"])
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-2"]["task"], "already-accepted")
+
+        # Unknown key returns 404
+        missing_key = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s9-9/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(missing_key.status_code, 404)
+
+        # Running job must reject mutation
+        self.jobs.find(self.identifier)["status"] = "running"
+        while_running = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(while_running.status_code, 400)
+        self.assertNotIn("s1-1", while_running.json["error"])
+        self.assertTrue(film.Job(self.out).state["frames"]["s1-1"]["submission_unknown"])
+
+        # Unlocking a non-unknown sibling leaves s1-1 locked
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        film.Job(self.out).put("frames", "s1-2", prompt="p2", submission_unknown=False, task=None, error="other")
+        wrong_sibling = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-2/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(wrong_sibling.status_code, 400)
+        self.assertIn("s1-2", wrong_sibling.json["error"])
+        self.assertTrue(film.Job(self.out).state["frames"]["s1-1"]["submission_unknown"])
+
+    # Generated by /ship coverage audit
+    # Value: protects=unlock_frame injects fallback error for errorless missing-PNG frame-edit and blocks unlock when frame-edit already has a task; fails_when=pending fallback-error guard or pending task guard is dropped; why_new=existing unlock tests only covered state.json fallback error and state.json known task, not frame-edit.json; seam=none; no_claim=live APIMart task lookup (offline Flask test_client only)
+    def test_unlock_pending_frame_edit_fallback_error_and_known_task_guard(self):
+        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", error="previous error")
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
+            started = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Retry edit"}, headers=self.headers)
+        self.assertEqual(started.status_code, 200, started.json)
+
+        # Pending frame-edit with a known APIMart task ID must never be unlocked
+        pending_path = self.out / "inputs" / "frame-edit.json"
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        pending.update(submission_unknown=True, task="known-edit-task", error=None)
+        pending_path.write_text(json.dumps(pending), encoding="utf-8")
+        self.jobs.find(self.identifier)["status"] = "interrupted"
+        before_pending = pending_path.read_bytes()
+
+        blocked = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("s1-1", blocked.json["error"])
+        self.assertEqual(pending_path.read_bytes(), before_pending)
+
+        # Pending frame-edit with no task, no error, and no PNG gets fallback error on unlock
+        pending.update(task=None, error=None, submission_unknown=True)
+        pending_path.write_text(json.dumps(pending), encoding="utf-8")
+        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", error=None, moderation_error=None)
+
+        unlocked = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        saved_pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        self.assertIs(saved_pending["submission_unknown"], False)
+        self.assertTrue(saved_pending.get("error"))
+        frame = unlocked.json["storyboard"][0]
+        self.assertFalse(frame["submission_unknown"])
+        self.assertTrue(frame["error"])
+        self.assertTrue(frame["editable"])
+        self.assertTrue(frame["references_editable"])
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch") as launch:
+            regen = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Manual retry"}, headers=self.headers)
+        self.assertEqual(regen.status_code, 200, regen.json)
+        launch.assert_called_once()
+
+    # Generated by /ship coverage audit
+    # Value: protects=POST /frames/<key>/unlock returns 400 on non-object JSON bodies and non-film jobs instead of 500; fails_when=dict check in server.py or kind!=film guard in jobs.py is removed; why_new=existing unlock tests only sent JSON objects to film jobs; seam=none; no_claim=HTTP reverse proxy or TLS layer (Flask test_client only)
+    def test_unlock_frame_rejects_non_object_payload_and_non_film_job(self):
+        film.Job(self.out).put("frames", "s1-1", prompt="Shot one", submission_unknown=True, error="SSL EOF")
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+        before_state = (self.out / "state.json").read_bytes()
+
+        for non_object in ([], True, "confirmed"):
+            res = self.client.post(
+                f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+                json=non_object,
+                headers=self.headers,
+            )
+            self.assertEqual(res.status_code, 400, non_object)
+        self.assertEqual((self.out / "state.json").read_bytes(), before_state)
+
+        missing_job = self.client.post(
+            "/api/jobs/nonexistent/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(missing_job.status_code, 404)
+
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
+            created_one = self.client.post(
+                "/api/jobs",
+                json={
+                    "kind": "one",
+                    "demo": True,
+                    "prompt": "A ball rolls.",
+                    "seconds": 5,
+                    "aspect": "9:16",
+                    "output_dir": str(self.out.parent / "one-output"),
+                },
+                headers=self.headers,
+            )
+        self.assertEqual(created_one.status_code, 201, created_one.json)
+        one_id = created_one.json["id"]
+        self.jobs.find(one_id)["status"] = "succeeded"
+
+        non_film = self.client.post(
+            f"/api/jobs/{one_id}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(non_film.status_code, 400, non_film.json)

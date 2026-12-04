@@ -781,6 +781,18 @@ def create_app(storage=None, env_path=None):
         with jobs.lock:
             return jsonify(jobs.edit_frame(identifier, key, values.get("prompt"), dict(env), characters))
 
+    @app.post("/api/jobs/<identifier>/frames/<key>/unlock")
+    def unlock_frame(identifier, key):
+        values = request.get_json()
+        if not isinstance(values, dict):
+            invalid("frame", values, "object")
+        for field in values:
+            if field != "confirmed_not_accepted":
+                invalid("frame", field, "choice")
+        if values.get("confirmed_not_accepted") is not True:
+            raise InputError("frame_unlock_confirm_required")
+        return jsonify(jobs.unlock_frame(identifier, key))
+
     @app.get("/api/jobs/<identifier>/characters/<int:index>")
     def character_reference(identifier, index):
         from .storyboard import character_references

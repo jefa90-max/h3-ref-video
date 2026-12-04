@@ -679,6 +679,58 @@ class Jobs:
             write_json(out / "inputs" / "frame-edit.json", pending)
             return self.restart(record, request, env)
 
+    def unlock_frame(self, identifier, key):
+        from h3ref import film
+        from h3ref.film import FilmValidationError
+        from .storyboard import frame_records, plan, read_json
+        with self.lock:
+            self.available()
+            record = self.find(identifier)
+            if record["kind"] != "film" or record["status"] not in ("succeeded", "failed", "interrupted"):
+                raise InputError("frame_operation")
+            out = Path(record["output_dir"])
+            request = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+            try:
+                _, _, _, descriptions = plan(request, check_images=False)
+            except (SystemExit, FilmValidationError) as exc:
+                raise InputError("film_invalid", detail=str(exc)) from exc
+            description = next((item for item in descriptions if item["key"] == key), None)
+            if not description:
+                raise InputError("not_found", value=key)
+            pending_path = out / "inputs" / "frame-edit.json"
+            pending_frame = read_json(pending_path, {})
+            active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
+            pending_unknown = bool(
+                active_pending.get("key") == key
+                and active_pending.get("submission_unknown")
+                and not active_pending.get("task")
+            )
+            previous = {} if request.get("demo") else frame_records(request).get(key, {})
+            state_unknown = bool(
+                not request.get("demo")
+                and previous.get("submission_unknown")
+                and not previous.get("task")
+            )
+            if not pending_unknown and not state_unknown:
+                raise InputError("frame_not_submission_unknown", frame=key)
+            has_image = Path(description["path"]).is_file()
+            lang = record.get("lang") or request.get("lang") or "en"
+            fallback_error = message("frame_submission_unlocked", lang)
+            if pending_unknown:
+                updated_pending = {**pending_frame, "submission_unknown": False}
+                if not updated_pending.get("error") and not updated_pending.get("moderation_error") and not has_image:
+                    updated_pending["error"] = fallback_error
+                write_json(pending_path, updated_pending)
+            if state_unknown:
+                updates = {"submission_unknown": False}
+                if not previous.get("error") and not previous.get("moderation_error") and not has_image:
+                    updates["error"] = fallback_error
+                film.Job(out).put("frames", key, **updates)
+            log_path = self.storage / "jobs" / f"{identifier}.log"
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(message("frame_submission_unlocked_log", lang, frame=key) + "\n")
+            return self.snapshot(identifier)
+
     def continue_film(self, identifier, env, confirmation=None):
         from . import segments
         from .storyboard import frame_edit_task_pending, read_json, review_state
