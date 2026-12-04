@@ -33,6 +33,12 @@ function renderResultActions() {
   document.querySelectorAll(".regenerate-frame").forEach((button) => {
     button.disabled = locked || button.dataset.enabled !== "true";
   });
+  document.querySelectorAll(".unlock-frame").forEach((button) => {
+    button.disabled = locked || button.dataset.enabled !== "true";
+  });
+  document.querySelectorAll(".frame-unlock-confirm").forEach((checkbox) => {
+    checkbox.disabled = locked;
+  });
   document.querySelectorAll(".frame-reference-action").forEach((control) => {
     control.disabled = locked || control.dataset.enabled !== "true";
   });
@@ -117,11 +123,42 @@ function createStoryboardCard(frame, job, carousel) {
     link.append(image);
     media.append(link);
   } else media.append(element("p", "frame-placeholder hint", t("frameWaiting")));
-  if (frame.error) {
+  if (frame.error || frame.submission_unknown || frame.task_pending) {
     const failureMessage = t(frame.submission_unknown ? "frameSubmissionUnknown" : frame.task_pending ? "frameTaskPending" : frame.moderation_failed ? "frameModerationFailed" : "frameGenerationFailed");
     if (!frame.url) media.replaceChildren(element("p", "frame-placeholder hint", failureMessage));
-    information.append(element("p", "hint", failureMessage),
-      element("p", "hint", t("frameGenerationReason", { reason: frame.error })));
+    information.append(element("p", "hint", failureMessage));
+    if (frame.error) information.append(element("p", "hint", t("frameGenerationReason", { reason: frame.error })));
+  }
+  if (frame.submission_unknown) {
+    const recovery = element("div", "notice warning frame-unlock-box");
+    const confirmLabel = element("label", "checkbox-field");
+    const confirmBox = element("input", "frame-unlock-confirm");
+    confirmBox.type = "checkbox";
+    confirmBox.checked = false;
+    confirmBox.disabled = running(job);
+    confirmLabel.append(confirmBox, element("span", "", t("frameUnlockConfirm")));
+    const unlockButton = element("button", "button secondary unlock-frame", t("frameUnlockAction"));
+    unlockButton.type = "button";
+    unlockButton.dataset.enabled = "false";
+    unlockButton.disabled = true;
+    confirmBox.addEventListener("change", () => {
+      const enabled = Boolean(confirmBox.checked) && !running(job);
+      unlockButton.dataset.enabled = String(enabled);
+      unlockButton.disabled = state.submitting || !enabled;
+      renderResultActions();
+    });
+    unlockButton.addEventListener("click", async () => {
+      if (unlockButton.disabled || !confirmBox.checked) return;
+      const wasExpanded = state.expandedFrames.has(frame.key);
+      state.expandedFrames.add(frame.key);
+      const updated = await runJobAction(`/api/jobs/${encodeURIComponent(job.id)}/frames/${encodeURIComponent(frame.key)}/unlock`, {
+        confirmed_not_accepted: true,
+      });
+      if (!updated && !wasExpanded) state.expandedFrames.delete(frame.key);
+      if (updated && typeof showMessage === "function") showMessage(t("frameUnlockedNotice", { frame: frame.key }));
+    });
+    recovery.append(confirmLabel, unlockButton, element("p", "hint", t("frameUnlockHint")));
+    information.append(recovery);
   }
   const draftNote = element("p", "hint frame-draft-note", t("frameDraftUnapplied"));
   function updateDraftNote() {
