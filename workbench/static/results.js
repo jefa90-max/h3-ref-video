@@ -142,19 +142,30 @@ function createStoryboardCard(frame, job, carousel) {
     unlockButton.dataset.enabled = "false";
     unlockButton.disabled = true;
     confirmBox.addEventListener("change", () => {
-      const enabled = Boolean(confirmBox.checked) && !running(job);
+      const enabled = Boolean(confirmBox.checked) && Boolean(frame.unlock_token) && !running(job);
       unlockButton.dataset.enabled = String(enabled);
       unlockButton.disabled = state.submitting || !enabled;
       renderResultActions();
     });
     unlockButton.addEventListener("click", async () => {
-      if (unlockButton.disabled || !confirmBox.checked) return;
+      if (unlockButton.disabled || !confirmBox.checked || !frame.unlock_token) return;
+      let unlockedFrame = null;
       const updated = await runJobAction(
         `/api/jobs/${encodeURIComponent(job.id)}/frames/${encodeURIComponent(frame.key)}/unlock`,
-        { confirmed_not_accepted: true },
-        () => { state.expandedFrames.add(frame.key); },
+        { confirmed_not_accepted: true, unlock_token: frame.unlock_token },
+        (accepted) => {
+          unlockedFrame = (accepted?.storyboard || []).find((item) => item.key === frame.key) || null;
+          if (unlockedFrame?.editable || unlockedFrame?.references_editable) {
+            state.expandedFrames.add(frame.key);
+          }
+        },
       );
-      if (updated && typeof showMessage === "function") showMessage(t("frameUnlockedNotice", { frame: frame.key }));
+      if (updated && typeof showMessage === "function") {
+        const noticeKey = (unlockedFrame?.editable || unlockedFrame?.references_editable)
+          ? "frameUnlockedNotice"
+          : "frameUnlockedStillBlockedNotice";
+        showMessage(t(noticeKey, { frame: frame.key }));
+      }
     });
     recovery.append(confirmLabel, unlockButton, element("p", "hint", t("frameUnlockHint")));
     information.append(recovery);

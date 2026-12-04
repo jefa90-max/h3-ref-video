@@ -3,6 +3,7 @@
   "frame_task_failed": "Image task {task} failed. Manually regenerate its card to start a new task. {reason}",
   "frame_submission_unknown": "The image submission result is unknown. Resubmission is blocked to avoid duplicate charges. Check the task in APIMart before restoring its task ID or clearing the uncertainty marker: {path}",
   "frame_unlock_confirm_required": "Confirm that you checked APIMart and no task was created (confirmed_not_accepted=true) before unlocking this frame.",
+  "frame_unlock_stale": "The unknown-submission state for frame {frame} changed after this page loaded. Refresh the page and re-verify APIMart before unlocking.",
   "frame_not_submission_unknown": "Frame {frame} is not in an unknown-submission state and does not need unlocking.",
   "frame_submission_unlocked": "Confirmed not accepted in APIMart and unlocked this frame. Regenerate it manually when ready.",
   "frame_submission_unlocked_log": "Frame {frame} manually confirmed not accepted in APIMart; unknown-submission lock cleared for manual retry.",
