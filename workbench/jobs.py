@@ -2482,7 +2482,16 @@ class Jobs:
             )
             if result['can_resume_pipeline']:
                 result['segment_number'] = None
-            if saved.get("operation") in ("frames", "frame", "assemble", "rewrite_segment", "rewrite_prompts") and not result["can_resume_pipeline"]:
+            if (
+                not result["can_resume_pipeline"]
+                and (
+                    result["can_resume_frames"]
+                    or saved.get("operation") == "frames"
+                    or (saved.get("operation") == "pipeline" and not result["review"]["complete"])
+                )
+            ):
+                result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
+            elif saved.get("operation") in ("frame", "assemble", "rewrite_segment", "rewrite_prompts") and not result["can_resume_pipeline"]:
                 if saved.get("operation") in ("rewrite_segment", "rewrite_prompts"):
                     raw_prompt_rw = context.get("prompt_rewrite") or {}
                     if saved.get("operation") == "rewrite_segment" and raw_prompt_rw and not raw_prompt_rw.get("applied"):
@@ -2490,8 +2499,6 @@ class Jobs:
                     else:
                         rw_targets = result["segments"]
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in rw_targets)
-                elif saved.get("operation") == "frames" or result["can_resume_frames"]:
-                    result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
                 elif saved.get("operation") == "assemble":
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in result["segments"])
                 else:
@@ -4283,7 +4290,7 @@ class Jobs:
             if request.get("kind") == "film" and not isinstance(snapshot.get("review"), dict):
                 raise InputError("resume")
             fe_resume_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-            if intent != "retrieve_only" and request.get("_restore_operation") == "frame":
+            if request.get("_restore_operation") == "frame":
                 if fe_resume_path is None:
                     raise InputError("resume")
                 fe_resume_doc, fe_resume_bad = _safe_read_json_dict(fe_resume_path)
@@ -4419,6 +4426,18 @@ class Jobs:
                         if _is_unsubmitted_errorless_draft(fe_cur):
                             preserve_frame_edit_draft = True
                             request["_restore_operation"] = "frame"
+                if (
+                    request.get("operation") == "frame"
+                    and not preserve_frame_edit_draft
+                    and (
+                        remaining_pipeline
+                        or (remaining_frames and not (has_retrievable_seg or frame_edit_retrievable or seg_edit_retrievable))
+                    )
+                ):
+                    fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
+                    if not fe_bad and _is_unsubmitted_errorless_draft(fe_cur):
+                        preserve_frame_edit_draft = True
+                        request["_restore_operation"] = "frame"
                 drain_no_assemble = bool(
                     has_retrievable_seg
                     and (

@@ -12,6 +12,7 @@ import json
 import os
 import stat
 import sys
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,129 @@ from workbench.jobs import (  # noqa: E402
     worker_locked,
     write_json,
 )
+
+
+def _probe_dir_writable_safe(directory: Path) -> bool:
+    """Verify directory is not symlinked and supports atomic create+unlink without modifying existing files."""
+    if control._has_symlink_ancestor(directory) or control.is_reparse_or_symlink(directory):
+        return False
+    probe_name = f".downgrade-probe.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if control._supports_posix_dir_fd_ops():
+        dfd = -1
+        fd = -1
+        created = False
+        try:
+            dfd = control._open_safe_dir_fd(directory)
+            fd = os.open(probe_name, flags, 0o600, dir_fd=dfd)
+            created = True
+            os.close(fd)
+            fd = -1
+            os.unlink(probe_name, dir_fd=dfd)
+            created = False
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created and dfd >= 0:
+                try:
+                    os.unlink(probe_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            if dfd >= 0:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+    probe_path = directory / probe_name
+    fd = -1
+    created = False
+    try:
+        fd = os.open(os.fspath(probe_path), flags, 0o600)
+        created = True
+        os.close(fd)
+        fd = -1
+        os.unlink(os.fspath(probe_path))
+        created = False
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.unlink(os.fspath(probe_path))
+            except OSError:
+                pass
+
+
+def _safe_read_backup_text(
+    path: Path,
+    *,
+    out_dir: Path | None = None,
+    inputs_name: str | None = None,
+) -> str:
+    """Read UTF-8 backup text safely with O_NOFOLLOW|O_NONBLOCK, S_ISREG, and SAFE_JSON_MAX_BYTES."""
+    max_bytes = control.SAFE_JSON_MAX_BYTES
+    fd = -1
+    if out_dir is not None and inputs_name is not None:
+        fd = control.open_safe_inputs_file(out_dir, inputs_name)
+    else:
+        if (
+            control._has_symlink_ancestor(path.parent)
+            or control.is_reparse_or_symlink(path.parent)
+            or control.is_reparse_or_symlink(path)
+        ):
+            raise OSError(f"Refusing symlinked backup target: {path}")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if control._supports_posix_dir_fd_ops():
+            parent_dfd = control._open_safe_dir_fd(path.parent)
+            try:
+                fd = os.open(path.name, flags, dir_fd=parent_dfd)
+            finally:
+                try:
+                    os.close(parent_dfd)
+                except OSError:
+                    pass
+        else:
+            fd = os.open(os.fspath(path), flags)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                raise OSError(f"Refusing non-regular or oversized backup file: {path}")
+            raw = handle.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise OSError(f"Refusing oversized backup file: {path}")
+        return raw.decode("utf-8")
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
@@ -307,39 +431,56 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
         if blockers:
             return 0, [], blockers
 
-        # Preflight POSIX worker.lock writability/availability one candidate at a time (O(1) peak FDs)
-        # before modifying any job record on disk so read-only inputs/ or held locks refuse cleanly.
+        # Preflight directory writability and POSIX worker.lock availability one candidate at a time
+        # (O(1) peak FDs) before modifying any file on disk so read-only/symlinked dirs or held locks refuse cleanly.
         use_posix_lock = (
             not dry_run
             and os.name != "nt"
             and worker_locked is _DEFAULT_WORKER_LOCKED
         )
-        if use_posix_lock:
-            checked_dirs: set[str] = set()
-            for path, record, out_dir, _ in candidates:
-                if out_dir is None or _probe_output_dir_state(out_dir / "inputs") != "dir":
+        if not dry_run and candidates:
+            if not _probe_dir_writable_safe(jobs_dir):
+                blockers.append(f"jobs directory is not writable or unsafe: {jobs_dir}")
+                return 0, [], blockers
+            checked_lock_dirs: set[str] = set()
+            checked_write_dirs: set[str] = set()
+            for path, record, out_dir, restore_req in candidates:
+                jid = str(record.get("id") or path.stem)
+                if out_dir is None:
+                    if restore_req is not None:
+                        blockers.append(f"job {jid}: output_dir is missing or unsafe for request.json restoration")
+                    continue
+                inputs_state = _probe_output_dir_state(out_dir / "inputs")
+                if inputs_state == "unreadable":
+                    blockers.append(f"job {jid}: inputs directory is unreadable or symlinked in {out_dir}")
+                    continue
+                if inputs_state != "dir":
+                    if restore_req is not None:
+                        blockers.append(f"job {jid}: inputs directory is missing or unsafe in {out_dir}")
                     continue
                 try:
                     dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir.resolve())))
                 except OSError:
                     dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir)))
-                if dir_key in checked_dirs:
-                    continue
-                checked_dirs.add(dir_key)
-                jid = str(record.get("id") or path.stem)
-                probe_handle = None
-                try:
-                    probe_handle = _acquire_posix_worker_lock(out_dir)
-                except BlockingIOError:
-                    blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
-                except OSError:
-                    blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
-                finally:
-                    if probe_handle is not None:
-                        try:
-                            probe_handle.close()
-                        except OSError:
-                            pass
+                if use_posix_lock and dir_key not in checked_lock_dirs:
+                    checked_lock_dirs.add(dir_key)
+                    probe_handle = None
+                    try:
+                        probe_handle = _acquire_posix_worker_lock(out_dir)
+                    except BlockingIOError:
+                        blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                    except OSError:
+                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                    finally:
+                        if probe_handle is not None:
+                            try:
+                                probe_handle.close()
+                            except OSError:
+                                pass
+                if restore_req is not None and dir_key not in checked_write_dirs:
+                    checked_write_dirs.add(dir_key)
+                    if not _probe_dir_writable_safe(out_dir / "inputs"):
+                        blockers.append(f"job {jid}: inputs directory is not writable in {out_dir}")
             if blockers:
                 return 0, [], blockers
 
@@ -369,36 +510,46 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 updated["operation"] = "frame"
             if not dry_run:
                 lock_handle = None
-                if (
-                    use_posix_lock
-                    and out_dir is not None
-                    and _probe_output_dir_state(out_dir / "inputs") == "dir"
-                ):
-                    try:
-                        lock_handle = _acquire_posix_worker_lock(out_dir)
-                    except BlockingIOError:
-                        blocker_msg = f"job {jid}: POSIX worker.lock is still held in {out_dir}"
+                if out_dir is not None:
+                    inputs_state = _probe_output_dir_state(out_dir / "inputs")
+                    if inputs_state == "unreadable" or (restore_req is not None and inputs_state != "dir"):
+                        blocker_msg = f"job {jid}: inputs directory is unreadable or unsafe in {out_dir}"
                         unrolled = _rollback_written(written_jobs)
                         err_list = [blocker_msg]
                         if unrolled:
                             err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
                         return len(unrolled), unrolled, err_list
-                    except OSError:
-                        blocker_msg = f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"
-                        unrolled = _rollback_written(written_jobs)
-                        err_list = [blocker_msg]
-                        if unrolled:
-                            err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
-                        return len(unrolled), unrolled, err_list
+                    if use_posix_lock and inputs_state == "dir":
+                        try:
+                            lock_handle = _acquire_posix_worker_lock(out_dir)
+                        except BlockingIOError:
+                            blocker_msg = f"job {jid}: POSIX worker.lock is still held in {out_dir}"
+                            unrolled = _rollback_written(written_jobs)
+                            err_list = [blocker_msg]
+                            if unrolled:
+                                err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
+                            return len(unrolled), unrolled, err_list
+                        except OSError:
+                            blocker_msg = f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"
+                            unrolled = _rollback_written(written_jobs)
+                            err_list = [blocker_msg]
+                            if unrolled:
+                                err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
+                            return len(unrolled), unrolled, err_list
                 job_backups: list[tuple[Path, str]] = []
                 try:
-                    if updated != record:
-                        orig_rec_text = path.read_text(encoding="utf-8")
+                    # Read all backup texts safely BEFORE mutating any file for this candidate.
+                    orig_rec_text = _safe_read_backup_text(path) if updated != record else None
+                    orig_req_text = (
+                        _safe_read_backup_text(restore_req[0], out_dir=out_dir, inputs_name="request.json")
+                        if restore_req is not None
+                        else None
+                    )
+                    if updated != record and orig_rec_text is not None:
                         write_json(path, updated)
                         job_backups.append((path, orig_rec_text))
-                    if restore_req is not None:
+                    if restore_req is not None and orig_req_text is not None:
                         req_path, req_doc, restore_to_frame = restore_req
-                        orig_req_text = req_path.read_text(encoding="utf-8")
                         restored = dict(req_doc)
                         if restore_to_frame:
                             restored["operation"] = "frame"
@@ -407,6 +558,16 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         restored.pop("drain_no_assemble", None)
                         write_json(req_path, restored)
                         job_backups.append((req_path, orig_req_text))
+                except BaseException:
+                    # Roll back current job's partial writes while lock_handle is still held, then prior jobs.
+                    for b_path, b_text in reversed(job_backups):
+                        try:
+                            control.atomic_write_text_safe(b_path, b_text)
+                        except OSError:
+                            pass
+                    if written_jobs:
+                        _rollback_written(written_jobs)
+                    raise
                 finally:
                     if lock_handle is not None:
                         try:
@@ -440,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         print(f"ERROR: Workbench appears to be running ({exc}). Stop Workbench before downgrading.", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"ERROR: downgrade conversion failed ({exc}).", file=sys.stderr)
+        return 1
     if blockers:
         print("Refused downgrade conversion; resolve the following items first:", file=sys.stderr)
         for item in blockers:
