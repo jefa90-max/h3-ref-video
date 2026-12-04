@@ -307,7 +307,58 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
         if blockers:
             return 0, [], blockers
 
+        # Preflight POSIX worker.lock writability/availability one candidate at a time (O(1) peak FDs)
+        # before modifying any job record on disk so read-only inputs/ or held locks refuse cleanly.
+        use_posix_lock = (
+            not dry_run
+            and os.name != "nt"
+            and worker_locked is _DEFAULT_WORKER_LOCKED
+        )
+        if use_posix_lock:
+            checked_dirs: set[str] = set()
+            for path, record, out_dir, _ in candidates:
+                if out_dir is None or _probe_output_dir_state(out_dir / "inputs") != "dir":
+                    continue
+                try:
+                    dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir.resolve())))
+                except OSError:
+                    dir_key = os.path.normpath(os.path.abspath(os.fspath(out_dir)))
+                if dir_key in checked_dirs:
+                    continue
+                checked_dirs.add(dir_key)
+                jid = str(record.get("id") or path.stem)
+                probe_handle = None
+                try:
+                    probe_handle = _acquire_posix_worker_lock(out_dir)
+                except BlockingIOError:
+                    blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                except OSError:
+                    blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                finally:
+                    if probe_handle is not None:
+                        try:
+                            probe_handle.close()
+                        except OSError:
+                            pass
+            if blockers:
+                return 0, [], blockers
+
+        def _rollback_written(written_jobs: list[tuple[str, list[tuple[Path, str]]]]) -> list[str]:
+            unrolled: list[str] = []
+            for r_jid, file_backups in reversed(written_jobs):
+                failed_restore = False
+                for b_path, b_text in reversed(file_backups):
+                    try:
+                        control.atomic_write_text_safe(b_path, b_text)
+                    except OSError:
+                        failed_restore = True
+                if failed_restore:
+                    unrolled.append(r_jid)
+            unrolled.reverse()
+            return unrolled
+
         converted_ids: list[str] = []
+        written_jobs: list[tuple[str, list[tuple[Path, str]]]] = []
         for path, record, out_dir, restore_req in candidates:
             jid = str(record.get("id") or path.stem)
             updated = dict(record)
@@ -319,22 +370,35 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if not dry_run:
                 lock_handle = None
                 if (
-                    os.name != "nt"
-                    and worker_locked is _DEFAULT_WORKER_LOCKED
+                    use_posix_lock
                     and out_dir is not None
                     and _probe_output_dir_state(out_dir / "inputs") == "dir"
                 ):
                     try:
                         lock_handle = _acquire_posix_worker_lock(out_dir)
                     except BlockingIOError:
-                        return len(converted_ids), converted_ids, [f"job {jid}: POSIX worker.lock is still held in {out_dir}"]
+                        blocker_msg = f"job {jid}: POSIX worker.lock is still held in {out_dir}"
+                        unrolled = _rollback_written(written_jobs)
+                        err_list = [blocker_msg]
+                        if unrolled:
+                            err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
+                        return len(unrolled), unrolled, err_list
                     except OSError:
-                        return len(converted_ids), converted_ids, [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+                        blocker_msg = f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"
+                        unrolled = _rollback_written(written_jobs)
+                        err_list = [blocker_msg]
+                        if unrolled:
+                            err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
+                        return len(unrolled), unrolled, err_list
+                job_backups: list[tuple[Path, str]] = []
                 try:
                     if updated != record:
+                        orig_rec_text = path.read_text(encoding="utf-8")
                         write_json(path, updated)
+                        job_backups.append((path, orig_rec_text))
                     if restore_req is not None:
                         req_path, req_doc, restore_to_frame = restore_req
+                        orig_req_text = req_path.read_text(encoding="utf-8")
                         restored = dict(req_doc)
                         if restore_to_frame:
                             restored["operation"] = "frame"
@@ -342,12 +406,24 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         restored.pop("drain_only", None)
                         restored.pop("drain_no_assemble", None)
                         write_json(req_path, restored)
+                        job_backups.append((req_path, orig_req_text))
+                except OSError as exc:
+                    if job_backups:
+                        written_jobs.append((jid, job_backups))
+                    blocker_msg = f"job {jid}: write failed during downgrade ({exc})"
+                    unrolled = _rollback_written(written_jobs)
+                    err_list = [blocker_msg]
+                    if unrolled:
+                        err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
+                    return len(unrolled), unrolled, err_list
                 finally:
                     if lock_handle is not None:
                         try:
                             lock_handle.close()
                         except OSError:
                             pass
+                if job_backups:
+                    written_jobs.append((jid, job_backups))
             converted_ids.append(jid)
         return len(converted_ids), converted_ids, []
 
@@ -377,6 +453,11 @@ def main(argv: list[str] | None = None) -> int:
         print("Refused downgrade conversion; resolve the following items first:", file=sys.stderr)
         for item in blockers:
             print(f"  - {item}", file=sys.stderr)
+        if count > 0 and ids:
+            print(
+                f"WARNING: partially converted {count} job record(s) before failure: {', '.join(ids)}",
+                file=sys.stderr,
+            )
         return 1
     action = "Would convert" if args.dry_run else "Converted"
     if count:

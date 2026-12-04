@@ -2247,13 +2247,17 @@ class Jobs:
                 result["can_resume_video"] = False
                 return result
             fe_snap_path = control.safe_inputs_child(out, "frame-edit.json")
-            if (
-                record["status"] in SETTLED_STATUSES
-                and saved.get("_restore_operation") == "frame"
-                and fe_snap_path is not None
-                and fe_snap_path.is_file()
-            ):
-                saved = {**saved, "operation": "frame"}
+            if record["status"] in SETTLED_STATUSES and saved.get("_restore_operation") == "frame":
+                if fe_snap_path is None:
+                    json_corrupt = True
+                    result["state_unreadable"] = True
+                else:
+                    fe_snap_doc, fe_snap_bad = _safe_read_json_dict(fe_snap_path)
+                    if fe_snap_bad:
+                        json_corrupt = True
+                        result["state_unreadable"] = True
+                    elif isinstance(fe_snap_doc, dict) and fe_snap_doc and not fe_snap_doc.get("applied"):
+                        saved = {**saved, "operation": "frame"}
             result["title"] = record.get("title") or _extract_job_title(saved, out)
             if saved.get("operation") == "pipeline":
                 raw_redo = saved.get("redo")
@@ -2486,12 +2490,15 @@ class Jobs:
                     else:
                         rw_targets = result["segments"]
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in rw_targets)
-                elif result["can_resume_frames"]:
+                elif saved.get("operation") == "frames" or result["can_resume_frames"]:
                     result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
+                elif saved.get("operation") == "assemble":
+                    result["can_resume_video"] = not any(card["submission_unknown"] for card in result["segments"])
                 else:
                     result["can_resume_video"] = not bool(
                         (active_frame.get("submission_unknown") and not active_frame.get("task"))
                         or active_frame.get("task_failed") or active_frame.get("moderation_error")
+                        or (not active_frame and any(frame.get("submission_unknown") for frame in result["storyboard"]))
                     )
             elif saved.get("operation") == "segment" and pending_superseded and not result["can_resume_pipeline"]:
                 result["can_resume_video"] = False
@@ -4276,13 +4283,14 @@ class Jobs:
             if request.get("kind") == "film" and not isinstance(snapshot.get("review"), dict):
                 raise InputError("resume")
             fe_resume_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-            if (
-                intent != "retrieve_only"
-                and request.get("_restore_operation") == "frame"
-                and fe_resume_path is not None
-                and fe_resume_path.is_file()
-            ):
-                request["operation"] = "frame"
+            if intent != "retrieve_only" and request.get("_restore_operation") == "frame":
+                if fe_resume_path is None:
+                    raise InputError("resume")
+                fe_resume_doc, fe_resume_bad = _safe_read_json_dict(fe_resume_path)
+                if fe_resume_bad:
+                    raise InputError("resume")
+                if isinstance(fe_resume_doc, dict) and fe_resume_doc and not fe_resume_doc.get("applied"):
+                    request["operation"] = "frame"
             if intent != "retrieve_only":
                 request.pop("_restore_operation", None)
             original_operation = request.get("operation", "pipeline")
@@ -4540,10 +4548,15 @@ class Jobs:
             )
             downgraded_to_frames = original_operation == "pipeline" and request.get("operation") == "frames"
             frames_blocked = any(f.get("submission_unknown") for f in snapshot["storyboard"])
+            op_is_frames = request.get("operation") == "frames"
             if (
                 request["kind"] == "film"
                 and request.get("operation") in ("frames", "frame", "segment", "pipeline", "rewrite_segment", "rewrite_prompts", "assemble")
-                and (frames_blocked if downgraded_to_frames else snapshot.get("can_resume_video") is False)
+                and (
+                    frames_blocked
+                    if downgraded_to_frames
+                    else ((frames_blocked and op_is_frames) or snapshot.get("can_resume_video") is False)
+                )
                 and not can_drain_pipeline
             ):
                 raise InputError("resume")

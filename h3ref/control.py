@@ -193,31 +193,56 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     inputs_dir = root / "inputs"
     if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
         raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
-    if create:
-        inputs_dir.mkdir(parents=True, exist_ok=True)
-        if is_reparse_or_symlink(inputs_dir):
-            raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
-    root_resolved = root.resolve()
-    inputs_resolved = inputs_dir.resolve()
-    if inputs_resolved != root_resolved / "inputs":
-        raise OSError(f"Lock directory escapes job root: {inputs_dir}")
     lock_path = inputs_dir / "worker.lock"
-    if is_reparse_or_symlink(lock_path):
-        raise OSError(f"Refusing symlinked lock file: {lock_path}")
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    if create:
-        flags |= os.O_RDWR | os.O_CREAT
-        fd = os.open(str(lock_path), flags, 0o600)
-    else:
-        # Prefer O_RDWR so POSIX flock(LOCK_EX) succeeds on Linux NFS (which rejects LOCK_EX on O_RDONLY fds);
-        # fall back to O_RDONLY only for read-only permissions/mounts.
+    if _supports_posix_dir_fd_ops():
+        inputs_dfd = _open_safe_inputs_dir_fd(root, create_inputs=create)
         try:
-            fd = os.open(str(lock_path), flags | os.O_RDWR)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EROFS):
-                fd = os.open(str(lock_path), flags | os.O_RDONLY)
+            try:
+                st_leaf = os.lstat("worker.lock", dir_fd=inputs_dfd)
+                if stat.S_ISLNK(st_leaf.st_mode):
+                    raise OSError(f"Refusing symlinked lock file: {lock_path}")
+            except FileNotFoundError:
+                if not create:
+                    raise
+            if create:
+                fd = os.open("worker.lock", flags | os.O_RDWR | os.O_CREAT, 0o600, dir_fd=inputs_dfd)
             else:
-                raise
+                # Prefer O_RDWR so POSIX flock(LOCK_EX) succeeds on Linux NFS (which rejects LOCK_EX on O_RDONLY fds);
+                # fall back to O_RDONLY only for read-only permissions/mounts.
+                try:
+                    fd = os.open("worker.lock", flags | os.O_RDWR, dir_fd=inputs_dfd)
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EROFS):
+                        fd = os.open("worker.lock", flags | os.O_RDONLY, dir_fd=inputs_dfd)
+                    else:
+                        raise
+        finally:
+            try:
+                os.close(inputs_dfd)
+            except OSError:
+                pass
+    else:
+        if create:
+            inputs_dir.mkdir(parents=True, exist_ok=True)
+            if is_reparse_or_symlink(inputs_dir):
+                raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
+        root_resolved = root.resolve()
+        inputs_resolved = inputs_dir.resolve()
+        if inputs_resolved != root_resolved / "inputs":
+            raise OSError(f"Lock directory escapes job root: {inputs_dir}")
+        if is_reparse_or_symlink(lock_path):
+            raise OSError(f"Refusing symlinked lock file: {lock_path}")
+        if create:
+            fd = os.open(str(lock_path), flags | os.O_RDWR | os.O_CREAT, 0o600)
+        else:
+            try:
+                fd = os.open(str(lock_path), flags | os.O_RDWR)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EROFS):
+                    fd = os.open(str(lock_path), flags | os.O_RDONLY)
+                else:
+                    raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -350,16 +375,56 @@ def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
     return resolved
 
 
+def _open_safe_dir_fd(directory: Path | str) -> int:
+    """Traverse every path component of directory with O_DIRECTORY|O_NOFOLLOW and return its dir_fd."""
+    raw_dir = os.fspath(directory)
+    if "\x00" in raw_dir or ".." in Path(raw_dir).parts:
+        raise PermissionError("unsafe directory traversal")
+    norm = _normalize_platform_root_alias(Path(raw_dir))
+    parts = norm.parts
+    if not parts:
+        raise PermissionError("unsafe directory path")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for part in parts[1:]:
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError(f"unsafe symlinked path component: {part}") from exc
+                raise
+            os.close(dfd)
+            dfd = nxt
+        out_fd = dfd
+        dfd = -1
+        return out_fd
+    finally:
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def atomic_write_text_safe(path: Path | str, text: str) -> None:
     """Atomically write UTF-8 text via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
     path_cls = type(path) if isinstance(path, Path) else Path
     target_str = os.fspath(path)
+    if "\x00" in target_str or ".." in Path(target_str).parts:
+        raise OSError(f"Refusing unsafe write target: {target_str}")
     parent_str = os.path.dirname(target_str) or "."
     base_name = os.path.basename(target_str)
-    if is_reparse_or_symlink(path_cls(parent_str)) or is_reparse_or_symlink(path_cls(target_str)):
+    if base_name in ("", ".", ".."):
+        raise OSError(f"Refusing invalid write target: {target_str}")
+    if (
+        _has_symlink_ancestor(path_cls(parent_str))
+        or is_reparse_or_symlink(path_cls(parent_str))
+        or is_reparse_or_symlink(path_cls(target_str))
+    ):
         raise OSError(f"Refusing symlink or reparse write target: {target_str}")
     raw_bytes = text.encode("utf-8")
-    tmp_str = os.path.join(parent_str, f".{base_name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp_name = f".{base_name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -367,6 +432,50 @@ def atomic_write_text_safe(path: Path | str, text: str) -> None:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_BINARY", 0)
     )
+    if _supports_posix_dir_fd_ops():
+        parent_dfd = _open_safe_dir_fd(parent_str)
+        fd = -1
+        created_tmp = False
+        try:
+            try:
+                st = os.lstat(base_name, dir_fd=parent_dfd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_dfd)
+            created_tmp = True
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(raw_bytes)
+                handle.flush()
+            try:
+                st = os.lstat(base_name, dir_fd=parent_dfd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, base_name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+            created_tmp = False
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created_tmp:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                os.close(parent_dfd)
+            except OSError:
+                pass
+        return
+    tmp_str = os.path.join(parent_str, tmp_name)
     fd = -1
     try:
         fd = os.open(tmp_str, flags, 0o600)
