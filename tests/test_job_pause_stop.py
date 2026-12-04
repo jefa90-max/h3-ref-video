@@ -10294,7 +10294,10 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
                         record=lambda **kw: rec_updates.append(kw),
                         should_pause=lambda: paused_am["flag"],
                     )
-        self.assertEqual(rec_updates, [{"submission_unknown": True}, {"submission_unknown": False}])
+        marked, cleared = rec_updates
+        self.assertIs(marked["submission_unknown"], True)
+        self.assertRegex(marked["submission_attempt"], r"^[0-9a-f]{32}$")
+        self.assertEqual(cleared, {"submission_unknown": False, "submission_attempt": None})
 
     # Value: protects=Jobs.delete() holding exclusive POSIX worker.lock across unsettled_tasks scan and metadata unlink to prevent concurrent CLI resume race; fails_when=delete() drops worker.lock before scanning/deleting so a CLI acquires the lock mid-delete; why_new=prior delete tests only checked locked-before-delete, never verifying worker.lock stays exclusively held during unsettled_tasks() and is released afterwards; seam=none; no_claim=Windows lock semantics (POSIX flock only)
     @unittest.skipIf(os.name == "nt", "POSIX flock race-exclusion test")
@@ -15619,6 +15622,56 @@ class ShipPass3StateMachineFixesRegressionsTest(unittest.TestCase):
 
     def _resume(self, **body):
         return self.client.post(f"{self.job_url}/resume", headers=self.headers, json=body)
+
+    def test_unlocked_frame_edit_keeps_manual_retry_after_retrieving_sibling(self):
+        from h3ref import film, frames
+        from PIL import Image
+
+        self._seed_paused_film(
+            ready_frames=("s1-1", "s1-2"),
+            frame_edit={"key": "s1-1", "prompt": "Edited shot", "revision": "rev-edit",
+                        "submission_unknown": True, "submission_attempt": "a1"},
+        )
+        frame_url = f"{self.job_url}/frames/s1-1"
+        token = self._snapshot()["storyboard"][0]["unlock_token"]
+        unlocked = self.client.post(f"{frame_url}/unlock", headers=self.headers,
+                                    json={"confirmed_not_accepted": True, "unlock_token": token})
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        self.assertEqual(unlocked.json["recovery_action"], "jump_blocker")
+        self.assertEqual(self._resume().status_code, 400)
+        self.launch.assert_not_called()
+
+        job = film.Job(self.out)
+        job.put("frames", "s1-2", task="t-f2", file=None, error=None)
+        (self.out / "frames" / "s1-2.png").unlink()
+        snapshot = self._snapshot()
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        self.assertTrue(snapshot["can_resume_frames"])
+
+        resumed = self._resume(intent="retrieve_only")
+        self.assertEqual(resumed.status_code, 200, resumed.json)
+        launched = self.launch.call_args.args[1]
+        self.assertEqual(launched["operation"], "frames")
+        self.assertTrue(launched["resume_frame_tasks"])
+        self.assertTrue(launched["drain_only"])
+        self.assertEqual(launched["_restore_operation"], "frame")
+        with mock.patch.object(frames, "submit", side_effect=AssertionError("resubmitted")), \
+             mock.patch.object(frames, "poll", return_value={"state": "done", "url": "image", "cny": 0.1}) as poll, \
+             mock.patch.object(frames.http, "download", side_effect=lambda _, p: Image.new("RGB", (8, 8), "green").save(p)):
+            storyboard.run(launched)
+        poll.assert_called_once_with("t-f2")
+        self.assertTrue((self.out / "frames" / "s1-2.png").is_file())
+
+        # Simulate settlement of the drain. The saved request must still route back to the unlocked edit.
+        self.jobs.find("film-job")["status"] = "paused"
+        self.assertEqual(self._resume().status_code, 400)
+        self.assertTrue(self._snapshot()["storyboard"][0]["editable"])
+        pending_path = self.out / "inputs" / "frame-edit.json"
+        self.assertTrue(json.loads(pending_path.read_text(encoding="utf-8"))["submission_unlocked"])
+        regenerated = self.client.post(frame_url, headers=self.headers, json={"prompt": "Explicit retry"})
+        self.assertEqual(regenerated.status_code, 200, regenerated.json)
+        self.assertEqual(self.launch.call_args.args[1]["operation"], "frame")
+        self.assertFalse(json.loads(pending_path.read_text(encoding="utf-8")).get("submission_unlocked"))
 
     # Value: a failed edit in segment 2 must leave paid segment 1 retrievable even when segment 2 was never submitted.
     def test_failed_frame_edit_offers_retrieval_of_inflight_segment(self):

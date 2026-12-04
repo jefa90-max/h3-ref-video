@@ -169,7 +169,9 @@ jq '{film: .}' examples/dialogue-budget.json | curl -sS \
 
 分镜批次中，一张图失败或已有 task 的轮询遇到网络故障，其它图仍会继续处理，不会自动为该图新建付费 task。结果未知的图片保留原 task；用户点击「继续生成剩余分镜」只查询这些原任务，未知状态不能从卡片提交新编辑覆盖。明确终止失败后可从卡片手动重新生成；内容审核拒绝须先修改提示词。缺图或仍有未处理失败时不能确认并生成视频。
 
-如果图片创建请求断线、没有取得 task，也会保存 `submission_unknown` 并阻止续跑或卡片重新提交。先在 APIMart 核对任务：批次记录位于 `state.json` 的 `frames`，单图编辑记录位于 `inputs/frame-edit.json`；确认任务号后补回 `task`，只有确认未接单后才清除未知标记。修改前等待本地任务停止并备份原记录。
+如果图片创建请求断线、没有取得 task，也会保存 `submission_unknown` 并阻止该分镜重新提交。先在 APIMart 核对任务。若已生成任务号，可在本地任务停止后备份并补回 `task`（批次记录位于 `state.json` 的 `frames`，单图编辑记录位于 `inputs/frame-edit.json`）。
+
+确认 APIMart 未接单且未扣费后，可在分镜卡片勾选并点击「确认未接单并解锁重试」。接口 `POST /api/jobs/<id>/frames/<key>/unlock` 要求 `X-Workbench: 1`，JSON 体包含 `confirmed_not_accepted: true` 和当前快照 `storyboard[].unlock_token`。支持 `succeeded`、`failed`、`interrupted`、`paused`、`stopped`，且任务进程须已退出、worker 锁已释放。令牌只对应当次提交。解锁后可手动重新生成该卡片，已有任务号的其他分镜仍可续跑或用 `retrieve_only` 取回结果。所有未决项结清后可正常删除任务历史。
 
 Windows worker 显式使用 UTF-8 处理标准输入输出和文件。旧版本以系统编码写出的 `state.json` 不会自动迁移或覆盖；遇到编码错误时，先保留原文件，核对原编码和远端任务记录后再处理，避免丢失已付费任务号。
 
@@ -298,7 +300,7 @@ curl -X POST -H 'X-Workbench: 1' -H 'Accept-Language: en' \
 .venv/bin/python scripts/prepare_downgrade.py --dry-run
 ```
 
-该脚本全程持有工作台单实例锁（`server.lock`），若检测到活跃进程、锁未释放，或存在旧版无法识别的无错 `task_pending` 分镜任务，会直接拒绝转换并提示先用 `POST /api/jobs/<id>/resume`（`{"intent": "retrieve_only"}`）取回；全部检查通过后，仅将静止的 `paused`/`stopped` 记录转为旧版可续跑的 `interrupted`，不修改任何 `state.json`，可幂等重复执行。Windows 离线发布包已内置 `scripts/prepare_downgrade.py`。
+该脚本全程持有工作台单实例锁（`server.lock`）。活跃进程、未释放的锁、提交结果未知的分镜，或旧版无法识别的无错 `task_pending` 分镜都会阻止转换。请先核对未知提交，有任务号的分镜可用 `POST /api/jobs/<id>/resume`（`{"intent": "retrieve_only"}`）取回。已解锁的单图编辑可随任务一起降级，其手动重试标记会保留。检查通过后将静止的 `paused`/`stopped` 记录转为 `interrupted`，脚本可重复执行，保留 `state.json`。Windows 离线发布包已内置 `scripts/prepare_downgrade.py`。
 
 单段修复完成后，若原整片仍有未决任务或未开始片段，全局「续跑」会继续原整片范围：已接单段只轮询原 task，完成段不重画、不重生成，未开始段按原计划继续。终态失败和未知接单仍各自受门禁保护。原词的旧 `{version}` 请求只复用旧 H3，不增加文字改写；未改源词也不会被自动标成手改覆盖。
 

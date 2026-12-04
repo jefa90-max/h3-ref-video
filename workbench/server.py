@@ -53,10 +53,11 @@ JOB_PROBLEM_ENDPOINTS = frozenset({
     "job_prefill",
     "job_logs",
     "resume_job",
+    "unlock_frame",
     "configure",
 })
 _JOB_PROBLEM_PATH_RE = re.compile(
-    r"^/api/(?:config|jobs/[^/]+(?:/(?:pause|stop|open-folder|prefill|logs|resume))?)$"
+    r"^/api/(?:config|jobs/[^/]+(?:/(?:pause|stop|open-folder|prefill|logs|resume|frames/[^/]+/unlock))?)$"
 )
 _LOG_DECIMAL_RE = re.compile(r"^[0-9]{1,18}$")
 _MACOS_BLOCKED_SUFFIXES = frozenset({
@@ -1536,6 +1537,21 @@ def create_app(storage=None, env_path=None):
         characters = array(values["character_reference_paths"], "character_reference_paths") if "character_reference_paths" in values else None
         with jobs.lock:
             return jsonify(jobs.edit_frame(identifier, key, values.get("prompt"), dict(env), characters))
+
+    @app.post("/api/jobs/<identifier>/frames/<key>/unlock")
+    def unlock_frame(identifier, key):
+        values = request.get_json()
+        if not isinstance(values, dict):
+            invalid("frame", values, "object")
+        for field in values:
+            if field not in ("confirmed_not_accepted", "unlock_token"):
+                invalid("frame", field, "choice")
+        if values.get("confirmed_not_accepted") is not True:
+            raise InputError("frame_unlock_confirm_required")
+        raw_token = values.get("unlock_token")
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            invalid("frame", "unlock_token", "text")
+        return jsonify(jobs.unlock_frame(identifier, key, raw_token.strip()))
 
     @app.get("/api/jobs/<identifier>/characters/<int:index>")
     def character_reference(identifier, index):

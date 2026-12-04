@@ -1613,17 +1613,12 @@ class Jobs:
         if not isinstance(identifier, str) or not JOB_ID_RE.fullmatch(identifier):
             raise InputError("not_found", value=identifier)
         jobs_base = self.storage / "jobs"
+        if control._has_symlink_ancestor(jobs_base):
+            raise JobLogUnsafeError()
         if for_append:
-            jobs_base.mkdir(parents=True, exist_ok=True)
-        jobs_dir = jobs_base.resolve()
+            control.safe_mkdir_child(self.storage, "jobs")
         raw_path = jobs_base / f"{identifier}.log"
         if control.is_reparse_or_symlink(raw_path) or raw_path.is_dir():
-            raise JobLogUnsafeError()
-        try:
-            resolved = raw_path.resolve()
-        except OSError as exc:
-            raise JobLogUnsafeError() from exc
-        if resolved.parent != jobs_dir:
             raise JobLogUnsafeError()
 
         if for_append:
@@ -1641,7 +1636,8 @@ class Jobs:
                 | getattr(os, "O_NONBLOCK", 0)
             )
         try:
-            fd = os.open(str(raw_path), flags, 0o666)
+            with control._safe_child_location(jobs_base, raw_path.name) as (child, dir_fd):
+                fd = os.open(child, flags, 0o666, dir_fd=dir_fd)
         except FileNotFoundError:
             return None
         except IsADirectoryError as exc:
@@ -2457,9 +2453,10 @@ class Jobs:
                 json_corrupt = True
                 result["state_unreadable"] = True
             active_frame = raw_frame_pending if isinstance(raw_frame_pending, dict) and raw_frame_pending and not raw_frame_pending.get("applied") else {}
+            manual_frame_retry = bool(active_frame.get("submission_unlocked"))
             settled_dead_frame = bool(
                 record["status"] in RESUMABLE_STATUSES and saved.get("operation") == "frame"
-                and (active_frame.get("task_failed") or active_frame.get("moderation_error")
+                and (manual_frame_retry or active_frame.get("task_failed") or active_frame.get("moderation_error")
                      or (not active_frame.get("task") and not active_frame.get("downloaded") and bool(active_frame.get("error"))))
                 and not frame_edit_task_pending(active_frame)
                 and not (active_frame.get("submission_unknown") and not active_frame.get("task"))
@@ -2469,6 +2466,7 @@ class Jobs:
             has_remaining_frame = any(
                 frame["task_pending"] or (not frame["url"] and not frame.get("error"))
                 for frame in result["storyboard"]
+                if not (manual_frame_retry and frame["key"] == active_frame.get("key"))
             )
             unapplied_frame_edit = bool(saved.get("operation") == "frame" and active_frame and not active_frame.get("applied"))
             in_video_phase = bool(saved.get("operation") == "pipeline" and result["review"]["complete"])
@@ -2631,6 +2629,7 @@ class Jobs:
                 else:
                     result["can_resume_video"] = not bool(
                         (active_frame.get("submission_unknown") and not active_frame.get("task"))
+                        or manual_frame_retry
                         or active_frame.get("task_failed") or active_frame.get("moderation_error")
                         or (not active_frame and any(frame.get("submission_unknown") for frame in result["storyboard"]))
                     )
@@ -2730,6 +2729,7 @@ class Jobs:
                 result["review_needed"] = False
                 for frame in result["storyboard"]:
                     frame["editable"] = False
+                    frame["unlock_token"] = None
                     if "references_editable" in frame:
                         frame["references_editable"] = False
                 for card in result["segments"]:
@@ -3408,6 +3408,7 @@ class Jobs:
                 has_frame_failure = bool(
                     previous.get("error") or previous.get("moderation_error")
                     or pending_for_key.get("error") or pending_for_key.get("moderation_error")
+                    or pending_for_key.get("submission_unlocked")
                     or unsubmitted_frame_pending(pending_for_key)
                 )
                 if record["status"] != "succeeded" and request.get("operation") in ("frames", "frame") and not has_frame_failure:
@@ -3478,7 +3479,7 @@ class Jobs:
                                 else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
                             )
                             save_frame_failure(request, dict(active_pending), err_text, mod_err)
-                        elif active_pending.get("error") and not active_pending.get("task"):
+                        elif (active_pending.get("error") or active_pending.get("submission_unlocked")) and not active_pending.get("task"):
                             prev_other = active_pending.get("previous") or {}
                             has_valid_other = (
                                 (out / "frames" / f"{active_pending['key']}.png").is_file()
@@ -3488,7 +3489,8 @@ class Jobs:
                                 from h3ref import film
                                 film.Job(out).put(
                                     "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
-                                    error=active_pending["error"], task=None, task_failed=False, moderation_error=None,
+                                    error=active_pending.get("error") or message("frame_submission_unlocked", request["lang"]),
+                                    task=None, task_failed=False, moderation_error=None,
                                 )
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
                     write_json(out / "inputs" / "frame-edit.json", pending)
@@ -3510,6 +3512,90 @@ class Jobs:
                         lock_handle.close()
                     except OSError:
                         pass
+
+    def unlock_frame(self, identifier, key, unlock_token=None):
+        from .segments import is_safe_output_artifact_path
+        from .storyboard import frame_unlock_token, plan
+
+        with self.lock:
+            self._check_not_busy()
+            record = self.find(identifier)
+            if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
+                raise InputError("frame_operation")
+            lock_handle, held_dir = self._acquire_job_posix_lock(record, error_code="frame_operation")
+            try:
+                self.available(_held_lock_dir=held_dir)
+                out = Path(record["output_dir"])
+                request, req_bad = _load_validated_request(out, record)
+                if req_bad or request is None:
+                    raise InputError("frame_operation")
+                if request["demo"]:
+                    raise InputError("frame_not_submission_unknown", frame=key)
+                pending_path = control.safe_inputs_child(out, "frame-edit.json")
+                state_path = control.safe_output_child(out, "state.json")
+                if pending_path is None or state_path is None:
+                    raise InputError("frame_operation")
+                pending_frame, pending_bad = _safe_read_json_dict(pending_path)
+                state, state_bad = _safe_read_state_json_dict(state_path)
+                frame_records = (state or {}).get("frames")
+                if pending_bad or state_bad or (
+                    frame_records is not None and (
+                        not isinstance(frame_records, dict)
+                        or any(not isinstance(value, dict) for value in frame_records.values())
+                    )
+                ):
+                    raise InputError("frame_operation")
+                frame_records = frame_records or {}
+                _, _, _, descriptions = plan(request, check_images=False, records=frame_records)
+                if not any(item["key"] == key for item in descriptions):
+                    raise InputError("not_found", value=key)
+                active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
+                pending_unknown = bool(
+                    active_pending.get("key") == key
+                    and active_pending.get("submission_unknown")
+                    and not active_pending.get("task")
+                )
+                previous = frame_records.get(key, {})
+                state_unknown = bool(previous.get("submission_unknown") and not previous.get("task"))
+                if not pending_unknown and not state_unknown:
+                    raise InputError("frame_not_submission_unknown", frame=key)
+                expected_token = frame_unlock_token(key, state_record=previous, pending_record=active_pending)
+                if not unlock_token or unlock_token != expected_token:
+                    raise InputError("frame_unlock_stale", frame=key)
+                lang = record.get("lang") or request.get("lang") or "en"
+                fallback_error = message("frame_submission_unlocked", lang)
+                pending_bytes = state_bytes = None
+                if pending_unknown:
+                    updated_pending = {**active_pending, "submission_unknown": False,
+                                       "submission_attempt": None, "submission_unlocked": True}
+                    if not updated_pending.get("error") and not updated_pending.get("moderation_error"):
+                        updated_pending["error"] = fallback_error
+                    pending_bytes = _validate_json_payload_size(updated_pending, field="frame")
+                if state_unknown:
+                    image = is_safe_output_artifact_path(out, f"frames/{key}.png")
+                    updates = {**previous, "submission_unknown": False, "submission_attempt": None}
+                    if not previous.get("error") and not previous.get("moderation_error") and not (image and image.is_file()):
+                        updates["error"] = fallback_error
+                    frame_records[key] = updates
+                    state_bytes = _validate_json_payload_size(
+                        state, field="frame", max_bytes=control.effective_state_json_max_bytes()
+                    )
+                log_fd = self._open_safe_log_fd(identifier, for_append=True)
+                if log_fd is not None:
+                    os.close(log_fd)
+                # If the second write fails the batch record remains submission-unknown,
+                # while the edited frame still requires an explicit regeneration.
+                if pending_bytes is not None:
+                    control.atomic_write_bytes_safe(pending_path, pending_bytes)
+                if state_bytes is not None:
+                    control.atomic_write_bytes_safe(state_path, state_bytes)
+                self.append_job_log(identifier, message("frame_submission_unlocked_log", lang, frame=key) + "\n", record=record)
+                self._persist_settled_summary_fields(record)
+                self.save(record)
+                return self.snapshot(identifier, _held_lock_dir=held_dir)
+            finally:
+                if lock_handle is not None:
+                    lock_handle.close()
 
     def continue_film(self, identifier, env, confirmation=None):
         from . import segments
@@ -4498,6 +4584,7 @@ class Jobs:
                         not fe_bad_ret
                         and fe
                         and not fe.get("applied")
+                        and not fe.get("submission_unlocked")
                         and (frame_edit_task_pending(fe) or bool(fe.get("downloaded")))
                     )
                 if request.get("operation") == "segment":
@@ -4537,16 +4624,17 @@ class Jobs:
                         )
                     )
 
-                def _is_unsubmitted_errorless_draft(fe_cur):
+                def _should_preserve_frame_edit(fe_cur):
                     return bool(
                         fe_cur
                         and not fe_cur.get("applied")
                         and not fe_cur.get("downloaded")
                         and not fe_cur.get("submission_unknown")
                         and not fe_cur.get("task")
-                        and not fe_cur.get("error")
-                        and not fe_cur.get("moderation_error")
-                        and not fe_cur.get("task_failed")
+                        and (
+                            fe_cur.get("submission_unlocked")
+                            or not (fe_cur.get("error") or fe_cur.get("moderation_error") or fe_cur.get("task_failed"))
+                        )
                     )
 
                 if (
@@ -4589,14 +4677,14 @@ class Jobs:
                         if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                             remaining_pipeline = True
                             drain_routed_to_pipeline = True
-                            if _is_unsubmitted_errorless_draft(fe_cur):
+                            if _should_preserve_frame_edit(fe_cur):
                                 preserve_frame_edit_draft = True
                                 request["_restore_operation"] = "frame"
                 if request.get("operation") == "frame" and not remaining_frames and not remaining_pipeline and not frame_edit_retrievable and has_retrievable_frame:
                     fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
                     if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
                         remaining_frames = True
-                        if _is_unsubmitted_errorless_draft(fe_cur):
+                        if _should_preserve_frame_edit(fe_cur):
                             preserve_frame_edit_draft = True
                             request["_restore_operation"] = "frame"
                 if (
@@ -4608,7 +4696,7 @@ class Jobs:
                     )
                 ):
                     fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                    if not fe_bad and _is_unsubmitted_errorless_draft(fe_cur):
+                    if not fe_bad and _should_preserve_frame_edit(fe_cur):
                         preserve_frame_edit_draft = True
                         request["_restore_operation"] = "frame"
                 drain_no_assemble = bool(
@@ -4700,6 +4788,10 @@ class Jobs:
             if request["kind"] == "one" and snapshot.get("can_resume_video") is False:
                 raise InputError("resume")
             resolved_op = request.get("operation", "pipeline")
+            if resolved_op == "frame":
+                pending, bad = _safe_read_json_dict(fe_resume_path) if fe_resume_path is not None else (None, True)
+                if bad or (pending and not pending.get("applied") and pending.get("submission_unlocked")):
+                    raise InputError("resume")
             retrieve_op_ok = False
             if intent == "retrieve_only" and request["kind"] == "film":
                 if resolved_op == "pipeline":
@@ -4707,14 +4799,7 @@ class Jobs:
                 elif resolved_op == "frames":
                     retrieve_op_ok = bool(has_retrievable_frame)
                 elif resolved_op == "frame":
-                    fe_check, fe_check_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                    retrieve_op_ok = bool(
-                        not fe_check_bad
-                        and (
-                            frame_edit_retrievable
-                            or bool(fe_check and not fe_check.get("applied") and fe_check.get("downloaded"))
-                        )
-                    )
+                    retrieve_op_ok = frame_edit_retrievable
                 elif resolved_op == "segment":
                     from . import segments as seg_mod
                     seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
@@ -4829,7 +4914,7 @@ class Jobs:
                                     else message("frame_task_failed", record.get("lang", "en"), task=pending_frame.get("task"), reason="")
                                 )
                                 save_frame_failure(request, {**pending_frame, "prompt": pending_frame.get("prompt", "")}, err_text, mod_err)
-                            elif pending_frame.get("error") and not pending_frame.get("task"):
+                            elif (pending_frame.get("error") or pending_frame.get("submission_unlocked")) and not pending_frame.get("task"):
                                 prev_frame = pending_frame.get("previous") or {}
                                 has_valid_png = (
                                     (out_dir / "frames" / f"{pending_frame['key']}.png").is_file()
@@ -4838,7 +4923,8 @@ class Jobs:
                                 if not has_valid_png:
                                     film.Job(out_dir).put(
                                         "frames", pending_frame["key"], prompt=pending_frame.get("prompt", ""),
-                                        error=pending_frame["error"], task=None, task_failed=False, moderation_error=None,
+                                        error=pending_frame.get("error") or message("frame_submission_unlocked", request["lang"]),
+                                        task=None, task_failed=False, moderation_error=None,
                                     )
                         (out_dir / "inputs" / "frame-edit.json").unlink(missing_ok=True)
                     return self.restart(record, request, launch_env)

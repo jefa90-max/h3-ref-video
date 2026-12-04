@@ -1,5 +1,10 @@
 {
   "frameSubmissionUnknown": "The image request may have been accepted, but its task ID is unknown. New generation is blocked to avoid duplicate charges. Check APIMart's task history before restoring the saved record.",
+  "frameUnlockConfirm": "I checked APIMart and confirmed no task or charge was created for this frame",
+  "frameUnlockAction": "Confirm not accepted & unlock retry",
+  "frameUnlockHint": "Only clears the local unknown-submission lock without charging. You can then click Regenerate manually.",
+  "frameUnlockedNotice": "Frame {frame} is unlocked. You can regenerate it manually now.",
+  "frameUnlockedStillBlockedNotice": "Frame {frame} unknown-submission lock is cleared. Resolve any other locked frame or missing reference before regenerating it.",
   "frameTaskPending": "The existing image task has no confirmed result. Use Generate remaining frames to query it. Editing is locked to avoid duplicate charges.",
   "pageTitle": "H3 · Local Video Workbench",
   "brandSubtitle": "REFERENCE VIDEO STUDIO",

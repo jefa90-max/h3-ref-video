@@ -1,5 +1,10 @@
 {
   "frameSubmissionUnknown": "图片请求可能已接单，但未取得任务号。已阻止新生成以免重复付费，请先在 APIMart 核对任务记录，再恢复本地记录。",
+  "frameUnlockConfirm": "我已在 APIMart 核对，确认此镜未生成任务且未扣费",
+  "frameUnlockAction": "确认未接单并解锁重试",
+  "frameUnlockHint": "仅清除本地未知状态锁定，不会立即扣费；解锁后可手动点击“重新生成此图”。",
+  "frameUnlockedNotice": "分镜 {frame} 已解锁，现在可以手动重新生成。",
+  "frameUnlockedStillBlockedNotice": "分镜 {frame} 的未知提交锁定已解除。请先处理其他锁定分镜或缺失参考图后再重新生成。",
   "frameTaskPending": "原图片任务尚未确认结果。请点击“继续生成剩余分镜”查询原任务，确认结束前暂不能编辑，以免重复付费。",
   "pageTitle": "H3 · 本地出片工作台",
   "brandSubtitle": "REFERENCE VIDEO STUDIO",

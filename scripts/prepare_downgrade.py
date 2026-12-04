@@ -220,6 +220,21 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             f"has errorless pending frame task(s) [{', '.join(blockers)}] "
             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
         )
+    unknown_frames = [
+        f"state.json:frames.{key}"
+        for key, frame in ((state or {}).get("frames") or {}).items()
+        if frame.get("submission_unknown") and not frame.get("task")
+    ]
+    if (
+        frame_edit and not frame_edit.get("applied")
+        and frame_edit.get("submission_unknown") and not frame_edit.get("task")
+    ):
+        unknown_frames.append(f"inputs/frame-edit.json:{frame_edit.get('key') or '?'}")
+    if unknown_frames:
+        raise ValueError(
+            f"has unknown frame submissions [{', '.join(unknown_frames)}]; "
+            "verify acceptance in APIMart and resolve the unknown submissions before downgrading"
+        )
 
     segment_edit = staged = None
     if not record.get("demo"):

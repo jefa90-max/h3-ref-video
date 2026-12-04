@@ -19,10 +19,11 @@ def _is_drain_only(request) -> bool:
 
 
 def read_json(path, default):
+    require_dict = isinstance(default, dict)
     if Path(path).name == "state.json":
-        parsed, bad = control.safe_read_state_json(path, require_dict=False)
+        parsed, bad = control.safe_read_state_json(path, require_dict=require_dict)
     else:
-        parsed, bad = control.safe_read_json(path, require_dict=False)
+        parsed, bad = control.safe_read_json(path, require_dict=require_dict)
     if bad:
         raise OSError(f"Unreadable JSON file: {path}")
     if parsed is None:
@@ -148,7 +149,31 @@ def frame_records(request, *, strict: bool = False):
         if strict:
             raise OSError(f"Invalid frames map in {path}")
         return {}
+    if strict and any(not isinstance(value, dict) for value in frames_map.values()):
+        raise OSError(f"Invalid frame record in {path}")
     return {k: v for k, v in frames_map.items() if isinstance(v, dict)}
+
+
+def frame_unlock_token(key, *, state_record=None, pending_record=None):
+    if any(record is not None and not isinstance(record, dict) for record in (state_record, pending_record)):
+        return None
+    pending_unknown = bool(
+        pending_record and not pending_record.get("applied") and pending_record.get("key") == key
+        and pending_record.get("submission_unknown") and not pending_record.get("task")
+    )
+    state_unknown = bool(state_record and state_record.get("submission_unknown") and not state_record.get("task"))
+    if not pending_unknown and not state_unknown:
+        return None
+    fields = ("revision", "submission_attempt", "prompt", "error")
+    try:
+        signature = json.dumps({
+            "key": key,
+            "pending": [pending_record.get(field) for field in fields] if pending_unknown else None,
+            "state": [state_record.get(field) for field in fields] if state_unknown else None,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(signature).hexdigest()[:24]
 
 
 def character_references(request, identifier):
@@ -169,7 +194,8 @@ def character_references(request, identifier):
 
 def unsubmitted_frame_pending(pending: dict) -> bool:
     return bool(pending and not pending.get("applied") and not pending.get("downloaded")
-                and not pending.get("task") and not pending.get("submission_unknown"))
+                and not pending.get("task") and not pending.get("submission_unknown")
+                and not pending.get("submission_unlocked"))
 
 
 def frame_edit_task_pending(pending: dict) -> bool:
@@ -185,9 +211,12 @@ def can_edit_frames(request, status):
     fe_path = control.safe_inputs_child(Path(request["output_dir"]), "frame-edit.json")
     if fe_path is None:
         return False
-    pending, _ = read_json_safe(fe_path, {})
+    pending, bad = read_json_safe(fe_path, {})
+    if bad:
+        return False
     return request.get("operation") != "frame" or bool(
-        pending.get("moderation_error") or pending.get("task_failed") or unsubmitted_frame_pending(pending)
+        pending.get("moderation_error") or pending.get("task_failed") or pending.get("submission_unlocked")
+        or unsubmitted_frame_pending(pending)
     )
 
 
@@ -210,11 +239,15 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
         raise OSError(f"Unsafe film path: {source_name}")
     if not safe_source.exists():
         return []
-    records = frame_records(request) if records is None else records
+    records = frame_records(request, strict=True) if records is None else records
+    if not isinstance(records, dict) or any(not isinstance(rec, dict) for rec in records.values()):
+        raise OSError("Invalid frame records")
     fe_path = control.safe_inputs_child(out, "frame-edit.json")
     if fe_path is None:
         raise OSError("Unsafe inputs/frame-edit.json")
-    pending, _ = read_json_safe(fe_path, {})
+    pending, bad = read_json_safe(fe_path, {})
+    if bad:
+        raise OSError("Unreadable inputs/frame-edit.json")
     active_pending = pending if pending and not pending.get("applied") else {}
     _, _, _, descriptions = plan(request, check_images=False, records=records)
     urls = {a["path"]: a["url"] for a in artifacts if a["kind"] == "image"}
@@ -223,18 +256,31 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
         rec = records.get(description["key"], {})
         pending_for_key = active_pending if active_pending.get("key") == description["key"] else {}
         missing = [p for p in description["reference_paths"] if _cached_mtime_ns(p, stat_cache) is None]
-        error = rec.get("error") or rec.get("moderation_error") or pending_for_key.get("error") or pending_for_key.get("moderation_error")
+        error = pending_for_key.get("error") or pending_for_key.get("moderation_error") or rec.get("error") or rec.get("moderation_error")
+        pending_reuses_rejected = bool(
+            pending_for_key and rec.get("moderation_error")
+            and frames.without_anchor_reference(pending_for_key.get("prompt", "")).strip()
+            == frames.without_anchor_reference(rec.get("failed_prompt") or rec.get("prompt", "")).strip()
+        )
+        moderation_failed = bool(
+            pending_for_key.get("moderation_error")
+            or (rec.get("moderation_error") and (not pending_for_key or pending_reuses_rejected))
+        )
         unsubmitted = unsubmitted_frame_pending(pending_for_key)
+        if pending_for_key.get("submission_unlocked") and not error:
+            error = message("frame_submission_unlocked", request.get("lang") or "en")
         available = description["path"] in urls or bool(error) or unsubmitted
         task_pending = frames.task_pending(rec) or frame_edit_task_pending(pending_for_key)
-        submission_unknown = bool((rec.get("submission_unknown") and not rec.get("task"))
-                                  or (pending_for_key.get("submission_unknown") and not pending_for_key.get("task")))
+        unlock_token = frame_unlock_token(description["key"], state_record=rec, pending_record=pending_for_key)
+        submission_unknown = any(
+            saved.get("submission_unknown") and not saved.get("task") for saved in (rec, pending_for_key)
+        )
         can_edit = editable and available and not task_pending and not submission_unknown and (not failed_only or bool(error) or unsubmitted)
         raw_prompt = pending_for_key.get("prompt") or rec.get("failed_prompt") or rec.get("prompt", description["prompt"])
         description.update(prompt=frames.without_anchor_reference(raw_prompt),
                            url=urls.get(description["path"]), error=error,
                            cny=_finite_cost(rec.get("cny")),
-                           moderation_failed=bool(rec.get("moderation_error") or pending_for_key.get("moderation_error")),
+                           moderation_failed=moderation_failed, unlock_token=unlock_token,
                            task_pending=task_pending, submission_unknown=submission_unknown,
                            editable=can_edit and not missing, missing_references=missing,
                            references_editable=can_edit)
@@ -320,18 +366,20 @@ def save_frame_failure(request, pending, error, moderation_error):
 
 def regenerate(request):
     out = Path(request["output_dir"])
-    pending_path = out / "inputs" / "frame-edit.json"
-    pending = read_json(pending_path, {})
-    if not isinstance(pending, dict):
+    pending_path = control.safe_inputs_child(out, "frame-edit.json")
+    pending, bad = control.safe_read_json(pending_path) if pending_path is not None else (None, True)
+    if bad or not pending:
         raise InputError("frame_operation")
     if pending.get("applied"):
         return
+    if pending.get("submission_unknown") and not pending.get("task"):
+        raise RuntimeError(message("frame_submission_unknown", request["lang"], path=pending_path))
+    if pending.get("submission_unlocked") and not pending.get("task"):
+        raise RuntimeError(message("frame_submission_unlocked", request["lang"]))
     if pending.get("moderation_error"):
         error = frames.ContentPolicyError(pending["moderation_error"])
         save_frame_failure(request, pending, str(error), pending["moderation_error"])
         raise error
-    if pending.get("submission_unknown") and not pending.get("task"):
-        raise RuntimeError(message("frame_submission_unknown", request["lang"], path=pending_path))
     if pending.get("task_failed"):
         error = pending.get("error") or message("frame_task_failed", request["lang"], task=pending.get("task"), reason="")
         save_frame_failure(request, pending, error, None)

@@ -9,6 +9,7 @@ import math
 import re
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from . import config, control, http, media, rewrite, staging
@@ -393,18 +394,18 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
         def _mark_unknown():
             nonlocal marked_unknown
             marked_unknown = True
-            record(submission_unknown=True)
+            record(submission_unknown=True, submission_attempt=uuid.uuid4().hex)
 
         try:
             task = submit(text, refs, aspect, before_submit=_mark_unknown, **submit_kw)
         except SubmissionRejected:
-            record(submission_unknown=False)
+            record(submission_unknown=False, submission_attempt=None)
             raise
         except control.JobPaused:
             if marked_unknown:
-                record(submission_unknown=False)
+                record(submission_unknown=False, submission_attempt=None)
             raise
-    record(task=task, task_failed=False, submission_unknown=False)
+    record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
     for _ in range(MAX_POLL_ATTEMPTS):
         st = poll(task)
         if settle is not None and st["state"] in ("done", "failed"):

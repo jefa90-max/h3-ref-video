@@ -341,39 +341,13 @@ def safe_read_json(
     if max_bytes is None:
         max_bytes = SAFE_JSON_MAX_BYTES
     target = path if isinstance(path, Path) else Path(path)
-    if is_reparse_or_symlink(target):
-        return None, True
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    fd = -1
     try:
-        fd = os.open(os.fspath(target), flags)
-    except FileNotFoundError:
-        return None, False
-    except OSError:
-        return None, True
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-                return None, True
-            raw_bytes = handle.read(max_bytes + 1)
-            if len(raw_bytes) > max_bytes:
-                return None, True
+        exists, raw_bytes = safe_read_child_bytes(target.parent, target.name, max_bytes=max_bytes)
+        if not exists:
+            return None, False
         parsed = json.loads(raw_bytes.decode("utf-8-sig"))
     except (OSError, ValueError):
         return None, True
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
     if require_dict and not isinstance(parsed, dict):
         return None, True
     return parsed, False
@@ -477,7 +451,7 @@ def _safe_child_location(parent_dir: Path | str, name: str):
         finally:
             os.close(dfd)
         return
-    parent = Path(parent_dir)
+    parent = parent_dir if isinstance(parent_dir, Path) else Path(parent_dir)
     child = parent / name
     if _has_symlink_ancestor(parent) or is_reparse_or_symlink(child):
         raise OSError(f"Refusing symlink or reparse child: {child}")
