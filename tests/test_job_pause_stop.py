@@ -16776,8 +16776,165 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                     self.assertEqual(launched["operation"], expected_operation)
                     self.assertIs(launched["drain_only"], True)
                     if expected_operation == "frames":
-                        for field in ("segment", "segment_revision", "rewrite_scope"):
-                            self.assertNotIn(field, launched)
+                        self.assertEqual(launched["segment"], 2)
+                        self.assertEqual(launched["segment_revision"], "prelanding")
+                        self.assertEqual(launched["rewrite_scope"], "missing")
+
+    def test_batch_frame_drain_preserves_locked_segment_edit_on_second_resume(self):
+        from h3ref import frames
+        from PIL import Image
+        from workbench.i18n import InputError
+        from workbench.jobs import RunState
+
+        for operation, staged, pending in (
+            ("segment", {"submission_unknown": True, "task": None}, {}),
+            ("segment", {"file": "partial.mp4"}, {}),
+            ("rewrite_segment", {}, {"generated": True}),
+        ):
+            with self.subTest(operation=operation, staged=staged), \
+                 mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(self.jobs, "env_provider", None), \
+                 mock.patch.object(self.jobs, "launch") as launch:
+                identifier = f"drain-{operation}-{next(iter(staged or pending))}"
+                out, _ = self._film_job(identifier, operation, separate_segments=True,
+                                        segment=1, segment_revision="prelanding", rewrite_scope="missing")
+                (out / "frames").mkdir()
+                sibling_frame = out / "frames" / "s2-1.png"
+                Image.new("RGB", (8, 8), "green").save(sibling_frame)
+                (out / "state.json").write_text(json.dumps({
+                    "frames": {"s1-1": {"task": "frame-task"}, "s2-1": {"file": str(sibling_frame), "cny": 1}},
+                    "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
+                }), encoding="utf-8")
+                self._stage_segment(out, 1, staged, **pending)
+                pending_path = out / "inputs" / "segment-edit.json"
+                staged_path = out / "inputs" / "segment-prelanding" / "state.json"
+                request_path = out / "inputs" / "request.json"
+                before = (pending_path.read_bytes(), staged_path.read_bytes())
+
+                self.assertEqual(self.jobs.snapshot(identifier)["recovery_action"], "retrieve_only")
+                self.jobs.resume(identifier, {"APIMART_API_KEY": "test-am"}, intent="retrieve_only")
+                record, request, _ = launch.call_args.args
+                self.assertEqual(request["operation"], "frames")
+                self.assertTrue(request["drain_only"])
+                with mock.patch.object(frames, "submit", side_effect=AssertionError("resubmitted")), \
+                     mock.patch.object(frames, "poll", return_value={"state": "done", "url": "image", "cny": 1}) as poll, \
+                     mock.patch.object(frames.http, "download", side_effect=lambda _, path: Image.new("RGB", (8, 8), "green").save(path)):
+                    storyboard.run(request)
+                poll.assert_called_once_with("frame-task")
+                self.assertTrue((out / "frames" / "s1-1.png").is_file())
+                record["status"] = self.jobs._sync_completed_outputs_on_zero_exit(request, record, "en")
+                self.jobs._finalize_run_locked(identifier, record, request, RunState(record["operation_id"]), None, False)
+
+                snapshot = self.jobs.snapshot(identifier)
+                self.assertTrue(snapshot["segments"][1]["task_pending"])
+                settled_status = record["status"]
+                try:
+                    with self.assertRaisesRegex(InputError, "^resume$"):
+                        self.jobs.resume(identifier, {"RUNNINGHUB_API_KEY": "test-rh"}, intent="retrieve_only")
+                finally:
+                    record["status"] = settled_status
+                launch.assert_called_once()
+                self.assertNotEqual(snapshot["recovery_action"], "retrieve_only")
+                self.assertFalse(snapshot["can_resume_video"])
+                self.assertEqual(record["operation"], operation)
+                saved = json.loads(request_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["operation"], operation)
+                self.assertEqual(saved["segment"], 1)
+                self.assertEqual(saved["segment_revision"], "prelanding")
+                self.assertEqual(saved["rewrite_scope"], "missing")
+                self.assertEqual((pending_path.read_bytes(), staged_path.read_bytes()), before)
+
+    def test_plain_resume_cannot_replace_publishing_segment_with_frames(self):
+        from workbench.i18n import InputError
+
+        identifier = "publishing-edit"
+        out, _ = self._film_job(identifier, "segment", segment=1, segment_revision="prelanding")
+        (out / "state.json").write_text('{"frames": {}, "segs": {}}', encoding="utf-8")
+        self._stage_segment(out, 1, {}, generated=True, publishing=True)
+        pending_path = out / "inputs" / "segment-edit.json"
+        request_path = out / "inputs" / "request.json"
+        before = (pending_path.read_bytes(), request_path.read_bytes())
+
+        with mock.patch("shutil.which", return_value="/fake/ffmpeg"), mock.patch.object(self.jobs, "launch") as launch:
+            with self.assertRaisesRegex(InputError, "^resume$"):
+                self.jobs.resume(identifier, {"APIMART_API_KEY": "test-am"})
+        launch.assert_not_called()
+        self.assertEqual(self.jobs.find(identifier)["operation"], "segment")
+        self.assertEqual((pending_path.read_bytes(), request_path.read_bytes()), before)
+
+    def test_legacy_frames_resume_cannot_bypass_partial_segment_edit(self):
+        from workbench.i18n import InputError
+
+        identifier = "legacy-drain"
+        out, _ = self._film_job(identifier, "frames", status="succeeded", separate_segments=True)
+        (out / "state.json").write_text(json.dumps({
+            "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
+        }), encoding="utf-8")
+        self._stage_segment(out, 1, {"file": "partial.mp4"})
+        pending_path = out / "inputs" / "segment-edit.json"
+        before = pending_path.read_bytes()
+
+        snapshot = self.jobs.snapshot(identifier)
+        self.assertNotEqual(snapshot["recovery_action"], "retrieve_only")
+        self.assertFalse(snapshot["can_resume_video"])
+        with self.assertRaisesRegex(InputError, "^resume$"):
+            self.jobs.resume(identifier, {"RUNNINGHUB_API_KEY": "test-rh"}, intent="retrieve_only")
+        self.assertEqual(pending_path.read_bytes(), before)
+
+    def test_reconciliation_keeps_staged_segment_state(self):
+        from workbench import segments
+
+        for staged, pending in (
+            ({"submission_unknown": True}, {}),
+            ({}, {"publishing": True}),
+            ({}, {"generated": True}),
+            ({"task": "clip-task"}, {}),
+            ({"file": "partial.mp4"}, {}),
+            ({"cny": 0}, {}),
+        ):
+            with self.subTest(staged=staged, pending=pending):
+                identifier = next(iter(staged or pending))
+                out, _ = self._film_job(identifier, "segment")
+                self._stage_segment(out, 1, staged, **pending)
+                pending_path = out / "inputs" / "segment-edit.json"
+                before = pending_path.read_bytes()
+                for supersede in (False, True):
+                    self.assertEqual(segments.preview_reconciled_segments(out, supersede=supersede), ({}, False, False))
+                    segments.reconcile_pending_segment(out, supersede=supersede)
+                    self.assertEqual(pending_path.read_bytes(), before)
+
+    def test_downgrade_restores_unsettled_batch_drain_to_original_segment_operation(self):
+        from scripts.prepare_downgrade import prepare_downgrade
+        from workbench.i18n import InputError
+
+        identifier = "restore-drain"
+        out, _ = self._film_job(identifier, "frames", separate_segments=True,
+                                drain_only=True, _restore_operation="rewrite_segment",
+                                segment=1, segment_revision="prelanding", rewrite_scope="missing")
+        (out / "state.json").write_text(json.dumps({
+            "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
+        }), encoding="utf-8")
+        self._stage_segment(out, 1, {}, generated=True)
+        pending_path = out / "inputs" / "segment-edit.json"
+        before = pending_path.read_bytes()
+
+        self.assertEqual(self.jobs.snapshot(identifier)["operation"], "rewrite_segment")
+        with self.assertRaisesRegex(InputError, "^resume$"):
+            self.jobs.resume(identifier, {"RUNNINGHUB_API_KEY": "test-rh"}, intent="retrieve_only")
+
+        self.assertEqual(prepare_downgrade(self.jobs.storage), (1, [identifier], []))
+        request = json.loads((out / "inputs" / "request.json").read_text(encoding="utf-8"))
+        record_path = self.jobs.storage / "jobs" / f"{identifier}.json"
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "interrupted")
+        self.assertEqual(record["operation"], "rewrite_segment")
+        self.assertEqual(request["operation"], "rewrite_segment")
+        self.assertEqual(request["segment"], 1)
+        self.assertEqual(request["segment_revision"], "prelanding")
+        self.assertEqual(request["rewrite_scope"], "missing")
+        self.assertNotIn("_restore_operation", request)
+        self.assertNotIn("drain_only", request)
+        self.assertEqual(pending_path.read_bytes(), before)
 
     def test_segment_retrieval_keeps_comfy_guards_with_pending_batch_frame(self):
         from h3ref import colab_runtime
