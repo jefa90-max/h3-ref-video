@@ -2490,7 +2490,7 @@ class Jobs:
                     else:
                         rw_targets = result["segments"]
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in rw_targets)
-                elif saved.get("operation") == "frames":
+                elif saved.get("operation") == "frames" or (saved.get("operation") == "frame" and result["can_resume_frames"]):
                     result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
                 elif saved.get("operation") == "assemble":
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in result["segments"])
