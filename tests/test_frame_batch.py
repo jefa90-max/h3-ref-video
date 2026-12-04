@@ -1096,9 +1096,9 @@ class BatchTaskRecovery(unittest.TestCase):
         record = self.jobs.find(self.identifier)
         record.update(status=status, has_unsettled_tasks=True, state_unreadable=False)
         self.jobs.save(record)
-        token = self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"]
+        lock_id = self.jobs.snapshot(self.identifier)["storyboard"][0]["unlock_token"]
         return f"/api/jobs/{self.identifier}/frames/s1-1/unlock", {
-            "confirmed_not_accepted": True, "unlock_token": token,
+            "confirmed_not_accepted": True, "unlock_token": lock_id,
         }
 
     def test_unlock_paused_or_stopped_batch_allows_delete_and_downgrade(self):

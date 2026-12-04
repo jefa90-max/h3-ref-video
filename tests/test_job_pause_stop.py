@@ -15633,9 +15633,9 @@ class ShipPass3StateMachineFixesRegressionsTest(unittest.TestCase):
                         "submission_unknown": True, "submission_attempt": "a1"},
         )
         frame_url = f"{self.job_url}/frames/s1-1"
-        token = self._snapshot()["storyboard"][0]["unlock_token"]
+        lock_id = self._snapshot()["storyboard"][0]["unlock_token"]
         unlocked = self.client.post(f"{frame_url}/unlock", headers=self.headers,
-                                    json={"confirmed_not_accepted": True, "unlock_token": token})
+                                    json={"confirmed_not_accepted": True, "unlock_token": lock_id})
         self.assertEqual(unlocked.status_code, 200, unlocked.json)
         self.assertEqual(unlocked.json["recovery_action"], "jump_blocker")
         self.assertEqual(self._resume().status_code, 400)

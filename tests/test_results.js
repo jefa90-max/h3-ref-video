@@ -1163,7 +1163,7 @@ test("unlock controls stay locked during pausing/stopping and enable for paused/
   const frame = {
     key: "s1-1", segment: 1, shot: 1, prompt: "Shot 1", version: null, url: null,
     error: null, moderation_failed: false, task_pending: false, submission_unknown: true,
-    unlock_token: "tok-pause-1", editable: false, references_editable: false, references: [], missing_references: [],
+    unlock_token: "id-1", editable: false, references_editable: false, references: [], missing_references: [],
   };
   function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
   for (const activeStatus of ["pausing", "stopping"]) {
