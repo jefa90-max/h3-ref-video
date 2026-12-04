@@ -7428,9 +7428,10 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             killed = threading.Event()
             alive_flag = {"v": True}
 
-            def _fake_terminate(pid, expected_id, out_dir):
+            def _fake_terminate(pid, expected_id, out_dir, *, expected_operation_id):
                 self.assertEqual(pid, 66666)
                 self.assertEqual(expected_id, "posix:REAL_WORKER_TIME")
+                self.assertEqual(expected_operation_id, "op-stp1")
                 alive_flag["v"] = False
                 killed.set()
 
@@ -9113,9 +9114,10 @@ class ShipStep7FinalCoverageGapsTest(unittest.TestCase):
             allow_fail = threading.Event()
             term_entered = threading.Event()
 
-            def _failing_terminate(pid, expected_id, out_dir):
+            def _failing_terminate(pid, expected_id, out_dir, *, expected_operation_id):
                 self.assertEqual(pid, 66667)
                 self.assertEqual(expected_id, "posix:REAL_ORPHAN_TIME")
+                self.assertEqual(expected_operation_id, "op-ostp1")
                 term_entered.set()
                 allow_fail.wait(timeout=5.0)
                 raise TimeoutError("orphan process refused SIGKILL")
@@ -11568,6 +11570,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
                      mock.patch.object(jobs_mod, "process_alive", return_value=False), \
                      mock.patch.object(jobs_mod, "_posix_group_alive", side_effect=lambda _p: group_alive["v"]), \
                      mock.patch.object(jobs_mod, "probe_worker_lock", side_effect=lambda _d: next(lock_states, "unlocked")), \
+                     mock.patch.object(jobs_mod, "_verify_posix_lock_group_ownership", return_value=True), \
                      mock.patch.object(jobs_mod.os, "killpg", side_effect=_fake_killpg), \
                      mock.patch.object(jobs_mod.time, "sleep", return_value=None), \
                      mock.patch.object(jobs_mod.time, "monotonic", side_effect=[0.0, 0.0, 3.0, 3.1, 3.2, 10.0]):
@@ -15232,12 +15235,13 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
                 "has_unsettled_tasks": False, "state_unreadable": False,
             }), encoding="utf-8")
             rec_b.write_text(json.dumps({
-                "id": "02-job-b", "kind": "one", "demo": True, "status": "paused",
+                "id": "02-job-b", "kind": "film", "demo": True, "status": "paused",
                 "output_dir": str(out_b), "operation": "pipeline", "lang": "en",
                 "has_unsettled_tasks": False, "state_unreadable": False,
             }), encoding="utf-8")
+            (out_b / "inputs" / "request.json").write_text('{"_restore_operation":"frame"}', encoding="utf-8")
 
-            # Case 1: Second job has read-only inputs/ without worker.lock -> zero files modified.
+            # Case 1: Restoring the second job's request requires writable inputs/.
             os.chmod(out_b / "inputs", 0o555)
             try:
                 count, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
@@ -15251,16 +15255,13 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
 
             # Case 2: Concurrent worker takes lock on second job mid-write-loop -> earlier job_a rolled back cleanly.
             real_acq = pd._acquire_posix_worker_lock
-            calls_b = {"n": 0}
-
-            def _fail_second_lock_of_b(d):
+            def _fail_write_lock_of_b(d):
                 if Path(d).resolve() == out_b.resolve():
-                    calls_b["n"] += 1
-                    if calls_b["n"] >= 2:
-                        raise BlockingIOError("locked mid-loop")
+                    self.assertEqual(json.loads(rec_a.read_text(encoding="utf-8"))["status"], "interrupted")
+                    raise BlockingIOError("locked mid-loop")
                 return real_acq(d)
 
-            with patch.object(pd, "_acquire_posix_worker_lock", side_effect=_fail_second_lock_of_b):
+            with patch.object(pd, "_acquire_posix_worker_lock", side_effect=_fail_write_lock_of_b):
                 count2, ids2, blockers2 = pd.prepare_downgrade(storage, dry_run=False)
             self.assertTrue(blockers2)
             self.assertEqual(count2, 0)
@@ -15343,19 +15344,16 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
             external.write_text("EXTERNAL_SECRET_DATA", encoding="utf-8")
 
             real_acq = pd._acquire_posix_worker_lock
-            acq_calls = {"n": 0}
-
             def _swap_req_on_write_lock(d):
                 h = real_acq(d)
-                acq_calls["n"] += 1
-                if acq_calls["n"] == 2:
-                    req_path.unlink()
-                    os.symlink(external, req_path)
+                req_path.unlink()
+                os.symlink(external, req_path)
                 return h
 
             with patch.object(pd, "_acquire_posix_worker_lock", side_effect=_swap_req_on_write_lock):
-                with self.assertRaises(OSError):
-                    pd.prepare_downgrade(storage, dry_run=False)
+                count, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
+            self.assertEqual((count, ids), (0, []))
+            self.assertTrue(any("inputs/request.json is unsafe" in blocker for blocker in blockers))
             self.assertEqual(external.read_text(encoding="utf-8"), "EXTERNAL_SECRET_DATA")
             self.assertEqual(json.loads(rec.read_text(encoding="utf-8"))["status"], "paused")
 
@@ -15550,6 +15548,761 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
             self.assertTrue(fe_path.exists(), "Subsequent normal resume must preserve unsubmitted frame-edit.json draft")
             final_req = json.loads(req_path.read_text(encoding="utf-8"))
             self.assertEqual(final_req.get("operation"), "frame")
+
+
+class ShipPass3StateMachineFixesRegressionsTest(unittest.TestCase):
+    def setUp(self):
+        from contextlib import ExitStack
+        from workbench.server import create_app
+
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        self.root = Path(contexts.enter_context(tempfile.TemporaryDirectory()))
+        env_path = self.root / ".env"
+        env_path.write_text(
+            "APIMART_API_KEY=am-test-0001\nRUNNINGHUB_API_KEY=rh-test-0001\nVIDEO_PROVIDER=runninghub\n",
+            encoding="utf-8",
+        )
+        app = create_app(self.root / "storage", env_path)
+        self.jobs = app.extensions["jobs"]
+        self.addCleanup(self.jobs.close)
+        self.client = app.test_client()
+        self.headers = {"X-Workbench": "1", "Accept-Language": "en"}
+        self.out = self.root / "film"
+        self.job_url = "/api/jobs/film-job"
+        self.request_path = self.out / "inputs" / "request.json"
+        self.launch = contexts.enter_context(mock.patch.object(self.jobs, "launch"))
+        contexts.enter_context(mock.patch("shutil.which", return_value="/fake/ffmpeg"))
+
+    def _seed_paused_film(self, *, ready_frames=(), frame_records=None, segment_records=None,
+                          shot_seconds=4.0, frame_edit=None):
+        from PIL import Image
+
+        (self.out / "inputs").mkdir(parents=True)
+        (self.out / "frames").mkdir()
+        script = _sample_film(self.root, shots=2)
+        for index, shot in enumerate(script["shots"]):
+            shot.update(start=index * shot_seconds, end=(index + 1) * shot_seconds)
+        frame_records = dict(frame_records or {})
+        for key in ready_frames:
+            frame_path = self.out / "frames" / f"{key}.png"
+            Image.new("RGB", (16, 16), "green").save(frame_path)
+            frame_records[key] = {"file": str(frame_path), "cny": 0.1}
+        operation = "frame" if frame_edit else "pipeline"
+        request = {
+            "kind": "film", "demo": False, "output_dir": str(self.out), "lang": "en",
+            "frames": "shot", "operation": operation, "film": script,
+        }
+        (self.out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+        self.request_path.write_text(json.dumps(request), encoding="utf-8")
+        (self.out / "state.json").write_text(json.dumps({
+            "frames": frame_records, "segs": segment_records or {},
+        }), encoding="utf-8")
+        if frame_edit:
+            (self.out / "inputs" / "frame-edit.json").write_text(json.dumps(frame_edit), encoding="utf-8")
+        record = {
+            "id": "film-job", "kind": "film", "demo": False, "output_dir": str(self.out),
+            "status": "paused", "lang": "en", "operation": operation, "state_seeded": True,
+        }
+        self.jobs.records["film-job"] = record
+        self.jobs.save(record)
+
+    def _snapshot(self):
+        response = self.client.get(self.job_url, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return response.get_json()
+
+    def _resume(self, **body):
+        return self.client.post(f"{self.job_url}/resume", headers=self.headers, json=body)
+
+    # Value: a failed edit in segment 2 must leave paid segment 1 retrievable even when segment 2 was never submitted.
+    def test_failed_frame_edit_offers_retrieval_of_inflight_segment(self):
+        self._seed_paused_film(
+            ready_frames=("s1-1", "s2-1"), shot_seconds=10.0,
+            segment_records={"0": {"task": "t-s1", "submitted": True, "provider": "runninghub"}},
+        )
+        review = {"confirmed_version": self._snapshot()["review"]["version"], "dirty_segments": []}
+        (self.out / "inputs" / "review.json").write_text(json.dumps(review), encoding="utf-8")
+        edit = self.client.post(f"{self.job_url}/frames/s2-1", headers=self.headers,
+                                json={"prompt": "Edited frame prompt"})
+        self.assertEqual(edit.status_code, 200, edit.get_data(as_text=True))
+        request = json.loads(self.request_path.read_text(encoding="utf-8"))
+        pending = json.loads((self.out / "inputs" / "frame-edit.json").read_text(encoding="utf-8"))
+        storyboard.save_frame_failure(request, pending, "Policy rejected", "policy_rejected")
+        record = self.jobs.find("film-job")
+        record.update(status="failed", error="Policy rejected")
+        self.jobs.save(record)
+        self.launch.reset_mock()
+
+        snapshot = self._snapshot()
+        self.assertEqual(snapshot["operation"], "frame")
+        self.assertIs(snapshot["can_resume_video"], False)
+        self.assertEqual([card["task_pending"] for card in snapshot["segments"]], [True, False])
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        response = self._resume(intent="retrieve_only")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.launch.assert_called_once()
+        launched = self.launch.call_args.args[1]
+        self.assertEqual(launched["operation"], "pipeline")
+        self.assertIs(launched["drain_only"], True)
+        self.assertIs(launched["drain_no_assemble"], True)
+
+    # Value: an unknown video submission blocks normal resume while an existing storyboard task can still be retrieved.
+    def test_inflight_frame_is_retrievable_with_unknown_segment(self):
+        from workbench.i18n import InputError
+
+        self._seed_paused_film(
+            frame_records={"s1-1": {"task": "t-f1"}},
+            segment_records={"0": {"submission_unknown": True}},
+        )
+        snapshot = self._snapshot()
+        self.assertIs(snapshot["review"]["complete"], False)
+        self.assertIs(snapshot["can_resume_frames"], True)
+        self.assertIs(snapshot["can_resume_video"], False)
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        with self.assertRaisesRegex(InputError, "^resume$"):
+            self.jobs.resume("film-job", {})
+        self.assertEqual(self._resume().status_code, 400)
+        self.launch.assert_not_called()
+        response = self._resume(intent="retrieve_only")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.launch.assert_called_once()
+        launched = self.launch.call_args.args[1]
+        self.assertEqual(launched["operation"], "frames")
+        self.assertIs(launched["drain_only"], True)
+
+    # Value: a sibling unknown frame must not hide paid segment retrieval when the active edit is an unsubmitted draft.
+    def test_sibling_unknown_frame_does_not_hide_segment_retrieval(self):
+        draft = {"key": "s1-1", "prompt": "Unsubmitted draft", "revision": "rev-draft", "applied": False}
+        self._seed_paused_film(
+            ready_frames=("s1-1",), frame_records={"s1-2": {"submission_unknown": True}},
+            segment_records={"0": {"task": "t-s1", "submitted": True, "provider": "runninghub"}},
+            frame_edit=draft,
+        )
+        snapshot = self._snapshot()
+        self.assertEqual(snapshot["blocking_target"], {"kind": "frame", "key_or_number": "s1-2"})
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        response = self._resume(intent="retrieve_only")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.launch.assert_called_once()
+        launched = self.launch.call_args.args[1]
+        self.assertEqual(launched["operation"], "pipeline")
+        self.assertIs(launched["drain_only"], True)
+        self.assertEqual(launched["_restore_operation"], "frame")
+        self.assertEqual(json.loads((self.out / "inputs" / "frame-edit.json").read_text(encoding="utf-8")), draft)
+
+    # Value: a stale terminal segment failure must not block resuming missing storyboard frames before review.
+    def test_stale_terminal_segment_allows_resuming_missing_frames(self):
+        self._seed_paused_film(ready_frames=("s1-2",), segment_records={"0": {"terminal_failed": True}})
+        snapshot = self._snapshot()
+        self.assertIs(snapshot["review"]["complete"], False)
+        self.assertIs(snapshot["can_resume_frames"], True)
+        self.assertIs(snapshot["can_resume_video"], True)
+        self.assertEqual(snapshot["recovery_action"], "resume_frames")
+        response = self._resume()
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1]["operation"], "frames")
+
+    # Value: pipeline-to-frames downgrade must reject an unknown segment submission even when every frame is ready.
+    def test_unknown_segment_blocks_pipeline_resume_before_review(self):
+        from workbench.i18n import InputError
+
+        self._seed_paused_film(
+            ready_frames=("s1-1", "s1-2"), segment_records={"0": {"submission_unknown": True}},
+        )
+        snapshot = self._snapshot()
+        self.assertIs(snapshot["review"]["ready"], True)
+        self.assertIs(snapshot["review"]["complete"], False)
+        self.assertIs(snapshot["can_resume_video"], False)
+        self.assertEqual(snapshot["blocking_target"], {"kind": "segment", "key_or_number": 1})
+        with self.assertRaisesRegex(InputError, "^resume$"):
+            self.jobs.resume("film-job", {})
+        self.assertEqual(self._resume().status_code, 400)
+        self.launch.assert_not_called()
+
+
+class ShipPass3Batch2SecurityDowngradeRegressionsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.storage = self.root / "storage"
+        (self.storage / "jobs").mkdir(parents=True)
+
+    def _paused_job(self, jid, *, kind="film", restore=False):
+        out = self.root / jid
+        (out / "inputs").mkdir(parents=True)
+        record_path = self.storage / "jobs" / f"{jid}.json"
+        record = {
+            "id": jid, "kind": kind, "status": "paused", "operation": "pipeline",
+            "demo": False, "output_dir": str(out), "lang": "en",
+            "has_unsettled_tasks": False, "state_unreadable": False,
+        }
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        (out / "state.json").write_text("{}", encoding="utf-8")
+        if restore:
+            (out / "inputs" / "request.json").write_text(
+                '{"operation":"pipeline","_restore_operation":"frame","drain_only":true}',
+                encoding="utf-8",
+            )
+            (out / "inputs" / "frame-edit.json").write_text('{"applied":false}', encoding="utf-8")
+        return out, record_path
+
+    # Value: node warnings preserve the classifier's newline boundary and existing priority.
+    def test_node_warning_classification(self):
+        from h3ref.control import LogAlertTracker
+
+        tracker = LogAlertTracker()
+        for line, expected in (
+            ("隔离中的节点已恢复", "info"),
+            ("节点已隔离", "warn"),
+            ("正在检查节点\n服务不可用", "info"),
+            ("节点\r服务不可用", "warn"),
+            ("ERROR: 节点不可用", "error"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(tracker.feed_line(line), expected)
+        long_node_line = "节点" * 8000
+        start = time.monotonic()
+        self.assertEqual(tracker.feed_line(long_node_line), "info")
+        self.assertLess(time.monotonic() - start, 0.1)
+
+    # Value: prefill reports a type error for non-string prompts through both entry points.
+    def test_prefill_requires_a_string_prompt(self):
+        from workbench.i18n import InputError
+        from workbench.references import project_prefill
+        from workbench.server import create_app
+
+        out, _ = self._paused_job("clip", kind="one")
+        request_path = out / "inputs" / "request.json"
+        app = create_app(self.storage, self.root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        client = app.test_client()
+        for prompt in (42, {"local_path": "/private/secret/file.png"}, [], False):
+            saved = {"kind": "one", "prompt": prompt}
+            with self.subTest(prompt_type=type(prompt).__name__, entry="project"):
+                with self.assertRaisesRegex(InputError, "^job_prefill_corrupt$"):
+                    project_prefill(saved)
+            with self.subTest(prompt_type=type(prompt).__name__, entry="http"):
+                request_path.write_text(json.dumps(saved), encoding="utf-8")
+                response = client.get("/api/jobs/clip/prefill")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.get_json()["code"], "job_prefill_corrupt")
+                self.assertNotIn("/private/secret/file.png", response.get_data(as_text=True))
+        depth = 1500
+        request_path.write_text('{"kind":"one","prompt":' + ("[" * depth) + ("]" * depth) + "}", encoding="utf-8")
+        deep_resp = client.get("/api/jobs/clip/prefill")
+        self.assertEqual(deep_resp.status_code, 400)
+        self.assertEqual(deep_resp.get_json()["code"], "job_prefill_corrupt")
+        self.assertEqual(project_prefill({"kind": "one", "prompt": None})["prompt"], "")
+        self.assertEqual(project_prefill({"kind": "one"})["prompt"], "")
+
+    # Value: dry-run on empty storage leaves existing directory entries untouched.
+    def test_dry_run_does_not_create_server_lock(self):
+        from scripts import prepare_downgrade as pd
+        from workbench.instance import single_instance
+
+        missing = self.root / "missing"
+        self.assertEqual(pd.prepare_downgrade(self.storage, dry_run=True), (0, [], []))
+        self.assertFalse((self.storage / "server.lock").exists())
+        self.assertEqual(pd.prepare_downgrade(missing, dry_run=True), (0, [], []))
+        self.assertFalse(missing.exists())
+        with single_instance(self.storage):
+            with self.assertRaises(SystemExit):
+                pd.prepare_downgrade(self.storage, dry_run=True)
+
+    # Value: an invalid lock file type refuses before any conversion in dry-run or write mode.
+    def test_server_lock_requires_regular_file(self):
+        from scripts import prepare_downgrade as pd
+        from workbench.instance import single_instance
+
+        _, record_path = self._paused_job("a")
+        lock_path = self.storage / "server.lock"
+        lock_path.mkdir()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                count, ids, blockers = pd.prepare_downgrade(self.storage, dry_run=dry_run)
+                self.assertEqual((count, ids), (0, []))
+                self.assertTrue(any("server.lock" in blocker for blocker in blockers))
+        with self.assertRaises(OSError):
+            with single_instance(self.storage):
+                self.fail("accepted a directory as server.lock")
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["status"], "paused")
+        if os.name != "nt":
+            lock_path.rmdir()
+            outside = self.root / "outside-target.lock"
+            os.symlink(outside, lock_path)
+            for dry_run in (True, False):
+                with self.subTest(symlink_dry_run=dry_run):
+                    count, ids, blockers = pd.prepare_downgrade(self.storage, dry_run=dry_run)
+                    self.assertEqual((count, ids), (0, []))
+                    self.assertTrue(blockers)
+                    self.assertFalse(outside.exists())
+            with self.assertRaises(OSError):
+                with single_instance(self.storage):
+                    self.fail("accepted a symlink as server.lock")
+            self.assertFalse(outside.exists())
+
+    # Value: a preflight refusal leaves earlier candidates' input directories alone.
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "requires POSIX mode permissions")
+    def test_preflight_does_not_create_worker_locks(self):
+        from scripts import prepare_downgrade as pd
+
+        first, _ = self._paused_job("a")
+        second, _ = self._paused_job("b", restore=True)
+        (second / "inputs" / "worker.lock").touch()
+        (second / "inputs").chmod(0o555)
+        self.addCleanup((second / "inputs").chmod, 0o755)
+        count, ids, blockers = pd.prepare_downgrade(self.storage)
+        self.assertEqual((count, ids), (0, []))
+        self.assertTrue(blockers)
+        self.assertFalse((first / "inputs" / "worker.lock").exists())
+
+    # Value: converting only the metadata works when historical inputs are read-only.
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "requires POSIX mode permissions")
+    def test_record_only_conversion_accepts_readonly_inputs_without_worker_lock(self):
+        from scripts import prepare_downgrade as pd
+
+        out, record = self._paused_job("a")
+        (out / "inputs").chmod(0o555)
+        self.addCleanup((out / "inputs").chmod, 0o755)
+        self.assertEqual(pd.prepare_downgrade(self.storage), (1, ["a"], []))
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["status"], "interrupted")
+        self.assertFalse((out / "inputs" / "worker.lock").exists())
+
+    # Value: a worker change after the scan aborts conversion and restores earlier records.
+    @unittest.skipIf(os.name == "nt", "requires POSIX worker lock")
+    def test_locked_candidate_rechecks_pending_frames_and_request(self):
+        from scripts import prepare_downgrade as pd
+
+        acquire = pd._acquire_posix_worker_lock
+        for change in ("frame", "request"):
+            with self.subTest(change=change):
+                self.storage = self.root / f"{change}-storage"
+                (self.storage / "jobs").mkdir(parents=True)
+                _, record_a = self._paused_job(f"{change}-a")
+                second, record_b = self._paused_job(f"{change}-b", restore=True)
+
+                def acquire_after_change(out):
+                    if out == second and json.loads(record_a.read_text(encoding="utf-8"))["status"] == "interrupted":
+                        if change == "frame":
+                            (out / "state.json").write_text('{"frames":{"s1-1":{"task":"paid-frame"}}}', encoding="utf-8")
+                        else:
+                            (out / "inputs" / "request.json").write_text('{"operation":"pipeline"}', encoding="utf-8")
+                    return acquire(out)
+
+                with mock.patch.object(pd, "_acquire_posix_worker_lock", side_effect=acquire_after_change):
+                    count, ids, blockers = pd.prepare_downgrade(self.storage)
+                self.assertEqual((count, ids), (0, []))
+                self.assertTrue(blockers)
+                for path in (record_a, record_b):
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "paused")
+
+    # Value: a request write failing after both record writes restores both records and surfaces the CLI error.
+    def test_mid_write_oserror_restores_jobs_and_returns_cli_error(self):
+        from contextlib import redirect_stderr
+        from scripts import prepare_downgrade as pd
+
+        _, record_a = self._paused_job("a")
+        out, record_b = self._paused_job("b", restore=True)
+        request_path = out / "inputs" / "request.json"
+        original = {path: path.read_bytes() for path in (record_a, record_b, request_path)}
+        write_json = pd.write_json
+
+        def fail_request(path, value):
+            if path == request_path:
+                for record in (record_a, record_b):
+                    self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["status"], "interrupted")
+                raise OSError("request write failed")
+            write_json(path, value)
+
+        with mock.patch.object(pd, "write_json", side_effect=fail_request):
+            with self.assertRaisesRegex(OSError, "request write failed"):
+                pd.prepare_downgrade(self.storage)
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(pd.main(["--storage", str(self.storage)]), 1)
+            self.assertIn("request write failed", stderr.getvalue())
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+        atomic_write = pd.control.atomic_write_text_safe
+
+        def fail_rollback(path, value):
+            if path == record_a and json.loads(value)["status"] == "paused":
+                raise OSError("record restore failed")
+            atomic_write(path, value)
+
+        with mock.patch.object(pd, "write_json", side_effect=fail_request), \
+             mock.patch.object(pd.control, "atomic_write_text_safe", side_effect=fail_rollback), \
+             redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(pd.main(["--storage", str(self.storage)]), 1)
+        self.assertIn("rollback incomplete for job(s): a", stderr.getvalue())
+
+    # Value: an unavailable ComfyUI cannot prevent RunningHub retrieval, while a pure ComfyUI drain still waits.
+    def test_mixed_provider_retrieval_launches_with_comfy_offline(self):
+        from h3ref import colab_runtime
+        from workbench.server import create_app
+
+        env_file = self.root / ".env"
+        env_file.write_text(
+            "VIDEO_PROVIDER=runninghub\nRUNNINGHUB_API_KEY=test-rh\n"
+            "COMFYUI_URL=http://127.0.0.1:8188\nAPIMART_API_KEY=test-am\n",
+            encoding="utf-8",
+        )
+        script = _sample_film(self.root, shots=2)
+        for index, shot in enumerate(script["shots"]):
+            shot.update(start=index * 10, end=(index + 1) * 10)
+        comfy_rec = {"task": "comfy-task", "provider": "comfyui", "comfyui_url": "http://127.0.0.1:8188"}
+        for jid, segs, frame_records in (
+            ("pure", {"0": comfy_rec}, {}),
+            ("mixed", {"0": {"task": "rh-task", "provider": "runninghub"}, "1": comfy_rec}, {}),
+            ("frames", {"1": comfy_rec}, {"s1-1": {"task": "frame-task"}}),
+        ):
+            out, _ = self._paused_job(jid)
+            request = {"kind": "film", "demo": False, "operation": "pipeline", "frames": "shot" if frame_records else "none",
+                       "output_dir": str(out), "film": script, "lang": "en"}
+            (out / "inputs" / "request.json").write_text(json.dumps(request), encoding="utf-8")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"segs": segs, "frames": frame_records}), encoding="utf-8")
+        app = create_app(self.storage, env_file)
+        jobs = app.extensions["jobs"]
+        self.addCleanup(jobs.close)
+        client = app.test_client()
+        headers = {"X-Workbench": "1", "Accept-Language": "en"}
+        with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+             mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False}) as probe, \
+             mock.patch.object(jobs, "launch") as launch:
+            pure = client.post("/api/jobs/pure/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(pure.status_code, 400, pure.get_json())
+            self.assertEqual(pure.get_json()["code"], "comfy_offline")
+            launch.assert_not_called()
+            mixed = client.post("/api/jobs/mixed/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(mixed.status_code, 200, mixed.get_json())
+            launch.assert_called_once()
+            mixed_request = launch.call_args.args[1]
+            self.assertTrue(mixed_request["drain_only"])
+            jobs.records["mixed"]["status"] = "paused"
+            launch.reset_mock()
+            with mock.patch.object(app.extensions["colab_runtime"], "stopping_urls",
+                                   return_value={"http://127.0.0.1:8188"}):
+                frames_reply = client.post("/api/jobs/frames/resume", json={"intent": "retrieve_only"}, headers=headers)
+            self.assertEqual(frames_reply.status_code, 200, frames_reply.get_json())
+            launch.assert_called_once()
+            self.assertEqual(probe.call_count, 2)  # A stopping node is skipped entirely.
+
+        with mock.patch.dict(os.environ, {"VIDEO_PROVIDER": "runninghub", "COMFYUI_URL": "http://127.0.0.1:8188"}), \
+             mock.patch.object(comfy, "poll", side_effect=ConnectionError("offline")), \
+             mock.patch.object(rh, "poll", return_value={"state": "done", "url": "stub", "cny": 1.25}), \
+             mock.patch.object(http, "download", side_effect=lambda url, path: path.write_bytes(b"clip")), \
+             mock.patch.object(media, "last_frame", side_effect=lambda clip, path: path.write_bytes(b"tail")):
+            with self.assertRaisesRegex(ConnectionError, "offline"):
+                storyboard.run(mixed_request)
+        mixed_out = Path(mixed_request["output_dir"])
+        segments_after = json.loads((mixed_out / "state.json").read_text(encoding="utf-8"))["segs"]
+        self.assertEqual((mixed_out / "clips" / "seg1.mp4").read_bytes(), b"clip")
+        self.assertEqual(segments_after["0"]["cny"], 1.25)
+        self.assertEqual(segments_after["1"]["task"], "comfy-task")
+        self.assertFalse(segments_after["1"].get("terminal_failed"))
+
+
+class ShipPass3Batch3IoOrphanGraceLogRegressionsTest(unittest.TestCase):
+    def setUp(self):
+        from workbench.server import create_app
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.storage = self.root / "storage"
+        app = create_app(self.storage, self.root / ".env")
+        self.jobs = app.extensions["jobs"]
+        self.addCleanup(self.jobs.close)
+        self.client = app.test_client()
+        self.headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": "en"}
+
+    def _film_job(self, identifier, *, with_clip=False):
+        from PIL import Image
+        from workbench.jobs import write_json
+
+        out = self.root / identifier
+        (out / "inputs").mkdir(parents=True)
+        (out / "frames").mkdir()
+        script = _sample_film(self.root, shots=1 if with_clip else 2)
+        frame_records = {}
+        for index, shot in enumerate(script["shots"]):
+            shot.update(start=index * 10.0, end=(index + 1) * 10.0)
+            key = f"s{index + 1}-1"
+            path = out / "frames" / f"{key}.png"
+            Image.new("RGB", (16, 16), "green").save(path)
+            frame_records[key] = {"file": str(path), "cny": 0}
+        state = {"frames": frame_records, "segs": {"0": {"zh": "old source", "h3": "old H3"}}}
+        if with_clip:
+            clip = out / "clips" / "seg1.mp4"
+            clip.parent.mkdir()
+            clip.write_bytes(b"clip")
+            state["segs"]["0"].update(file=str(clip), cny=0)
+        operation = "pipeline" if with_clip else "frames"
+        request = {"kind": "film", "demo": False, "output_dir": str(out), "lang": "en",
+                   "frames": "shot", "operation": operation, "film": script}
+        write_json(out / "state.json", state)
+        write_json(out / "inputs" / "film.json", script)
+        write_json(out / "inputs" / "request.json", request)
+        record = {"id": identifier, "kind": "film", "demo": False, "output_dir": str(out),
+                  "status": "paused", "lang": "en", "operation": operation, "state_seeded": True}
+        self.jobs.records[identifier] = record
+        self.jobs.save(record)
+        snapshot = self.jobs.snapshot(identifier, include_logs=False)
+        write_json(out / "inputs" / "review.json", {
+            "confirmed_version": snapshot["review"]["version"], "dirty_segments": [],
+        })
+        snapshot = self.jobs.snapshot(identifier, include_logs=False)
+        self.assertTrue(snapshot["review"]["complete"])
+        return out, request, snapshot
+
+    # Value: binary companion bytes survive a failed restart, and both video routes can still queue.
+    def test_video_routes_snapshot_non_utf8_assembly_edit(self):
+        from workbench import jobs as jobs_mod
+
+        binary_edit = b"\xff\xfe\x00bad"
+        for suffix in ("assemble", "segments/1/regenerate"):
+            with self.subTest(route=suffix):
+                identifier = suffix.split("/")[0]
+                out, _, snapshot = self._film_job(identifier, with_clip=True)
+                edit_path = out / "inputs" / "assembly-edit.json"
+                edit_path.write_bytes(binary_edit)
+                version = snapshot["assembly"]["version"] if suffix == "assemble" else snapshot["segments"][0]["version"]
+                url = f"/api/jobs/{identifier}/{suffix}"
+                with mock.patch.object(jobs_mod, "preflight"), mock.patch.object(self.jobs, "launch"), \
+                     mock.patch.object(self.jobs, "before_video_launch", None):
+                    with mock.patch.object(self.jobs, "save", side_effect=OSError("restart record write failed")) as save:
+                        failed = self.client.post(url, headers=self.headers, json={"version": version})
+                    self.assertEqual(failed.status_code, 500, failed.get_data(as_text=True))
+                    save.assert_called_once()
+                    self.assertEqual(edit_path.read_bytes(), binary_edit)
+                    accepted = self.client.post(url, headers=self.headers, json={"version": version})
+                self.assertEqual(accepted.status_code, 200, accepted.get_data(as_text=True))
+                self.jobs.find(identifier)["status"] = "paused"
+
+    # Value: a non-regular companion is skipped entirely, even if its path later becomes a regular file.
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO")
+    def test_companion_snapshot_does_not_treat_fifo_as_missing(self):
+        out = self.root / "fifo-job"
+        (out / "inputs").mkdir(parents=True)
+        edit = out / "inputs" / "frame-edit.json"
+        os.mkfifo(edit)
+        with self.jobs.lock, self.assertRaisesRegex(OSError, "restart failed"):
+            with self.jobs._rollback_companion_files(out, {"id": "fifo-job"}, (edit.name,), include_state=False):
+                edit.unlink()
+                edit.write_bytes(b"replacement")
+                raise OSError("restart failed")
+        self.assertTrue(edit.is_file(), "a skipped FIFO snapshot must not delete the replacement")
+        self.assertEqual(edit.read_bytes(), b"replacement")
+        secret = self.root / "external-secret.txt"
+        secret.write_bytes(b"TOP_SECRET_OUTSIDE_DATA")
+        edit.unlink()
+        os.symlink(secret, edit)
+        with self.jobs.lock, self.assertRaisesRegex(OSError, "restart failed"):
+            with self.jobs._rollback_companion_files(out, {"id": "fifo-job"}, (edit.name,), include_state=False):
+                edit.unlink()
+                edit.write_bytes(b"local-only")
+                raise OSError("restart failed")
+        self.assertEqual(edit.read_bytes(), b"local-only")
+        self.assertNotIn(b"TOP_SECRET_OUTSIDE_DATA", edit.read_bytes())
+
+    # Value: a failed continue preserves state and both prompt formats, and removes a newly written prompt.
+    def test_continue_rolls_back_reconciled_prompt_files(self):
+        from workbench import jobs as jobs_mod
+
+        out, _, _ = self._film_job("prompts")
+        prompts = out / "prompts"
+        prompts.mkdir()
+        zh = prompts / "seg1.zh.txt"
+        h3 = prompts / "seg1.h3.txt"
+        created = prompts / "seg2.zh.txt"
+        zh.write_bytes(b"old source\r\n")
+        h3.write_bytes(b"old H3\r\n")
+        state = out / "state.json"
+        prior_state = state.read_bytes()
+        jobs_mod.write_json(out / "inputs" / "prompt-rewrite.json", {
+            "mode": "single", "revision": "pending", "applied": False,
+            "targets": [{"number": 1, "prompt": "new source"}, {"number": 2, "prompt": "new second source"}],
+        })
+
+        def fail_save(_record):
+            self.assertNotEqual(state.read_bytes(), prior_state)
+            self.assertEqual(zh.read_bytes(), b"new source")
+            self.assertFalse(h3.exists())
+            self.assertEqual(created.read_bytes(), b"new second source")
+            raise OSError("restart record write failed")
+
+        with mock.patch.object(jobs_mod, "preflight"), mock.patch.object(self.jobs, "before_video_launch", None), \
+             mock.patch.object(self.jobs, "save", side_effect=fail_save):
+            with self.assertRaisesRegex(OSError, "restart record write failed"):
+                self.jobs.continue_film("prompts", {})
+        self.assertEqual(state.read_bytes(), prior_state)
+        self.assertEqual(set(prompts.iterdir()), {zh, h3})
+        self.assertEqual(zh.read_bytes(), b"old source\r\n")
+        self.assertEqual(h3.read_bytes(), b"old H3\r\n")
+
+    # Value: a failed request write removes state seeded during restart when no prior state existed.
+    def test_restart_unlinks_newly_seeded_state(self):
+        from workbench import jobs as jobs_mod
+
+        out, request, _ = self._film_job("no-state")
+        state = out / "state.json"
+        state.unlink()
+        write_json = jobs_mod.write_json
+
+        def fail_request(path, value):
+            if path.name == "request.json":
+                self.assertTrue(state.is_file())
+                raise OSError("request write failed")
+            return write_json(path, value)
+
+        with mock.patch.object(jobs_mod, "write_json", side_effect=fail_request):
+            with self.assertRaisesRegex(OSError, "request write failed"):
+                self.jobs.restart(self.jobs.find("no-state"), request, {})
+        self.assertFalse(state.exists())
+
+    # Value: a held lock with another owner or operation cannot authorize signaling a recycled process group.
+    @unittest.skipIf(os.name == "nt", "POSIX process groups only")
+    def test_reused_orphan_group_refuses_unrelated_lock_metadata(self):
+        from workbench import jobs as jobs_mod
+
+        import fcntl
+
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        pid = 99999
+        for meta in ({"source": "cli", "pgid": pid}, {"source": "workbench", "pgid": pid, "operation_id": "other"}):
+            with self.subTest(meta=meta), (inputs / "worker.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                json.dump(meta, lock)
+                lock.flush()
+                with mock.patch.object(jobs_mod, "_pid_reused", return_value=False), \
+                     mock.patch.object(jobs_mod, "process_alive", return_value=False), \
+                     mock.patch.object(jobs_mod, "_posix_group_alive", return_value=True), \
+                     mock.patch.object(os, "killpg", side_effect=AssertionError("unverified group signaled")) as killpg, \
+                     mock.patch.object(os, "kill") as kill:
+                    expected_operation = {"expected_operation_id": "expected"} if meta["source"] == "workbench" else {}
+                    with self.assertRaises(PermissionError):
+                        jobs_mod._terminate_verified_orphan(pid, "old", self.root, **expected_operation)
+                    killpg.assert_not_called()
+                    kill.assert_not_called()
+
+    # Value: a live descendant can prove it owns the actual lock inode after its session leader exits.
+    @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "requires process FD inspection")
+    def test_live_orphan_group_keeps_lock_inode(self):
+        import signal
+        from h3ref import control
+        from workbench import jobs as jobs_mod
+
+        script = """
+import fcntl, json, os, subprocess, sys
+fd = int(sys.argv[1])
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+pid = os.getpid()
+os.write(fd, json.dumps({"source": "workbench", "operation_id": "live", "pid": pid, "pgid": pid}).encode())
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], pass_fds=(fd,))
+"""
+        fd = control.open_safe_posix_worker_lock(self.root, create=True)
+        try:
+            leader = subprocess.Popen([sys.executable, "-c", script, str(fd)], start_new_session=True, pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        try:
+            self.assertEqual(leader.wait(timeout=5), 0)
+            self.assertFalse(jobs_mod.process_alive(leader.pid))
+            self.assertTrue(jobs_mod._verify_posix_lock_group_ownership(self.root, leader.pid, "live"))
+            self.assertFalse(jobs_mod._verify_posix_lock_group_ownership(self.root, os.getpgrp(), "live"))
+            self.assertFalse(jobs_mod._verify_posix_lock_group_ownership(self.root, leader.pid, "other"))
+            jobs_mod._terminate_verified_orphan(leader.pid, None, self.root, expected_operation_id="live")
+            self.assertEqual(jobs_mod.probe_worker_lock(self.root), "unlocked")
+        finally:
+            if jobs_mod._posix_group_alive(leader.pid):
+                try:
+                    os.killpg(leader.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    self.assertIsNotNone(leader.poll())
+            leader.wait(timeout=5)
+
+    # Value: default grace outlasts an old 2.5s deadline and releases the worker as soon as the submission settles.
+    def test_submission_grace_waits_for_four_second_task_id(self):
+        from workbench import jobs as jobs_mod
+
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def unsettled(_out, _kind):
+            return ([{"state": "submission_unknown"}] if now < 4.0 else [{"state": "task_pending", "task": "landed"}]), False
+
+        with mock.patch.dict(os.environ, {"H3_STOP_SUBMISSION_GRACE_SECONDS": ""}), \
+             mock.patch.object(jobs_mod.time, "monotonic", side_effect=lambda: now), \
+             mock.patch.object(jobs_mod.time, "sleep", side_effect=sleep), \
+             mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=unsettled), \
+             mock.patch.object(self.jobs, "append_job_log") as warn:
+            self.jobs._wait_submission_unknown_grace("grace", self.root, "one", lambda: True)
+        self.assertGreaterEqual(now, 4.0)
+        self.assertLessEqual(now, 4.05 + 1e-9)
+        warn.assert_not_called()
+
+    # Value: a finite override is honored, test-patched limits win, and idle submissions incur no sleep.
+    def test_submission_grace_override_caps_and_no_unknown_fast_path(self):
+        from workbench import jobs as jobs_mod
+
+        def elapsed(override, items, *, patched_async=None, patched_max=None):
+            from contextlib import ExitStack
+
+            now = 0.0
+
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+
+            with ExitStack() as patches:
+                patches.enter_context(mock.patch.dict(os.environ, {"H3_STOP_SUBMISSION_GRACE_SECONDS": override}))
+                patches.enter_context(mock.patch.object(jobs_mod.time, "monotonic", side_effect=lambda: now))
+                patches.enter_context(mock.patch.object(jobs_mod.time, "sleep", side_effect=sleep))
+                patches.enter_context(mock.patch.object(jobs_mod, "unsettled_tasks", return_value=(items, False)))
+                patches.enter_context(mock.patch.object(self.jobs, "append_job_log"))
+                if patched_async is not None:
+                    patches.enter_context(mock.patch.object(jobs_mod, "SUBMISSION_STOP_GRACE_ASYNC_SECONDS", patched_async))
+                if patched_max is not None:
+                    patches.enter_context(mock.patch.object(jobs_mod, "SUBMISSION_STOP_GRACE_MAX_SECONDS", patched_max))
+                self.jobs._wait_submission_unknown_grace("grace", self.root, "one", lambda: True)
+            return now
+
+        unknown = [{"state": "submission_unknown"}]
+        self.assertAlmostEqual(elapsed("0.15", unknown), 0.15)
+        self.assertAlmostEqual(elapsed("1", unknown, patched_max=0.1), 0.1)
+        self.assertAlmostEqual(elapsed("0", unknown, patched_async=0.1), 0.1)
+        self.assertEqual(elapsed("30", []), 0.0)
+
+    # Value: same-inode rotation with an unchanged first line must replay new errors, while an append can paginate normally.
+    def test_log_cursor_resets_after_in_place_rewrite_with_same_header(self):
+        identifier = "log"
+        self.jobs.records[identifier] = {"id": identifier, "status": "failed"}
+        log = self.storage / "jobs" / "log.log"
+        log.write_bytes(b"header\n" + b"old line\n" * 20)
+        first = self.jobs.read_log_chunk(identifier)
+        with log.open("ab") as handle:
+            handle.write(b"one more line\n")
+        appended = self.jobs.read_log_chunk(identifier, offset=first["next_offset"], generation=first["generation"])
+        self.assertEqual(appended["generation"], first["generation"])
+        self.assertFalse(appended["reset"])
+        self.assertEqual(appended["chunk"], "one more line\n")
+
+        inode = log.stat().st_ino
+        log.write_bytes(b"header\nERROR: new failure\n" + b"long padding\n" * 40)
+        self.assertEqual(log.stat().st_ino, inode)
+        self.assertGreater(log.stat().st_size, appended["next_offset"])
+        rotated = self.jobs.read_log_chunk(identifier, offset=appended["next_offset"], generation=appended["generation"])
+        self.assertTrue(rotated["reset"])
+        self.assertEqual(rotated["offset"], 0)
+        self.assertIn("ERROR: new failure", rotated["chunk"])
 
 
 if __name__ == "__main__":
