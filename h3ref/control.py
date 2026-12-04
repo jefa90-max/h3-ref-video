@@ -151,6 +151,7 @@ _HOST_IS_DARWIN = sys.platform == "darwin"
 
 def _normalize_platform_root_alias(path: Path) -> Path:
     """Map macOS top-level OS aliases (/var, /tmp, /etc -> /private/...) without resolving user symlinks."""
+    path_cls = type(path) if isinstance(path, Path) else Path
     raw = os.path.normpath(os.path.abspath(os.fspath(path)))
     if _HOST_IS_DARWIN:
         for alias in ("/var", "/tmp", "/etc"):
@@ -160,20 +161,21 @@ def _normalize_platform_root_alias(path: Path) -> Path:
                 except OSError:
                     continue
                 if target in (f"private{alias}", f"/private{alias}"):
-                    return Path("/private" + raw)
-    return Path(raw)
+                    return path_cls("/private" + raw)
+    return path_cls(raw)
 
 
 def _has_symlink_ancestor(path: Path) -> bool:
     """Return True if path contains '..'/NUL or any component/ancestor is a symlink or NTFS junction."""
+    path_cls = type(path) if isinstance(path, Path) else Path
     raw_str = os.fspath(path)
-    if "\x00" in raw_str or ".." in Path(raw_str).parts:
+    if "\x00" in raw_str or ".." in path_cls(raw_str).parts:
         return True
     norm = _normalize_platform_root_alias(path)
     parts = norm.parts
     if not parts:
         return False
-    cur = Path(parts[0])
+    cur = path_cls(parts[0])
     for part in parts[1:]:
         cur = cur / part
         if is_reparse_or_symlink(cur):
@@ -411,7 +413,7 @@ def atomic_write_text_safe(path: Path | str, text: str) -> None:
     """Atomically write UTF-8 text via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
     path_cls = type(path) if isinstance(path, Path) else Path
     target_str = os.fspath(path)
-    if "\x00" in target_str or ".." in Path(target_str).parts:
+    if "\x00" in target_str or ".." in path_cls(target_str).parts:
         raise OSError(f"Refusing unsafe write target: {target_str}")
     parent_str = os.path.dirname(target_str) or "."
     base_name = os.path.basename(target_str)

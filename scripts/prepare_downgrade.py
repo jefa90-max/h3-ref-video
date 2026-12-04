@@ -407,15 +407,6 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         restored.pop("drain_no_assemble", None)
                         write_json(req_path, restored)
                         job_backups.append((req_path, orig_req_text))
-                except OSError as exc:
-                    if job_backups:
-                        written_jobs.append((jid, job_backups))
-                    blocker_msg = f"job {jid}: write failed during downgrade ({exc})"
-                    unrolled = _rollback_written(written_jobs)
-                    err_list = [blocker_msg]
-                    if unrolled:
-                        err_list.append(f"rollback incomplete for job(s): {', '.join(unrolled)}")
-                    return len(unrolled), unrolled, err_list
                 finally:
                     if lock_handle is not None:
                         try:
