@@ -470,13 +470,22 @@ def has_alternate_drain_work(job, video_providers):
         return False
     if any(provider != "comfyui" for provider in video_providers):
         return True
-    if job.get("kind") != "film" or not job.get("output_dir"):
+    if job.get("kind") != "film" or job.get("operation", "pipeline") != "pipeline" or not job.get("output_dir"):
         return False
+    from h3ref.i18n import use_lang
     from .jobs import unsettled_tasks
 
+    with use_lang(job.get("lang")):
+        script = job["film"]
+        planned_frame_keys = {
+            f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
+            for segment in film.plan(script["shots"])
+            for picture in film.refs(script, segment, job["frames"])
+            if picture["kind"] == "frame"
+        }
     tasks, _ = unsettled_tasks(job["output_dir"], "film")
     return any(
-        task["kind"] in ("frame", "frame_edit") and task["state"] == "task_pending"
+        task["kind"] == "frame" and task["state"] == "task_pending" and task["key_or_number"] in planned_frame_keys
         for task in tasks
     )
 

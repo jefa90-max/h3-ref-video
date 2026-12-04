@@ -1191,22 +1191,15 @@ def _planned_totals(request: dict | None) -> tuple[int, int]:
 
 
 def _unlink_with_retry(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
-    last_exc = None
     attempts = 5 if os.name == "nt" else 1
     for attempt in range(attempts):
         try:
-            path.unlink(missing_ok=True)
+            control.safe_unlink_child(path.parent, path.name)
             return
-        except PermissionError as exc:
-            last_exc = exc
-            if os.name == "nt" and attempt + 1 < attempts:
-                time.sleep(0.05 * (attempt + 1))
-                continue
-            raise
-    if last_exc is not None:
-        raise last_exc
+        except PermissionError:
+            if attempt + 1 == attempts:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 class Jobs:
@@ -2159,7 +2152,8 @@ class Jobs:
             and active_frame
             and not active_frame.get("applied")
             and (frame_edit_task_pending(active_frame) or active_frame.get("downloaded"))
-            and not has_unknown_frame
+            and not (active_frame.get("submission_unknown") and not active_frame.get("task"))
+            and not active_frame.get("submission_unlocked")
             and not result.get("state_unreadable")
             and record["status"] in SETTLED_STATUSES
         ):
@@ -2167,7 +2161,10 @@ class Jobs:
         if op == "segment" and seg_edit_retrievable and not result.get("state_unreadable") and record["status"] in SETTLED_STATUSES:
             return "retrieve_only", blocking_target
         if result.get("can_resume_frames") and result.get("can_resume_video") is not False:
-            if has_inflight_frame and not has_unsubmitted_frame and not has_unknown_frame:
+            if has_inflight_frame and (
+                (unroutable_seg_op and has_inflight_seg and not result.get("can_resume_pipeline"))
+                or (not has_unsubmitted_frame and not has_unknown_frame)
+            ):
                 return "retrieve_only", blocking_target
             return "resume_frames", blocking_target
         if (
@@ -4319,15 +4316,13 @@ class Jobs:
         if not isinstance(identifier, str) or not JOB_ID_RE.fullmatch(identifier):
             raise InputError("invalid", field="id", value=str(identifier)[:64], reason="choice")
         with self.lock:
-            record = self.find(identifier)
-            jobs_dir = (self.storage / "jobs").resolve()
-            raw_json = self.storage / "jobs" / f"{identifier}.json"
-            raw_log = self.storage / "jobs" / f"{identifier}.log"
-            if control.is_reparse_or_symlink(raw_json) or control.is_reparse_or_symlink(raw_log):
+            jobs_dir = self.storage / "jobs"
+            if control._has_symlink_ancestor(jobs_dir):
                 raise JobLogUnsafeError()
-            json_path = raw_json.resolve()
-            log_path = raw_log.resolve()
-            if json_path.parent != jobs_dir or log_path.parent != jobs_dir:
+            record = self.find(identifier)
+            json_path = jobs_dir / f"{identifier}.json"
+            log_path = jobs_dir / f"{identifier}.log"
+            if control.is_reparse_or_symlink(json_path) or control.is_reparse_or_symlink(log_path):
                 raise JobLogUnsafeError()
             if (
                 self._probing_launch
@@ -4584,6 +4579,7 @@ class Jobs:
                         not fe_bad_ret
                         and fe
                         and not fe.get("applied")
+                        and not (fe.get("submission_unknown") and not fe.get("task"))
                         and not fe.get("submission_unlocked")
                         and (frame_edit_task_pending(fe) or bool(fe.get("downloaded")))
                     )
@@ -4720,8 +4716,14 @@ class Jobs:
                 request['operation'] = 'pipeline'
                 for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied'):
                     request.pop(key, None)
-            elif remaining_frames and not (intent == "retrieve_only" and (has_retrievable_seg or frame_edit_retrievable or seg_edit_retrievable)):
+            elif remaining_frames and not (
+                intent == "retrieve_only"
+                and ((has_retrievable_seg and request.get("operation") == "pipeline")
+                     or frame_edit_retrievable or seg_edit_retrievable)
+            ):
                 request["operation"] = "frames"
+                for key in ("segment", "segment_revision", "rewrite_scope"):
+                    request.pop(key, None)
             if request["kind"] == "film" and (request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline):
                 total_segs = len(snapshot["review"]["plan"]["segments"])
                 affected_dirty = _dirty_affected_segments(request, out_dir, total_segs) if snapshot["pending_video"] else set()

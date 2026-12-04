@@ -974,29 +974,19 @@ def should_pause(
     expected_op = (os.environ.get("H3_WORKBENCH_OPERATION_ID") or "").strip()
     if not expected_op:
         return False
-    path = safe_inputs_child(job_dir, "control.json")
-    if path is None:
-        sys.stderr.write(f"[WARN] unsafe control file {control_file(job_dir)}: SymlinkOrJunction\n")
-        sys.stderr.flush()
-        return False
+    path = control_file(job_dir)
     max_control_bytes = 64 * 1024
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
     raw_bytes = None
-    last_exc: Exception | None = None
+    last_exc: OSError | None = None
     for attempt in range(3):
         fd = -1
         try:
-            fd = os.open(str(path), flags)
+            fd = open_safe_inputs_file(job_dir, "control.json")
             with os.fdopen(fd, "rb") as handle:
                 fd = -1
                 st = os.fstat(handle.fileno())
                 if not stat.S_ISREG(st.st_mode):
-                    raise OSError("control file is not a regular file")
+                    raise OSError(errno.EINVAL, "control file is not a regular file")
                 if st.st_size > max_control_bytes:
                     raise OSError("control file exceeds size limit")
                 chunk = handle.read(max_control_bytes + 1)
@@ -1022,7 +1012,12 @@ def should_pause(
                 except OSError:
                     pass
     if last_exc is not None:
-        sys.stderr.write(f"[WARN] unreadable control file {path}: {type(last_exc).__name__}\n")
+        unsafe = (
+            last_exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EINVAL, errno.ENXIO)
+            or (isinstance(last_exc, PermissionError) and last_exc.errno is None)
+        )
+        warning = "unsafe" if unsafe else "unreadable"
+        sys.stderr.write(f"[WARN] {warning} control file {path}: {type(last_exc).__name__}\n")
         sys.stderr.flush()
         return False
     try:

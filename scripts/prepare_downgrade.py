@@ -163,16 +163,6 @@ def _safe_read_backup_text(
                 pass
 
 
-def _find_errorless_pending_frames(out_dir: Path) -> tuple[list[str], bool]:
-    """Detect frames with accepted task_id + no error + no file (invisible to older frames.py:77)."""
-    state_path = control.safe_output_child(out_dir, "state.json")
-    fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-    state, state_bad = _safe_read_state_json_dict(state_path) if state_path else (None, True)
-    frame_edit, fe_bad = _safe_read_json_dict(fe_path) if fe_path else (None, True)
-    blockers, invalid_frames = _errorless_pending_frames(state, frame_edit)
-    return blockers, state_bad or fe_bad or invalid_frames
-
-
 def _errorless_pending_frames(state: dict | None, frame_edit: dict | None) -> tuple[list[str], bool]:
     blockers: list[str] = []
     unreadable = False

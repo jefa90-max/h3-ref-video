@@ -1220,7 +1220,7 @@ class ColabRuntimeManager:
 
             def _handle_line(line: str) -> None:
                 nonlocal saw_rich_box_end, saw_traceback
-                collector.append(line)
+                collector.append(self._redact_text(line))
                 if record_slot:
                     self._append_log(line, slot=slot, environ=environ)
                 crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
@@ -2179,7 +2179,7 @@ class ColabRuntimeManager:
 
             def _emit_drive_line(text: str) -> None:
                 nonlocal saw_rich_box_end, saw_traceback
-                collector.append(text)
+                collector.append(self._redact_text(text))
                 self._append_log(text, slot=slot, environ=environ)
                 crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
                     text, saw_rich_box_end, saw_traceback
