@@ -549,6 +549,7 @@ test("unlock failure rolls back auto-expand without false notice and locks contr
   const notices = [];
   const errors = [];
   let refreshCount = 0;
+  let refreshSnapshot = null;
   let rejectNextPost = null;
 
   const baseFrame = {
@@ -586,7 +587,7 @@ test("unlock failure rolls back auto-expand without false notice and locks contr
     request: async (url) => {
       if (url === "/api/bootstrap") return { config: {}, jobs: [] };
       refreshCount += 1;
-      return structuredClone(baseJob);
+      return structuredClone(refreshSnapshot || baseJob);
     },
     post: async (url, payload) => {
       posted.push({ url, payload });
@@ -630,26 +631,55 @@ test("unlock failure rolls back auto-expand without false notice and locks contr
   await unlockBtn.events.click();
   assert.equal(posted.length, 1, "Double-clicking unlock while submitting must not send a second POST");
 
+  // When unlock fails because another tab started the job (status changed -> card rebuilds during refreshJob),
+  // the refreshed card must NOT open <details> in the DOM or leave expandedFrames desynced.
+  refreshSnapshot = { ...baseJob, status: "running" };
   rejectNextPost(new Error("job busy"));
   await firstClick;
 
   assert.equal(errors.at(-1), "job busy");
   assert.equal(notices.length, 0, "Failed unlock must not display frameUnlockedNotice");
-  assert.equal(state.expandedFrames.has("s1-1"), false, "Failed unlock must roll back auto-expanded frame state");
+  assert.equal(state.expandedFrames.has("s1-1"), false, "Failed unlock must not leave frame in expandedFrames");
   assert.equal(refreshCount, refreshesBefore + 1, "Failed unlock must refresh server job snapshot");
   assert.equal(state.submitting, false);
-  assert.equal(checkbox.disabled, false);
-  assert.equal(unlockBtn.disabled, false);
+  const refreshedCard = select("storyboard-cards").children[0];
+  const refreshedNodes = descendants(refreshedCard);
+  const refreshedDetails = refreshedNodes.find((n) => n.tag === "details");
+  assert.equal(refreshedDetails.open, false, "Refreshed card after failed unlock must keep editor collapsed");
+  assert.equal(refreshedNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm")).disabled, true);
+  assert.equal(refreshedNodes.find((n) => n.className.split(" ").includes("unlock-frame")).disabled, true);
 
-  // If the user already expanded the editor before clicking unlock, a failure must keep it expanded
-  details.open = true;
-  details.events.toggle();
+  // Restore settled job snapshot and verify pre-existing expansion survives a failed unlock
+  refreshSnapshot = baseJob;
+  await context.refreshJob();
+  const settledCard = select("storyboard-cards").children[0];
+  const settledNodes = descendants(settledCard);
+  const settledCheckbox = settledNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  const settledUnlockBtn = settledNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  const settledDetails = settledNodes.find((n) => n.tag === "details");
+  assert.equal(settledCheckbox.disabled, false);
+  settledCheckbox.checked = true;
+  settledCheckbox.events.change();
+  assert.equal(settledUnlockBtn.disabled, false);
+  settledDetails.open = true;
+  settledDetails.events.toggle();
   assert.equal(state.expandedFrames.has("s1-1"), true);
-  const secondClick = unlockBtn.events.click();
+  const secondClick = settledUnlockBtn.events.click();
   rejectNextPost(new Error("still busy"));
   await secondClick;
   assert.equal(errors.at(-1), "still busy");
   assert.equal(notices.length, 0);
   assert.equal(state.expandedFrames.has("s1-1"), true, "Pre-existing frame expansion must survive a failed unlock");
+
+  // Errorless task_pending frame renders frameTaskPending banner without a blank Reason line
+  const pendingFrame = {
+    ...baseFrame, submission_unknown: false, task_pending: true, error: null,
+  };
+  const pendingCard = context.createStoryboardCard(pendingFrame, baseJob, false);
+  const pendingNodes = descendants(pendingCard);
+  assert.equal(pendingNodes.some((n) => n.textContent === messages.frameTaskPending), true,
+    "Errorless task_pending frame must display frameTaskPending guidance");
+  assert.equal(pendingNodes.some((n) => n.textContent.startsWith(reasonPrefix)), false,
+    "Errorless task_pending frame must not render a blank Reason line");
 });
 

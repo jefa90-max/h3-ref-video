@@ -1250,3 +1250,52 @@ class BatchTaskRecovery(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(non_film.status_code, 400, non_film.json)
+
+    def test_unlock_interrupted_pending_edit_with_existing_png_does_not_recharge_on_sibling_resume(self):
+        """Regression: interrupted errorless frame-edit over an existing PNG must still get
+        a fallback error on unlock so sibling resume switches to operation='frames' instead
+        of re-submitting a paid edit for this frame."""
+        self._enable_two_shots()
+        target = self.out / "frames" / "s1-1.png"
+        orig_bytes = target.read_bytes()
+        film.Job(self.out).put("frames", "s1-1", prompt="Original", file=str(target), cny=0.2, task="done-old-task")
+        (self.out / "frames" / "s1-2.png").unlink()
+        film.Job(self.out).put("frames", "s1-2", prompt="Shot two", file=None, task="inflight-s1-2")
+        self.jobs.find(self.identifier)["status"] = "succeeded"
+
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch"):
+            started = self.client.post(f"/api/jobs/{self.identifier}/frames/s1-1", json={"prompt": "Edited shot one"}, headers=self.headers)
+        self.assertEqual(started.status_code, 200, started.json)
+
+        # Simulate worker SIGKILL right after before_submit marked submission_unknown=True (no error written)
+        pending_path = self.out / "inputs" / "frame-edit.json"
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        pending.update(submission_unknown=True, task=None, error=None, downloaded=False)
+        pending_path.write_text(json.dumps(pending), encoding="utf-8")
+        self.jobs.find(self.identifier)["status"] = "interrupted"
+
+        unlocked = self.client.post(
+            f"/api/jobs/{self.identifier}/frames/s1-1/unlock",
+            json={"confirmed_not_accepted": True},
+            headers=self.headers,
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.json)
+        saved_pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        self.assertIs(saved_pending["submission_unknown"], False)
+        self.assertTrue(saved_pending.get("error"), "Unlocked interrupted pending edit must record fallback error even when an old PNG exists")
+        self.assertTrue(unlocked.json["can_resume_frames"], "In-flight sibling s1-2 must stay resumable via frames batch, not re-running frame edit")
+        self.assertTrue(unlocked.json["storyboard"][0]["editable"])
+
+        captured = {}
+        def fake_launch(record, request, env):
+            captured["operation"] = request["operation"]
+            captured["resume_frame_tasks"] = request.get("resume_frame_tasks")
+        with patch("workbench.jobs.preflight"), patch.object(self.jobs, "launch", side_effect=fake_launch):
+            resumed = self.client.post(f"/api/jobs/{self.identifier}/resume", headers=self.headers)
+        self.assertEqual(resumed.status_code, 200, resumed.json)
+        self.assertEqual(captured.get("operation"), "frames", "Resume must poll sibling s1-2 in batch frames mode instead of re-charging s1-1")
+        self.assertTrue(captured.get("resume_frame_tasks"))
+        self.assertFalse(pending_path.exists(), "Resuming sibling frames must drop the dead unsubmitted frame-edit.json")
+        self.assertEqual(target.read_bytes(), orig_bytes)
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-1"]["task"], "done-old-task")
+
