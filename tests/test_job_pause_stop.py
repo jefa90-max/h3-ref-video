@@ -15560,7 +15560,12 @@ class ShipPass3StateMachineFixesRegressionsTest(unittest.TestCase):
         self.root = Path(contexts.enter_context(tempfile.TemporaryDirectory()))
         env_path = self.root / ".env"
         env_path.write_text(
-            "APIMART_API_KEY=am-test\nRUNNINGHUB_API_KEY=rh-test\nVIDEO_PROVIDER=runninghub\n",
+            "\n".join([
+                "APIMART_API_KEY=test",
+                "RUNNINGHUB_API_KEY=test",
+                "VIDEO_PROVIDER=runninghub",
+                "",
+            ]),
             encoding="utf-8",
         )
         app = create_app(self.root / "storage", env_path)
