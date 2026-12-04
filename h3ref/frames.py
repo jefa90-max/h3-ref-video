@@ -8,6 +8,7 @@ import json
 import re
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from . import config, http, media, rewrite, staging
@@ -362,11 +363,12 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
     Returns the cost in CNY."""
     if not task:
         try:
-            task = submit(text, refs, aspect, before_submit=lambda: record(submission_unknown=True))
+            task = submit(text, refs, aspect,
+                          before_submit=lambda: record(submission_unknown=True, submission_attempt=uuid.uuid4().hex))
         except SubmissionRejected:
-            record(submission_unknown=False)
+            record(submission_unknown=False, submission_attempt=None)
             raise
-    record(task=task, task_failed=False, submission_unknown=False)
+    record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
     for _ in range(MAX_POLL_ATTEMPTS):
         st = poll(task)
         if settle is not None and st["state"] in ("done", "failed"):

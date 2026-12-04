@@ -391,3 +391,416 @@ test("carousel keyboard guards, frame draft reconciliation, tab auto-switch, and
   assert.notEqual(select("stage-title").textContent, messages.stageAwaitingAssembly, "Partial-clip rewrite must not show ready to reassemble");
 });
 
+for (const language of ["en", "zh-CN"]) {
+  test(`submission_unknown frame card requires explicit confirmation before unlocking retry (${language})`, async () => {
+    const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", `${language}.json`), "utf8"));
+    const nodes = [];
+    function element(tag, className = "", textContent = "") {
+      const node = {
+        tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+        value: "", checked: false, hidden: false, disabled: false, open: false,
+        scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+        append(...children) { this.children.push(...children); },
+        replaceChildren(...children) { this.children = children; },
+        replaceChild(nextNode, oldNode) {
+          const idx = this.children.indexOf(oldNode);
+          if (idx >= 0) this.children[idx] = nextNode;
+        },
+        addEventListener(name, callback) { this.events[name] = callback; },
+        setAttribute(k, v) { this.attributes[k] = v; },
+        removeAttribute(k) { delete this.attributes[k]; },
+      };
+      nodes.push(node);
+      return node;
+    }
+    const ids = new Map();
+    const select = (id) => {
+      if (!ids.has(id)) ids.set(id, element("div"));
+      return ids.get(id);
+    };
+    select("results-page").dataset.jobId = "job-unlock";
+    const posted = [];
+    const notices = [];
+    const baseFrame = {
+      key: "s1-1", segment: 1, shot: 1, prompt: "Shot 1", version: null, url: null,
+      error: null, moderation_failed: false, task_pending: false, submission_unknown: true,
+      unlock_token: "tok-s1-1",
+      editable: false, references_editable: false, references: [], missing_references: [],
+    };
+    const baseJob = {
+      id: "job-unlock", kind: "film", status: "succeeded", demo: false, operation: "frames",
+      created_at: 1, output_dir: "/tmp/job-unlock", logs: "", report: "", artifacts: [],
+      progress: { frames: 0, clips: 0 }, can_continue: false, review_needed: false,
+      can_assemble: false, can_resume_video: false, can_resume_frames: false, can_resume_pipeline: false,
+      review: { kind: "frames", total: 1, ready: false, complete: false, version: "v1" },
+      character_references: [], storyboard: [baseFrame], segments: [],
+    };
+    const state = { language, messages };
+    const context = vm.createContext({
+      state, $: select, element, renderPage: null,
+      document: {
+        addEventListener() {},
+        querySelectorAll: (selector) => nodes.filter((node) => node.className.split(" ").includes(selector.slice(1))),
+      },
+      window: { addEventListener() {} },
+      t: (key, values = {}) => messages[key].replace(/\{(\w+)\}/g, (_, name) => values[name] ?? ""),
+      running: (job) => ["queued", "running"].includes(job?.status),
+      renderConfig() {}, showError(e) { throw e; }, showMessage(m) { notices.push(m); }, clearNotices() {},
+      dateLabel: () => "", initializePagination() {}, renderPagination() {},
+      initializeVideoSegments() {}, renderResultTabs() {}, renderVideoSegments() {},
+      pauseSegmentPlayers() {}, destroySegmentPlayers() {},
+      setTimeout: () => 1, clearTimeout() {},
+      loadLanguage: async () => {},
+      request: async (url) => (url === "/api/bootstrap" ? { config: {}, jobs: [] } : baseJob),
+      post: async (url, payload) => {
+        posted.push({ url, payload });
+        return {
+          ...baseJob,
+          storyboard: [{
+            ...baseFrame,
+            submission_unknown: false,
+            unlock_token: null,
+            error: "Unlocked for manual retry",
+            editable: true,
+            references_editable: true,
+          }],
+        };
+      },
+    });
+    for (const script of ["frame-references.js", "results.js"]) {
+      vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+    }
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+    const card = select("storyboard-cards").children[0];
+    const allNodes = descendants(card);
+    // Even without frame.error, submission_unknown warning and unlock control must render
+    assert.ok(allNodes.some((n) => n.textContent === messages.frameSubmissionUnknown));
+    const checkbox = allNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+    const unlockBtn = allNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+    assert.ok(checkbox && unlockBtn, "Unlock confirmation checkbox and button must be rendered");
+    assert.equal(checkbox.checked, false);
+    assert.equal(unlockBtn.disabled, true, "Unlock button must stay disabled until user confirms");
+
+    // Clicking while disabled does nothing
+    await unlockBtn.events.click();
+    assert.equal(posted.length, 0);
+
+    // Tick confirmation -> button enables -> click posts unlock -> card re-renders unlocked & expanded
+    checkbox.checked = true;
+    checkbox.events.change();
+    assert.equal(unlockBtn.disabled, false);
+
+    await unlockBtn.events.click();
+    assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{
+      url: "/api/jobs/job-unlock/frames/s1-1/unlock",
+      payload: { confirmed_not_accepted: true, unlock_token: "tok-s1-1" },
+    }]);
+    assert.equal(notices.at(-1), messages.frameUnlockedNotice.replace("{frame}", "s1-1"));
+
+    const unlockedCard = select("storyboard-cards").children[0];
+    const unlockedNodes = descendants(unlockedCard);
+    assert.equal(unlockedNodes.some((n) => n.className.split(" ").includes("unlock-frame")), false,
+      "Unlock box must disappear once submission_unknown is cleared");
+    const regenBtn = unlockedNodes.find((n) => n.className.split(" ").includes("regenerate-frame"));
+    assert.ok(regenBtn, "Editor must auto-expand after unlocking so Regenerate is immediately visible");
+    assert.equal(regenBtn.disabled, false, "Regenerate button must be enabled after unlocking");
+
+    // While running, unlock controls stay disabled
+    const runningJob = { ...baseJob, status: "running" };
+    state.selectedJob = runningJob;
+    const runningCard = context.createStoryboardCard(baseFrame, runningJob, true);
+    const runNodes = descendants(runningCard);
+    assert.equal(runNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm")).disabled, true);
+    assert.equal(runNodes.find((n) => n.className.split(" ").includes("unlock-frame")).disabled, true);
+  });
+}
+
+// Generated by /ship coverage audit
+// Value: protects=unlock click locks controls against double-submit, rolls back auto-expand without false notice on failure, and hides null reason; fails_when=renderResultActions drops unlock controls, failed unlock leaves editor open or shows unlocked notice, or null error renders reason; why_new=existing unlock UI test only covers immediate success and never tests failure rollback, in-flight lock, or uncheck; seam=none; no_claim=real browser layout and CSS rendering (node:vm DOM harness only)
+test("unlock failure rolls back auto-expand without false notice and locks controls while submitting", async () => {
+  const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+      value: "", checked: false, hidden: false, disabled: false, open: false,
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      replaceChild(nextNode, oldNode) {
+        const idx = this.children.indexOf(oldNode);
+        if (idx >= 0) this.children[idx] = nextNode;
+      },
+      addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      removeAttribute(k) { delete this.attributes[k]; },
+    };
+    nodes.push(node);
+    return node;
+  }
+  const ids = new Map();
+  const select = (id) => {
+    if (!ids.has(id)) ids.set(id, element("div"));
+    return ids.get(id);
+  };
+  select("results-page").dataset.jobId = "job-unlock-err";
+  const posted = [];
+  const notices = [];
+  const errors = [];
+  let refreshCount = 0;
+  let refreshSnapshot = null;
+  let rejectNextPost = null;
+
+  const baseFrame = {
+    key: "s1-1", segment: 1, shot: 1, prompt: "Shot 1", version: null, url: null,
+    error: null, moderation_failed: false, task_pending: false, submission_unknown: true,
+    unlock_token: "tok-err-1",
+    editable: false, references_editable: false, references: [], missing_references: [],
+  };
+  const baseJob = {
+    id: "job-unlock-err", kind: "film", status: "succeeded", demo: false, operation: "frames",
+    created_at: 1, output_dir: "/tmp/job-unlock-err", logs: "", report: "", artifacts: [],
+    progress: { frames: 0, clips: 0 }, can_continue: false, review_needed: false,
+    can_assemble: false, can_resume_video: false, can_resume_frames: false, can_resume_pipeline: false,
+    review: { kind: "frames", total: 1, ready: false, complete: false, version: "v1" },
+    character_references: [], storyboard: [baseFrame], segments: [],
+  };
+  const state = { language: "en", messages };
+  const context = vm.createContext({
+    state, $: select, element, renderPage: null,
+    document: {
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((node) => node.className.split(" ").includes(selector.slice(1))),
+    },
+    window: { addEventListener() {} },
+    t: (key, values = {}) => messages[key].replace(/\{(\w+)\}/g, (_, name) => values[name] ?? ""),
+    running: (job) => ["queued", "running"].includes(job?.status),
+    renderConfig() {},
+    showError: (e) => errors.push(e instanceof Error ? e.message : String(e)),
+    showMessage: (m) => notices.push(m),
+    clearNotices() {},
+    dateLabel: () => "", initializePagination() {}, renderPagination() {},
+    initializeVideoSegments() {}, renderResultTabs() {}, renderVideoSegments() {},
+    pauseSegmentPlayers() {}, destroySegmentPlayers() {},
+    setTimeout: () => 1, clearTimeout() {},
+    loadLanguage: async () => {},
+    request: async (url) => {
+      if (url === "/api/bootstrap") return { config: {}, jobs: [] };
+      refreshCount += 1;
+      return structuredClone(refreshSnapshot || baseJob);
+    },
+    post: async (url, payload) => {
+      posted.push({ url, payload });
+      return await new Promise((_, reject) => { rejectNextPost = reject; });
+    },
+  });
+  for (const script of ["frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+  const card = select("storyboard-cards").children[0];
+  const allNodes = descendants(card);
+  const reasonPrefix = messages.frameGenerationReason.replace("{reason}", "");
+  assert.equal(allNodes.some((n) => n.textContent.startsWith(reasonPrefix)), false,
+    "Errorless submission_unknown frame must not render a blank Reason line");
+
+  const checkbox = allNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  const unlockBtn = allNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  const details = allNodes.find((n) => n.tag === "details");
+
+  // Checking then unchecking disables unlock button again
+  checkbox.checked = true;
+  checkbox.events.change();
+  assert.equal(unlockBtn.disabled, false);
+  checkbox.checked = false;
+  checkbox.events.change();
+  assert.equal(unlockBtn.disabled, true, "Unchecking confirmation must re-disable unlock button");
+
+  // Re-check, click unlock while request is in flight: controls lock and double-click sends only 1 POST
+  checkbox.checked = true;
+  checkbox.events.change();
+  const refreshesBefore = refreshCount;
+  const firstClick = unlockBtn.events.click();
+  assert.equal(state.submitting, true);
+  assert.equal(checkbox.disabled, true, "Confirmation checkbox must lock while unlock POST is in flight");
+  assert.equal(unlockBtn.disabled, true, "Unlock button must lock while unlock POST is in flight");
+
+  await unlockBtn.events.click();
+  assert.equal(posted.length, 1, "Double-clicking unlock while submitting must not send a second POST");
+
+  // When unlock fails because another tab started the job (status changed -> card rebuilds during refreshJob),
+  // the refreshed card must NOT open <details> in the DOM or leave expandedFrames desynced.
+  refreshSnapshot = { ...baseJob, status: "running" };
+  rejectNextPost(new Error("job busy"));
+  await firstClick;
+
+  assert.equal(errors.at(-1), "job busy");
+  assert.equal(notices.length, 0, "Failed unlock must not display frameUnlockedNotice");
+  assert.equal(state.expandedFrames.has("s1-1"), false, "Failed unlock must not leave frame in expandedFrames");
+  assert.equal(refreshCount, refreshesBefore + 1, "Failed unlock must refresh server job snapshot");
+  assert.equal(state.submitting, false);
+  const refreshedCard = select("storyboard-cards").children[0];
+  const refreshedNodes = descendants(refreshedCard);
+  const refreshedDetails = refreshedNodes.find((n) => n.tag === "details");
+  assert.equal(refreshedDetails.open, false, "Refreshed card after failed unlock must keep editor collapsed");
+  assert.equal(refreshedNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm")).disabled, true);
+  assert.equal(refreshedNodes.find((n) => n.className.split(" ").includes("unlock-frame")).disabled, true);
+
+  // Restore settled job snapshot and verify pre-existing expansion survives a failed unlock
+  refreshSnapshot = baseJob;
+  await context.refreshJob();
+  const settledCard = select("storyboard-cards").children[0];
+  const settledNodes = descendants(settledCard);
+  const settledCheckbox = settledNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  const settledUnlockBtn = settledNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  const settledDetails = settledNodes.find((n) => n.tag === "details");
+  assert.equal(settledCheckbox.disabled, false);
+  settledCheckbox.checked = true;
+  settledCheckbox.events.change();
+  assert.equal(settledUnlockBtn.disabled, false);
+  settledDetails.open = true;
+  settledDetails.events.toggle();
+  assert.equal(state.expandedFrames.has("s1-1"), true);
+  const secondClick = settledUnlockBtn.events.click();
+  rejectNextPost(new Error("still busy"));
+  await secondClick;
+  assert.equal(errors.at(-1), "still busy");
+  assert.equal(notices.length, 0);
+  assert.equal(state.expandedFrames.has("s1-1"), true, "Pre-existing frame expansion must survive a failed unlock");
+
+  // Errorless task_pending frame renders frameTaskPending banner without a blank Reason line
+  const pendingFrame = {
+    ...baseFrame, submission_unknown: false, task_pending: true, error: null,
+  };
+  const pendingCard = context.createStoryboardCard(pendingFrame, baseJob, false);
+  const pendingNodes = descendants(pendingCard);
+  assert.equal(pendingNodes.some((n) => n.textContent === messages.frameTaskPending), true,
+    "Errorless task_pending frame must display frameTaskPending guidance");
+  assert.equal(pendingNodes.some((n) => n.textContent.startsWith(reasonPrefix)), false,
+    "Errorless task_pending frame must not render a blank Reason line");
+});
+
+test("unlock resets checkbox when unlock_token changes and skips auto-expand when unlocked frame stays blocked", async () => {
+  const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tag, className, textContent, dataset: {}, children: [], events: {}, attributes: {},
+      value: "", checked: false, hidden: false, disabled: false, open: false,
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      replaceChild(nextNode, oldNode) {
+        const idx = this.children.indexOf(oldNode);
+        if (idx >= 0) this.children[idx] = nextNode;
+      },
+      addEventListener(name, callback) { this.events[name] = callback; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      removeAttribute(k) { delete this.attributes[k]; },
+    };
+    nodes.push(node);
+    return node;
+  }
+  const ids = new Map();
+  const select = (id) => {
+    if (!ids.has(id)) ids.set(id, element("div"));
+    return ids.get(id);
+  };
+  select("results-page").dataset.jobId = "job-unlock-token";
+  const posted = [];
+  const notices = [];
+  const makeJob = (frameOverrides = {}) => ({
+    id: "job-unlock-token", kind: "film", status: "failed", demo: false, operation: "frame",
+    created_at: 1, output_dir: "/tmp/job-unlock-token", logs: "", report: "", artifacts: [],
+    progress: { frames: 0, clips: 0 }, can_continue: false, review_needed: false,
+    can_assemble: false, can_resume_video: false, can_resume_frames: false, can_resume_pipeline: false,
+    review: { kind: "frames", total: 2, ready: false, complete: false, version: "v1" },
+    character_references: [],
+    storyboard: [{
+      key: "s1-2", segment: 1, shot: 2, prompt: "Shot 2", version: null, url: null,
+      error: "SSL EOF", moderation_failed: false, task_pending: false, submission_unknown: true,
+      unlock_token: "tok-attempt-1",
+      editable: false, references_editable: false, references: [], missing_references: [],
+      ...frameOverrides,
+    }],
+    segments: [],
+  });
+  let currentJob = makeJob();
+  const state = { language: "en", messages };
+  const context = vm.createContext({
+    state, $: select, element, renderPage: null,
+    document: {
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((node) => node.className.split(" ").includes(selector.slice(1))),
+    },
+    window: { addEventListener() {} },
+    t: (key, values = {}) => messages[key].replace(/\{(\w+)\}/g, (_, name) => values[name] ?? ""),
+    running: (job) => ["queued", "running"].includes(job?.status),
+    renderConfig() {}, showError(e) { throw e; }, showMessage(m) { notices.push(m); }, clearNotices() {},
+    dateLabel: () => "", initializePagination() {}, renderPagination() {},
+    initializeVideoSegments() {}, renderResultTabs() {}, renderVideoSegments() {},
+    pauseSegmentPlayers() {}, destroySegmentPlayers() {},
+    setTimeout: () => 1, clearTimeout() {},
+    loadLanguage: async () => {},
+    request: async (url) => (url === "/api/bootstrap" ? { config: {}, jobs: [] } : structuredClone(currentJob)),
+    post: async (url, payload) => {
+      posted.push({ url, payload });
+      return makeJob({ submission_unknown: false, unlock_token: null, editable: false, references_editable: false });
+    },
+  });
+  for (const script of ["frame-references.js", "results.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
+  let cardNodes = descendants(select("storyboard-cards").children[0]);
+  let checkbox = cardNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  let unlockBtn = cardNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  checkbox.checked = true;
+  checkbox.events.change();
+  assert.equal(unlockBtn.disabled, false);
+
+  // When a newer unknown submission arrives with a new unlock_token, polling rebuilds the card and resets confirmation
+  currentJob = makeJob({ unlock_token: "tok-attempt-2" });
+  await context.refreshJob();
+  cardNodes = descendants(select("storyboard-cards").children[0]);
+  checkbox = cardNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  unlockBtn = cardNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  assert.equal(checkbox.checked, false, "New unlock_token must reset confirmation checkbox");
+  assert.equal(unlockBtn.disabled, true, "New unlock_token must re-disable unlock button");
+
+  // Re-confirm for attempt 2 and unlock; because s1-2 stays non-editable, do not auto-expand or claim ready to regenerate
+  checkbox.checked = true;
+  checkbox.events.change();
+  await unlockBtn.events.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [{
+    url: "/api/jobs/job-unlock-token/frames/s1-2/unlock",
+    payload: { confirmed_not_accepted: true, unlock_token: "tok-attempt-2" },
+  }]);
+  assert.equal(state.expandedFrames.has("s1-2"), false, "Unlocked frame that remains non-editable must not auto-expand");
+  const afterNodes = descendants(select("storyboard-cards").children[0]);
+  assert.equal(afterNodes.find((n) => n.tag === "details").open, false);
+  assert.equal(notices.at(-1), messages.frameUnlockedStillBlockedNotice.replace("{frame}", "s1-2"));
+
+  // Missing unlock_token prevents enabling or submitting unlock
+  const missingTokenCard = context.createStoryboardCard(
+    { ...currentJob.storyboard[0], unlock_token: null },
+    currentJob,
+    false,
+  );
+  const missingNodes = descendants(missingTokenCard);
+  const missingCheckbox = missingNodes.find((n) => n.className.split(" ").includes("frame-unlock-confirm"));
+  const missingUnlockBtn = missingNodes.find((n) => n.className.split(" ").includes("unlock-frame"));
+  missingCheckbox.checked = true;
+  missingCheckbox.events.change();
+  assert.equal(missingUnlockBtn.disabled, true, "Missing unlock_token must keep unlock button disabled");
+});
+

@@ -33,6 +33,12 @@ function renderResultActions() {
   document.querySelectorAll(".regenerate-frame").forEach((button) => {
     button.disabled = locked || button.dataset.enabled !== "true";
   });
+  document.querySelectorAll(".unlock-frame").forEach((button) => {
+    button.disabled = locked || button.dataset.enabled !== "true";
+  });
+  document.querySelectorAll(".frame-unlock-confirm").forEach((checkbox) => {
+    checkbox.disabled = locked;
+  });
   document.querySelectorAll(".frame-reference-action").forEach((control) => {
     control.disabled = locked || control.dataset.enabled !== "true";
   });
@@ -117,11 +123,52 @@ function createStoryboardCard(frame, job, carousel) {
     link.append(image);
     media.append(link);
   } else media.append(element("p", "frame-placeholder hint", t("frameWaiting")));
-  if (frame.error) {
+  if (frame.error || frame.submission_unknown || frame.task_pending) {
     const failureMessage = t(frame.submission_unknown ? "frameSubmissionUnknown" : frame.task_pending ? "frameTaskPending" : frame.moderation_failed ? "frameModerationFailed" : "frameGenerationFailed");
     if (!frame.url) media.replaceChildren(element("p", "frame-placeholder hint", failureMessage));
-    information.append(element("p", "hint", failureMessage),
-      element("p", "hint", t("frameGenerationReason", { reason: frame.error })));
+    information.append(element("p", "hint", failureMessage));
+    if (frame.error) information.append(element("p", "hint", t("frameGenerationReason", { reason: frame.error })));
+  }
+  if (frame.submission_unknown) {
+    const recovery = element("div", "notice warning frame-unlock-box");
+    const confirmLabel = element("label", "checkbox-field");
+    const confirmBox = element("input", "frame-unlock-confirm");
+    confirmBox.type = "checkbox";
+    confirmBox.checked = false;
+    confirmBox.disabled = running(job);
+    confirmLabel.append(confirmBox, element("span", "", t("frameUnlockConfirm")));
+    const unlockButton = element("button", "button secondary unlock-frame", t("frameUnlockAction"));
+    unlockButton.type = "button";
+    unlockButton.dataset.enabled = "false";
+    unlockButton.disabled = true;
+    confirmBox.addEventListener("change", () => {
+      const enabled = Boolean(confirmBox.checked) && Boolean(frame.unlock_token) && !running(job);
+      unlockButton.dataset.enabled = String(enabled);
+      unlockButton.disabled = state.submitting || !enabled;
+      renderResultActions();
+    });
+    unlockButton.addEventListener("click", async () => {
+      if (unlockButton.disabled || !confirmBox.checked || !frame.unlock_token) return;
+      let unlockedFrame = null;
+      const updated = await runJobAction(
+        `/api/jobs/${encodeURIComponent(job.id)}/frames/${encodeURIComponent(frame.key)}/unlock`,
+        { confirmed_not_accepted: true, unlock_token: frame.unlock_token },
+        (accepted) => {
+          unlockedFrame = (accepted?.storyboard || []).find((item) => item.key === frame.key) || null;
+          if (unlockedFrame?.editable || unlockedFrame?.references_editable) {
+            state.expandedFrames.add(frame.key);
+          }
+        },
+      );
+      if (updated && typeof showMessage === "function") {
+        const noticeKey = (unlockedFrame?.editable || unlockedFrame?.references_editable)
+          ? "frameUnlockedNotice"
+          : "frameUnlockedStillBlockedNotice";
+        showMessage(t(noticeKey, { frame: frame.key }));
+      }
+    });
+    recovery.append(confirmLabel, unlockButton, element("p", "hint", t("frameUnlockHint")));
+    information.append(recovery);
   }
   const draftNote = element("p", "hint frame-draft-note", t("frameDraftUnapplied"));
   function updateDraftNote() {
@@ -406,7 +453,7 @@ async function refreshJob() {
   }
 }
 
-async function runJobAction(url, payload) {
+async function runJobAction(url, payload, onAccepted = null) {
   if (state.submitting || running(state.selectedJob)) return;
   clearTimeout(state.pollTimer);
   state.jobRevision += 1;
@@ -417,6 +464,7 @@ async function runJobAction(url, payload) {
   try {
     state.selectedJob = await post(url, payload);
     accepted = state.selectedJob;
+    if (typeof onAccepted === "function") onAccepted(accepted);
     renderJob(state.selectedJob);
     if (running(state.selectedJob)) schedulePoll();
   } catch (error) { failed = true; showError(error); }
