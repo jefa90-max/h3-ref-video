@@ -28,6 +28,7 @@ from workbench.jobs import (  # noqa: E402
     ACTIVE_STATUSES,
     _DEFAULT_WORKER_LOCKED,
     _acquire_posix_worker_lock,
+    _drain_restore_edit_name,
     _pid_reused,
     _posix_group_alive,
     _probe_output_dir_state,
@@ -196,7 +197,7 @@ def _errorless_pending_frames(state: dict | None, frame_edit: dict | None) -> tu
     return blockers, unreadable
 
 
-def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, bool] | None]:
+def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
     """Read the same downgrade inputs during scanning and under the worker lock."""
     state_path = control.safe_output_child(out_dir, "state.json")
     fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
@@ -226,12 +227,23 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             "verify acceptance in APIMart and resolve the unknown submissions before downgrading"
         )
 
+    req_path = control.safe_inputs_child(out_dir, "request.json")
+    if req_path is None:
+        raise ValueError("inputs/request.json is unsafe; inspect before downgrading")
+    req_doc, req_bad = _safe_read_json_dict(req_path)
+    if req_bad:
+        raise ValueError("inputs/request.json is unreadable; inspect before downgrading")
+    restore_op = (req_doc or {}).get("_restore_operation")
+    restore_edit_name = _drain_restore_edit_name(restore_op)
+
     segment_edit = staged = None
-    if not record.get("demo"):
+    if not record.get("demo") or restore_edit_name == "segment-edit.json":
         legacy_untracked = record.get("status") != "succeeded" and (
             "has_unsettled_tasks" not in record or "state_unreadable" not in record
         )
-        check_ops = record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked
+        check_ops = not record.get("demo") and (
+            record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked
+        )
         se_path = control.safe_inputs_child(out_dir, "segment-edit.json")
         segment_edit, se_bad = _safe_read_json_dict(se_path) if se_path else (None, True)
         if se_bad:
@@ -251,15 +263,10 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             if staged_bad or (check_ops and staged is None):
                 raise ValueError(f"inputs/segment-{rev}/state.json is unreadable or missing; inspect before downgrading")
 
-    req_path = control.safe_inputs_child(out_dir, "request.json")
-    if req_path is None:
-        raise ValueError("inputs/request.json is unsafe; inspect before downgrading")
-    req_doc, req_bad = _safe_read_json_dict(req_path)
-    if req_bad:
-        raise ValueError("inputs/request.json is unreadable; inspect before downgrading")
     restore_req = None
-    if req_doc is not None and req_doc.get("_restore_operation") == "frame":
-        restore_req = (req_path, req_doc, bool(frame_edit and not frame_edit.get("applied")))
+    if restore_edit_name is not None:
+        restore_edit = frame_edit if restore_edit_name == "frame-edit.json" else segment_edit
+        restore_req = (req_path, req_doc, restore_op if restore_edit and not restore_edit.get("applied") else None)
     fingerprint = hashlib.sha256(
         json.dumps((state, frame_edit, segment_edit, staged, req_doc), ensure_ascii=True).encode("ascii")
     ).digest()
@@ -487,7 +494,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 updated["status"] = "interrupted"
             updated.pop("pid", None)
             if restore_req is not None and restore_req[2]:
-                updated["operation"] = "frame"
+                updated["operation"] = restore_req[2]
             if not dry_run:
                 lock_handle = None
                 if out_dir is not None:
@@ -532,10 +539,10 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         write_json(path, updated)
                         job_backups.append((path, orig_rec_text))
                     if restore_req is not None and orig_req_text is not None:
-                        req_path, req_doc, restore_to_frame = restore_req
+                        req_path, req_doc, restore_op = restore_req
                         restored = dict(req_doc)
-                        if restore_to_frame:
-                            restored["operation"] = "frame"
+                        if restore_op is not None:
+                            restored["operation"] = restore_op
                         restored.pop("_restore_operation", None)
                         restored.pop("drain_only", None)
                         restored.pop("drain_no_assemble", None)

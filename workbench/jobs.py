@@ -851,6 +851,20 @@ _VALID_FILM_OPERATIONS = (
     "rewrite_segment",
     "rewrite_prompts",
 )
+_SEGMENT_EDIT_OPERATIONS = ("segment", "assemble", "rewrite_segment", "rewrite_prompts")
+
+
+def _drain_restore_edit_name(operation):
+    if operation == "frame":
+        return "frame-edit.json"
+    if operation in (*_SEGMENT_EDIT_OPERATIONS, "pipeline"):
+        return "segment-edit.json"
+    return None
+
+
+def _read_drain_restore_edit(out_dir, edit_name):
+    path = control.safe_inputs_child(out_dir, edit_name)
+    return _safe_read_json_dict(path) if path is not None else (None, True)
 
 
 def _validate_and_pin_request(
@@ -905,11 +919,11 @@ def _validate_and_pin_request(
             return None, True
         eff_req_op = req_op if req_op is not None else "pipeline"
         if check_operation and rec_op is not None:
-            restore_drain_match = bool(
-                rec_op == "frame"
-                and request.get("drain_only") is True
-                and request.get("_restore_operation") == "frame"
-                and eff_req_op in ("pipeline", "frames")
+            restore_drain_match = (
+                request.get("drain_only") is True
+                and request.get("_restore_operation") == rec_op
+                and _drain_restore_edit_name(rec_op) is not None
+                and (eff_req_op == "frames" or (rec_op == "frame" and eff_req_op == "pipeline"))
             )
             frame_failure_downgrade_match = bool(
                 allow_frame_failure_downgrade
@@ -2119,34 +2133,11 @@ class Jobs:
         has_unsubmitted_frame = any(not f.get("url") and not f.get("task_pending") and not f.get("error") for f in sb)
 
         from .storyboard import frame_edit_task_pending
-        unroutable_seg_op = False
-        seg_edit_retrievable = False
-        raw_p = context.get("pending") if isinstance(context, dict) else None
-        if isinstance(raw_p, dict) and raw_p and not raw_p.get("applied"):
-            from . import segments as seg_mod
-            if op in ("segment", "assemble", "rewrite_segment", "rewrite_prompts"):
-                p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, raw_p.get("number", 0))
-                if p_seg and (
-                    p_seg.get("publishing")
-                    or p_seg.get("generated")
-                    or seg_mod.task_unresolved(p_staged)
-                    or (p_staged.get("submission_unknown") and not p_staged.get("task"))
-                    or p_staged.get("file")
-                    or p_staged.get("cny") is not None
-                ):
-                    unroutable_seg_op = True
-            if op == "segment":
-                seg_num = (saved or {}).get("segment")
-                if isinstance(seg_num, int) and not isinstance(seg_num, bool) and seg_num >= 1:
-                    p_seg, p_staged = seg_mod.attempt_record(saved or {"output_dir": record["output_dir"]}, context, seg_num)
-                    seg_edit_retrievable = bool(
-                        p_seg
-                        and not (p_staged.get("submission_unknown") and not p_staged.get("task"))
-                        and (
-                            seg_mod.task_unresolved(p_staged)
-                            or seg_mod.staged_clip_ready(p_seg, p_staged)
-                        )
-                    )
+        from . import segments as seg_mod
+        seg_request = saved or {"output_dir": record["output_dir"]}
+        has_locked_seg_edit = seg_mod.pending_edit_locked(seg_request, context)
+        if blocking_target is None and has_locked_seg_edit and not result.get("state_unreadable"):
+            blocking_target = {"kind": "segment", "key_or_number": context["pending"]["number"]}
         if (
             op == "frame"
             and active_frame
@@ -2158,11 +2149,11 @@ class Jobs:
             and record["status"] in SETTLED_STATUSES
         ):
             return "retrieve_only", blocking_target
-        if op == "segment" and seg_edit_retrievable and not result.get("state_unreadable") and record["status"] in SETTLED_STATUSES:
+        if op == "segment" and seg_mod.edit_retrievable(seg_request, context) and not result.get("state_unreadable") and record["status"] in SETTLED_STATUSES:
             return "retrieve_only", blocking_target
         if result.get("can_resume_frames") and result.get("can_resume_video") is not False:
             if has_inflight_frame and (
-                (unroutable_seg_op and has_inflight_seg and not result.get("can_resume_pipeline"))
+                (has_locked_seg_edit and has_inflight_seg and not result.get("can_resume_pipeline"))
                 or (not has_unsubmitted_frame and not has_unknown_frame)
             ):
                 return "retrieve_only", blocking_target
@@ -2177,7 +2168,7 @@ class Jobs:
             return "retrieve_only", blocking_target
         if (
             has_inflight_seg
-            and not unroutable_seg_op
+            and not has_locked_seg_edit
             and not (
                 op == "frame"
                 and ((active_frame.get("submission_unknown") and not active_frame.get("task")) or active_frame.get("downloaded"))
@@ -2374,17 +2365,17 @@ class Jobs:
                 result["can_resume_video"] = False
                 return result
             fe_snap_path = control.safe_inputs_child(out, "frame-edit.json")
-            if record["status"] in SETTLED_STATUSES and saved.get("_restore_operation") == "frame":
-                if fe_snap_path is None:
+            restore_op = saved.get("_restore_operation")
+            restore_edit_name = _drain_restore_edit_name(restore_op)
+            if record["status"] in SETTLED_STATUSES and restore_edit_name is not None:
+                restore_edit, restore_bad = _read_drain_restore_edit(out, restore_edit_name)
+                if restore_bad:
                     json_corrupt = True
                     result["state_unreadable"] = True
-                else:
-                    fe_snap_doc, fe_snap_bad = _safe_read_json_dict(fe_snap_path)
-                    if fe_snap_bad:
-                        json_corrupt = True
-                        result["state_unreadable"] = True
-                    elif isinstance(fe_snap_doc, dict) and fe_snap_doc and not fe_snap_doc.get("applied"):
-                        saved = {**saved, "operation": "frame"}
+                elif restore_edit and not restore_edit.get("applied"):
+                    saved = {**saved, "operation": restore_op}
+                    if restore_op != "frame":
+                        result["operation"] = restore_op
             result["title"] = record.get("title") or _extract_job_title(saved, out)
             if saved.get("operation") == "pipeline":
                 raw_redo = saved.get("redo")
@@ -2550,6 +2541,7 @@ class Jobs:
             unfinished = [card for card in result['segments'] if not card['url'] or card['task_pending']]
             raw_pending_seg = context['pending']
             pending_seg, pending_staged = segments.attempt_record(saved, context, raw_pending_seg.get('number', 0)) if raw_pending_seg else ({}, {})
+            has_locked_pending_seg = segments.pending_edit_locked(saved, context)
             pending_superseded = bool(raw_pending_seg and not raw_pending_seg.get('applied') and not pending_seg)
             pending_card = next((c for c in result['segments'] if c['number'] == pending_seg.get('number')), None) if pending_seg else None
             pending_has_clip = bool(pending_card and pending_card.get('url'))
@@ -2607,6 +2599,7 @@ class Jobs:
                         )
                     )
                 )
+                and not has_locked_pending_seg
                 and unfinished and result['review']['complete'] and not result['pending_video']
             )
             if result['can_resume_pipeline']:
@@ -2678,6 +2671,14 @@ class Jobs:
                 and any(frame.get("submission_unknown") for frame in result["storyboard"])
             ):
                 result["can_resume_video"] = False
+            if has_locked_pending_seg:
+                operation = saved.get("operation")
+                if operation != "frame" and (
+                    operation != "segment" or result["can_resume_frames"] or not segments.edit_retrievable(saved, context)
+                ):
+                    result["can_resume_video"] = False
+                result["can_continue"] = False
+                result["review_needed"] = False
             if result["can_continue"] and record["status"] != "succeeded":
                 has_locked_frame_edit = bool(
                     active_frame
@@ -2687,23 +2688,12 @@ class Jobs:
                         or (active_frame.get("submission_unknown") and not active_frame.get("task"))
                     )
                 )
-                has_locked_pending_seg = bool(
-                    pending_seg
-                    and not pending_seg.get("applied")
-                    and (
-                        pending_seg.get("publishing")
-                        or pending_seg.get("generated")
-                        or segments.staged_clip_ready(pending_seg, pending_staged)
-                        or segments.task_unresolved(pending_staged)
-                        or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))
-                    )
-                )
                 has_locked_affected = any(
                     (card["number"] in affected_dirty)
                     and (card["task_pending"] or card["submission_unknown"] or card["publishing"])
                     for card in result["segments"]
                 )
-                if has_locked_frame_edit or has_locked_pending_seg or has_locked_affected:
+                if has_locked_frame_edit or has_locked_affected:
                     result["can_continue"] = False
                     result["review_needed"] = False
             try:
@@ -2731,7 +2721,7 @@ class Jobs:
                         frame["references_editable"] = False
                 for card in result["segments"]:
                     card["editable"] = False
-            has_locked_segment = any(
+            has_locked_segment = has_locked_pending_seg or any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
                 for card in result["segments"]
             )
@@ -4544,25 +4534,39 @@ class Jobs:
             if request.get("kind") == "film" and not isinstance(snapshot.get("review"), dict):
                 raise InputError("resume")
             fe_resume_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-            if request.get("_restore_operation") == "frame":
-                if fe_resume_path is None:
+            restore_op = request.get("_restore_operation")
+            restore_edit_name = _drain_restore_edit_name(restore_op)
+            if restore_edit_name is not None:
+                restore_edit, restore_bad = _read_drain_restore_edit(out_dir, restore_edit_name)
+                if restore_bad:
                     raise InputError("resume")
-                fe_resume_doc, fe_resume_bad = _safe_read_json_dict(fe_resume_path)
-                if fe_resume_bad:
-                    raise InputError("resume")
-                if isinstance(fe_resume_doc, dict) and fe_resume_doc and not fe_resume_doc.get("applied"):
-                    request["operation"] = "frame"
+                if restore_edit and not restore_edit.get("applied"):
+                    request["operation"] = restore_op
             if intent != "retrieve_only":
                 request.pop("_restore_operation", None)
             original_operation = request.get("operation", "pipeline")
+            has_locked_seg_edit = False
+            if request["kind"] == "film":
+                from . import segments
+                seg_context = segments.read_context(request)
+                has_locked_seg_edit = segments.pending_edit_locked(request, seg_context)
+                if seg_context.get("state_unreadable"):
+                    raise InputError("resume")
+            if has_locked_seg_edit:
+                remaining_pipeline = False
+                if intent is None and remaining_frames and original_operation != "frame":
+                    raise InputError("resume")
             frame_edit_retrievable = False
             seg_edit_retrievable = False
             has_retrievable_frame = False
             has_retrievable_seg = False
             preserve_frame_edit_draft = False
+            restore_segment_operation = None
             if intent == "retrieve_only":
                 has_retrievable_frame = any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
-                has_retrievable_seg = any(c.get("task_pending") for c in (snapshot.get("segments") or []))
+                has_retrievable_seg = not has_locked_seg_edit and any(
+                    c.get("task_pending") for c in (snapshot.get("segments") or [])
+                )
                 one_retrievable = False
                 if request.get("kind") == "one":
                     one_state_path = control.safe_output_child(out_dir, "state.json")
@@ -4584,21 +4588,9 @@ class Jobs:
                         and (frame_edit_task_pending(fe) or bool(fe.get("downloaded")))
                     )
                 if request.get("operation") == "segment":
-                    from . import segments as seg_mod
-                    seg_ctx_ret = seg_mod.read_context({"output_dir": str(out_dir)})
-                    seg_num_ret = request.get("segment")
-                    if isinstance(seg_num_ret, int) and not isinstance(seg_num_ret, bool) and seg_num_ret >= 1:
-                        pend_seg_ret, staged_rec_ret = seg_mod.attempt_record(request, seg_ctx_ret, seg_num_ret)
-                        seg_edit_retrievable = bool(
-                            pend_seg_ret
-                            and not (staged_rec_ret.get("submission_unknown") and not staged_rec_ret.get("task"))
-                            and (
-                                seg_mod.task_unresolved(staged_rec_ret)
-                                or seg_mod.staged_clip_ready(pend_seg_ret, staged_rec_ret)
-                            )
-                        )
+                    seg_edit_retrievable = segments.edit_retrievable(request, seg_context)
                 if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable or seg_edit_retrievable):
-                    raise InputError("resume_retrieve_none")
+                    raise InputError("resume" if has_locked_seg_edit else "resume_retrieve_none")
                 request["drain_only"] = True
                 drain_routed_to_pipeline = False
 
@@ -4634,31 +4626,12 @@ class Jobs:
                     )
 
                 if (
-                    request.get("operation") in ("segment", "rewrite_segment", "rewrite_prompts", "assemble")
+                    request.get("operation") in _SEGMENT_EDIT_OPERATIONS
                     and not remaining_pipeline
                     and has_retrievable_seg
                 ):
-                    from . import segments as seg_mod
-                    seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
-                    raw_pend = seg_ctx.get("pending") or {}
-                    if not raw_pend or raw_pend.get("applied"):
-                        remaining_pipeline = True
-                        drain_routed_to_pipeline = True
-                    else:
-                        pend_seg, pend_staged = seg_mod.attempt_record(request, seg_ctx, raw_pend.get("number", 0))
-                        if (
-                            not pend_seg
-                            or (
-                                not pend_seg.get("publishing")
-                                and not pend_seg.get("generated")
-                                and not seg_mod.task_unresolved(pend_staged)
-                                and not (pend_staged.get("submission_unknown") and not pend_staged.get("task"))
-                                and not pend_staged.get("file")
-                                and pend_staged.get("cny") is None
-                            )
-                        ):
-                            remaining_pipeline = True
-                            drain_routed_to_pipeline = True
+                    remaining_pipeline = True
+                    drain_routed_to_pipeline = True
                 if (
                     request.get("operation") in ("frame", "frames")
                     and not remaining_pipeline
@@ -4695,6 +4668,10 @@ class Jobs:
                     if not fe_bad and _should_preserve_frame_edit(fe_cur):
                         preserve_frame_edit_draft = True
                         request["_restore_operation"] = "frame"
+                if has_locked_seg_edit and has_retrievable_frame and not seg_edit_retrievable and original_operation != "frame":
+                    remaining_frames = True
+                    if original_operation != "frames":
+                        restore_segment_operation = original_operation
                 drain_no_assemble = bool(
                     has_retrievable_seg
                     and (
@@ -4722,8 +4699,9 @@ class Jobs:
                      or frame_edit_retrievable or seg_edit_retrievable)
             ):
                 request["operation"] = "frames"
-                for key in ("segment", "segment_revision", "rewrite_scope"):
-                    request.pop(key, None)
+                if restore_segment_operation is None:
+                    for key in ("segment", "segment_revision", "rewrite_scope"):
+                        request.pop(key, None)
             if request["kind"] == "film" and (request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline):
                 total_segs = len(snapshot["review"]["plan"]["segments"])
                 affected_dirty = _dirty_affected_segments(request, out_dir, total_segs) if snapshot["pending_video"] else set()
@@ -4757,6 +4735,8 @@ class Jobs:
                     request.pop("drain_no_assemble", None)
                 if preserve_frame_edit_draft:
                     request["_restore_operation"] = "frame"
+                elif restore_segment_operation is not None:
+                    request["_restore_operation"] = restore_segment_operation
                 else:
                     request.pop("_restore_operation", None)
             else:
@@ -4797,25 +4777,13 @@ class Jobs:
             retrieve_op_ok = False
             if intent == "retrieve_only" and request["kind"] == "film":
                 if resolved_op == "pipeline":
-                    retrieve_op_ok = bool(has_retrievable_seg or has_retrievable_frame)
+                    retrieve_op_ok = not has_locked_seg_edit and bool(has_retrievable_seg or has_retrievable_frame)
                 elif resolved_op == "frames":
                     retrieve_op_ok = bool(has_retrievable_frame)
                 elif resolved_op == "frame":
                     retrieve_op_ok = frame_edit_retrievable
                 elif resolved_op == "segment":
-                    from . import segments as seg_mod
-                    seg_ctx = seg_mod.read_context({"output_dir": str(out_dir)})
-                    seg_num = request.get("segment")
-                    if isinstance(seg_num, int) and not isinstance(seg_num, bool) and seg_num >= 1:
-                        pend_seg, staged_rec = seg_mod.attempt_record(request, seg_ctx, seg_num)
-                        retrieve_op_ok = bool(
-                            pend_seg
-                            and not (staged_rec.get("submission_unknown") and not staged_rec.get("task"))
-                            and (
-                                seg_mod.task_unresolved(staged_rec)
-                                or seg_mod.staged_clip_ready(pend_seg, staged_rec)
-                            )
-                        )
+                    retrieve_op_ok = seg_edit_retrievable
                 if not retrieve_op_ok:
                     raise InputError("resume" if snapshot.get("can_resume_video") is False else "resume_retrieve_none")
             can_drain_pipeline = (
@@ -4901,6 +4869,7 @@ class Jobs:
                             job.save()
                     if (
                         not preserve_frame_edit_draft
+                        and _drain_restore_edit_name(request.get("_restore_operation")) != "segment-edit.json"
                         and request.get("operation") != "frame"
                         and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
                         and (out_dir / "inputs" / "frame-edit.json").exists()
@@ -5003,42 +4972,31 @@ class Jobs:
             if bad or pinned is None:
                 return
             req = pinned
-        if req.get("_restore_operation") != "frame":
+        restore_op = req.get("_restore_operation")
+        restore_edit_name = _drain_restore_edit_name(restore_op)
+        if restore_edit_name is None:
             return
-        fe_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-        if fe_path is None:
+        restore_edit, restore_bad = _read_drain_restore_edit(out_dir, restore_edit_name)
+        if restore_bad:
             return
-        fe_doc, fe_bad = _safe_read_json_dict(fe_path)
-        if fe_bad:
-            return
-        has_unapplied_frame_edit = bool(isinstance(fe_doc, dict) and fe_doc and not fe_doc.get("applied"))
-        if has_unapplied_frame_edit:
+        restored_req = dict(req)
+        if restore_edit and not restore_edit.get("applied"):
             if persist_record is not None:
                 candidate = dict(record)
-                candidate["operation"] = "frame"
+                candidate["operation"] = restore_op
                 try:
                     persist_record(candidate)
                 except (OSError, NotImplementedError):
                     return
-            record["operation"] = "frame"
-            restored_req = dict(req)
-            restored_req["operation"] = "frame"
-            restored_req.pop("_restore_operation", None)
-            restored_req.pop("drain_only", None)
-            restored_req.pop("drain_no_assemble", None)
-            try:
-                write_json(req_path, restored_req)
-            except (OSError, NotImplementedError):
-                pass
-        else:
-            cleaned_req = dict(req)
-            cleaned_req.pop("_restore_operation", None)
-            cleaned_req.pop("drain_only", None)
-            cleaned_req.pop("drain_no_assemble", None)
-            try:
-                write_json(req_path, cleaned_req)
-            except (OSError, NotImplementedError):
-                pass
+            record["operation"] = restore_op
+            restored_req["operation"] = restore_op
+        restored_req.pop("_restore_operation", None)
+        restored_req.pop("drain_only", None)
+        restored_req.pop("drain_no_assemble", None)
+        try:
+            write_json(req_path, restored_req)
+        except (OSError, NotImplementedError):
+            pass
 
     @staticmethod
     def _heal_frame_failure_downgrade_if_needed(out_dir, record: dict) -> None:
@@ -5221,13 +5179,11 @@ class Jobs:
                     if safe_rep is None:
                         raise OSError("Unsafe report.md path")
                     control.atomic_write_text_safe(safe_rep, self.redact(rep_text))
-            if request["kind"] == "film" and request.get("drain_only") and request.get("_restore_operation") == "frame":
+            restore_edit_name = _drain_restore_edit_name(request.get("_restore_operation"))
+            if request["kind"] == "film" and request.get("drain_only") and restore_edit_name is not None:
                 out = Path(record["output_dir"])
-                fe_path = control.safe_inputs_child(out, "frame-edit.json")
-                if fe_path is None:
-                    return "paused"
-                fe_doc, fe_bad = _safe_read_json_dict(fe_path)
-                if fe_bad or (fe_doc is not None and not fe_doc.get("applied")):
+                restore_edit, restore_bad = _read_drain_restore_edit(out, restore_edit_name)
+                if restore_bad or (restore_edit is not None and not restore_edit.get("applied")):
                     return "paused"
             if request["kind"] == "film" and request.get("operation", "pipeline") == "pipeline":
                 from .storyboard import review_state

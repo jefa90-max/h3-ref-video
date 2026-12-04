@@ -82,6 +82,23 @@ def staged_clip_ready(pending, staged):
     return bool(staged.get('file') and staged.get('cny') is not None)
 
 
+def _staged_edit_requires_recovery(pending, staged):
+    return bool(
+        pending.get('publishing') or pending.get('generated')
+        or staged.get('submission_unknown') or task_unresolved(staged)
+        or staged.get('file') or staged.get('cny') is not None
+    )
+
+
+def pending_edit_locked(request, context):
+    pending = context.get('pending') or {}
+    if not pending or pending.get('applied'):
+        return False
+    # Load staged data even if the edit no longer matches the live segment.
+    attempt_record(request, context, pending.get('number'))
+    return _staged_edit_requires_recovery(pending, context.get('staged') or {})
+
+
 def clip_version(path, out):
     target = Path(path)
     if control.is_reparse_or_symlink(target):
@@ -372,10 +389,10 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
         return base_records, False, False
     number = pending.get('number')
     if not _valid_segment_number(number):
-        return base_records, False, not keep_pending
+        return base_records, False, False
     index = str(number - 1)
     staged, staged_bad = _read_staged_segment(out, pending, index)
-    if staged_bad:
+    if staged_bad or _staged_edit_requires_recovery(pending, staged):
         return base_records, False, False
     has_clip = (out / 'clips' / f'seg{number}.mp4').is_file()
     raw_rec = base_records.get(index)
@@ -979,6 +996,14 @@ def attempt_record(request, context, number):
 def task_unresolved(record):
     return bool(record.get('task') and not record.get('terminal_failed')
                 and not (record.get('file') and record.get('cny') is not None))
+
+
+def edit_retrievable(request, context):
+    pending, staged = attempt_record(request, context, request.get('segment'))
+    return bool(
+        pending and not (staged.get('submission_unknown') and not staged.get('task'))
+        and (task_unresolved(staged) or staged_clip_ready(pending, staged))
+    )
 
 
 def view(request, artifacts, editable, *, context=None, editable_numbers=None):
