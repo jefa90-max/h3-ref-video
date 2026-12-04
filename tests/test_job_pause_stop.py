@@ -13741,9 +13741,15 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             with patch.object(pd, "write_json", side_effect=fail_req_once):
                 with self.assertRaises(OSError):
                     pd.prepare_downgrade(storage, dry_run=False)
-            # Disk now has status='interrupted', operation='frame', but request.json still has _restore_operation='frame'.
-            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["status"], "interrupted")
+            # Atomic write-loop rollback restores j-retry.json back to status='paused' (no split-brain left behind).
+            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["status"], "paused")
             self.assertEqual(json.loads(req_path.read_text(encoding="utf-8")).get("_restore_operation"), "frame")
+
+            # Simulate a hard-crash split state on disk (status='interrupted', operation='frame', leftover _restore_operation='frame').
+            rec_path.write_text(json.dumps({
+                "id": "j-retry", "kind": "film", "status": "interrupted", "output_dir": str(out),
+                "demo": False, "operation": "frame", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
 
             # Run 2 (retry): must find the interrupted job, acquire lock, finish restoring request.json, and preserve status='interrupted'.
             count, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
@@ -15261,6 +15267,289 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
             self.assertEqual(ids2, [])
             self.assertEqual(json.loads(rec_a.read_text(encoding="utf-8"))["status"], "paused")
             self.assertEqual(json.loads(rec_b.read_text(encoding="utf-8"))["status"], "paused")
+
+
+class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
+    """Regressions for all 5 Pass 2 specialist + Red Team CRITICAL fixes."""
+
+    # Value: protects=scripts/prepare_downgrade.py fail-closed blocking when out_dir/inputs becomes unreadable/symlinked after Phase 1 scan; fails_when=preflight or write loop treats inputs_state=='unreadable' like 'missing' and skips POSIX worker.lock or mutates job record; why_new=prior tests only made inputs/ unreadable before Phase 1 scan, never between Phase 1 and Phase 2 preflight/write loop; seam=none; no_claim=Windows NTFS junction race (POSIX symlink test)
+    @unittest.skipIf(os.name == "nt", "POSIX symlink swap test")
+    def test_01_prepare_downgrade_blocks_inputs_symlink_swap_after_scan(self):
+        from unittest.mock import patch
+        from scripts import prepare_downgrade as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "job-swap"
+            (out / "inputs").mkdir(parents=True)
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            victim = root / "victim"
+            victim.mkdir()
+            rec = storage / "jobs" / "js1.json"
+            rec.write_text(json.dumps({
+                "id": "js1", "kind": "one", "demo": True, "status": "paused",
+                "output_dir": str(out), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+
+            real_probe = pd._probe_output_dir_state
+            calls = {"inputs": 0}
+
+            def _swap_inputs_on_preflight(path_obj):
+                if Path(path_obj) == out / "inputs":
+                    calls["inputs"] += 1
+                    if calls["inputs"] == 2:
+                        (out / "inputs").rename(root / "orig-inputs")
+                        os.symlink(victim, out / "inputs")
+                return real_probe(path_obj)
+
+            with patch.object(pd, "_probe_output_dir_state", side_effect=_swap_inputs_on_preflight):
+                cnt, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
+            self.assertTrue(blockers)
+            self.assertEqual((cnt, ids), (0, []))
+            self.assertEqual(json.loads(rec.read_text(encoding="utf-8"))["status"], "paused")
+
+    # Value: protects=scripts/prepare_downgrade.py safe backup reading with O_NOFOLLOW|O_NONBLOCK + S_ISREG + SAFE_JSON_MAX_BYTES before mutating files; fails_when=path.read_text or req_path.read_text follows a symlink swapped onto request.json after scan; why_new=no prior test swaps request.json to a symlink between Phase 1 scan and Phase 2 backup read; seam=none; no_claim=Windows reparse-point swap race (POSIX symlink test)
+    @unittest.skipIf(os.name == "nt", "POSIX symlink backup-read test")
+    def test_02_prepare_downgrade_backup_read_refuses_symlink_request_json(self):
+        from unittest.mock import patch
+        from scripts import prepare_downgrade as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "job-bak"
+            (out / "inputs").mkdir(parents=True)
+            film_doc = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            req_path = out / "inputs" / "request.json"
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            rec = storage / "jobs" / "jb1.json"
+            rec.write_text(json.dumps({
+                "id": "jb1", "kind": "film", "demo": True, "status": "paused",
+                "output_dir": str(out), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+            external = root / "external.txt"
+            external.write_text("EXTERNAL_SECRET_DATA", encoding="utf-8")
+
+            real_acq = pd._acquire_posix_worker_lock
+            acq_calls = {"n": 0}
+
+            def _swap_req_on_write_lock(d):
+                h = real_acq(d)
+                acq_calls["n"] += 1
+                if acq_calls["n"] == 2:
+                    req_path.unlink()
+                    os.symlink(external, req_path)
+                return h
+
+            with patch.object(pd, "_acquire_posix_worker_lock", side_effect=_swap_req_on_write_lock):
+                with self.assertRaises(OSError):
+                    pd.prepare_downgrade(storage, dry_run=False)
+            self.assertEqual(external.read_text(encoding="utf-8"), "EXTERNAL_SECRET_DATA")
+            self.assertEqual(json.loads(rec.read_text(encoding="utf-8"))["status"], "paused")
+
+    # Value: protects=scripts/prepare_downgrade.py preflight writability check when 0600 worker.lock already exists inside 0555 inputs/ and full rollback of prior jobs on write OSError plus clean main() error handling; fails_when=existing worker.lock lets preflight pass on read-only inputs/ leaving job_a mutated or main() crashes with uncaught PermissionError; why_new=test_05 had no pre-existing worker.lock in 0555 inputs/, missing the preflight bypass and write-loop rollback gap; seam=none; no_claim=kernel ENOSPC during rollback (POSIX chmod test)
+    @unittest.skipIf(os.name == "nt", "POSIX chmod 0555 existing worker.lock test")
+    def test_03_prepare_downgrade_readonly_inputs_with_existing_lock_leaves_zero_mutations(self):
+        from scripts import prepare_downgrade as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            film_doc = _sample_film(root, shots=1)
+
+            out_a = root / "jobs" / "job-a"
+            (out_a / "inputs").mkdir(parents=True)
+            (out_a / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec_a = storage / "jobs" / "01-a.json"
+            rec_a.write_text(json.dumps({
+                "id": "01-a", "kind": "one", "demo": True, "status": "paused",
+                "output_dir": str(out_a), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+
+            out_b = root / "jobs" / "job-b"
+            (out_b / "inputs").mkdir(parents=True)
+            (out_b / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out_b / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out_b / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_b / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": True, "frames": "shot", "operation": "pipeline",
+                "drain_only": True, "_restore_operation": "frame",
+                "output_dir": str(out_b), "film": film_doc, "lang": "en",
+            }), encoding="utf-8")
+            # Pre-existing 0600 worker.lock inside 0555 inputs/ directory.
+            lock_b = out_b / "inputs" / "worker.lock"
+            lock_b.write_text("", encoding="utf-8")
+            os.chmod(lock_b, 0o600)
+            rec_b = storage / "jobs" / "02-b.json"
+            rec_b.write_text(json.dumps({
+                "id": "02-b", "kind": "film", "demo": True, "status": "paused",
+                "output_dir": str(out_b), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+
+            os.chmod(out_b / "inputs", 0o555)
+            try:
+                cnt, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = pd.main(["--storage", str(storage)])
+            finally:
+                os.chmod(out_b / "inputs", 0o755)
+            self.assertEqual(rc, 1)
+            self.assertTrue(blockers)
+            self.assertEqual((cnt, ids), (0, []))
+            self.assertEqual(json.loads(rec_a.read_text(encoding="utf-8"))["status"], "paused")
+            self.assertEqual(json.loads(rec_b.read_text(encoding="utf-8"))["status"], "paused")
+            self.assertEqual(json.loads(rec_b.read_text(encoding="utf-8"))["operation"], "pipeline")
+
+    # Value: protects=workbench/jobs.py Jobs._snapshot and Jobs.resume agreement on storyboard submission_unknown when operation=='pipeline' with incomplete review or operation in ('rewrite_prompts','rewrite_segment','segment') with can_resume_frames=True; fails_when=snapshot reports can_resume_video=True or recovery_action='resume_frames'/'resume_pipeline' while resume() rejects with InputError('resume'); why_new=test_04 only tested operation=='frames' and 'assemble', missing pipeline-incomplete-review and rewrite_prompts with can_resume_frames; seam=none; no_claim=live external APIMart/RunningHub calls (offline unit test)
+    def test_04_pipeline_incomplete_review_and_rewrite_submission_unknown_snapshot_matches_resume(self):
+        from PIL import Image
+        from workbench.i18n import InputError
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            script = _sample_film(root, shots=2)
+
+            # Case 1: operation='pipeline', review.complete=False, s1-1 submission_unknown=True (no error), s1-2 ungenerated.
+            out1 = root / "jobs" / "pipe-unk-noerr"
+            (out1 / "inputs").mkdir(parents=True)
+            (out1 / "frames").mkdir(parents=True)
+            (out1 / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out1 / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"submission_unknown": True, "prompt": "p1"}},
+                "segs": {},
+            }), encoding="utf-8")
+            (out1 / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out1), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "p1.json").write_text(json.dumps({
+                "id": "p1", "kind": "film", "status": "paused", "output_dir": str(out1),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            # Case 2: operation='pipeline', review.complete=False, s1-1 submission_unknown=True + error, s1-2 done (can_resume_frames=False).
+            out2 = root / "jobs" / "pipe-unk-err"
+            (out2 / "inputs").mkdir(parents=True)
+            (out2 / "frames").mkdir(parents=True)
+            Image.new("RGB", (32, 32), "#224466").save(out2 / "frames" / "s1-2.png")
+            (out2 / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out2 / "state.json").write_text(json.dumps({
+                "frames": {
+                    "s1-1": {"submission_unknown": True, "error": "read timeout", "prompt": "p1"},
+                    "s1-2": {"file": str(out2 / "frames" / "s1-2.png"), "prompt": "p2", "cny": 0.1},
+                },
+                "segs": {},
+            }), encoding="utf-8")
+            (out2 / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "output_dir": str(out2), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "p2.json").write_text(json.dumps({
+                "id": "p2", "kind": "film", "status": "paused", "output_dir": str(out2),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            # Case 3: operation='rewrite_prompts', can_resume_frames=True, s1-1 submission_unknown=True.
+            out3 = root / "jobs" / "rw-unk"
+            (out3 / "inputs").mkdir(parents=True)
+            (out3 / "frames").mkdir(parents=True)
+            (out3 / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out3 / "state.json").write_text(json.dumps({
+                "frames": {"s1-1": {"submission_unknown": True, "prompt": "p1"}},
+                "segs": {},
+            }), encoding="utf-8")
+            (out3 / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "rewrite_prompts",
+                "output_dir": str(out3), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "p3.json").write_text(json.dumps({
+                "id": "p3", "kind": "film", "status": "paused", "output_dir": str(out3),
+                "demo": False, "operation": "rewrite_prompts", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner = Jobs(ROOT, storage)
+            self.addCleanup(runner.close)
+            for jid in ("p1", "p2", "p3"):
+                with self.subTest(job_id=jid):
+                    snap = runner.snapshot(jid, include_logs=False)
+                    self.assertFalse(snap["can_resume_video"], f"{jid} must report can_resume_video=False")
+                    self.assertEqual(snap["recovery_action"], "jump_blocker")
+                    self.assertEqual(snap["blocking_target"], {"kind": "frame", "key_or_number": "s1-1"})
+                    with self.assertRaises(InputError):
+                        runner.resume(jid, {"APIMART_API_KEY": "am-test-0001", "RUNNINGHUB_API_KEY": "rh-test-0001"})
+
+    # Value: protects=workbench/jobs.py Jobs.resume(intent='retrieve_only') preservation of _restore_operation='frame' and unsubmitted inputs/frame-edit.json draft across retrieve_only followed by normal resume; fails_when=retrieve_only skips _restore_operation promotion and strips _restore_operation from request.json so subsequent normal resume unlinks inputs/frame-edit.json; why_new=prior retrieve_only tests only started from operation=='frame', never from a settled job carrying _restore_operation=='frame' with operation=='frames'; seam=none; no_claim=live worker execution (launch mocked)
+    def test_05_retrieve_only_preserves_restore_operation_and_frame_edit_draft(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "draft-preserve"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            script = _sample_film(root, shots=2)
+            Image.new("RGB", (32, 32), "#224466").save(out / "frames" / "s1-1.png")
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            fe_path = out / "inputs" / "frame-edit.json"
+            fe_path.write_text(json.dumps({
+                "key": "s1-1", "prompt": "user edited prompt draft", "revision": "rev-draft",
+                "applied": False, "task": None,
+            }), encoding="utf-8")
+            (out / "state.json").write_text(json.dumps({
+                "frames": {
+                    "s1-1": {"file": str(out / "frames" / "s1-1.png"), "prompt": "p1", "cny": 0.1},
+                    "s1-2": {"task": "apimart-pending-2", "file": None, "error": None, "prompt": "p2"},
+                },
+                "segs": {},
+            }), encoding="utf-8")
+            req_path = out / "inputs" / "request.json"
+            req_path.write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frames",
+                "_restore_operation": "frame", "output_dir": str(out), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "dp1.json").write_text(json.dumps({
+                "id": "dp1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner = Jobs(ROOT, storage)
+            self.addCleanup(runner.close)
+            env = {"APIMART_API_KEY": "am-test-0001"}
+            with patch.object(runner, "launch"):
+                runner.resume("dp1", env, intent="retrieve_only")
+            saved_req = json.loads(req_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_req.get("_restore_operation"), "frame")
+            self.assertTrue(fe_path.exists())
+            # Simulate retrieve_only settling cleanly, then normal resume must preserve frame-edit.json and run op='frame'.
+            runner.records["dp1"]["status"] = "paused"
+            with patch.object(runner, "launch"):
+                runner.resume("dp1", env)
+            self.assertTrue(fe_path.exists(), "Subsequent normal resume must preserve unsubmitted frame-edit.json draft")
+            final_req = json.loads(req_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_req.get("operation"), "frame")
 
 
 if __name__ == "__main__":
