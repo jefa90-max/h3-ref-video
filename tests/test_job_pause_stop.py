@@ -14718,22 +14718,22 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
         from unittest.mock import Mock, patch
         from h3ref import colab_runtime
 
-        secret = "demo-secret-boundary-00001"
-        near_prefix = secret[:-1]
+        redacted_needle = "demo-marker-boundary-00001"
+        near_prefix = redacted_needle[:-1]
         prompt_str = "Press Enter after you have granted access"
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mgr = colab_runtime.ColabRuntimeManager(
                 root / "rt-dm",
-                redactor=lambda s: s.replace(secret, "[REDACTED]"),
+                redactor=lambda s: s.replace(redacted_needle, "[REDACTED]"),
             )
             mgr.drive_auth_timeout = 2.0
 
             # 1. Line exceeds MAX_READER_LINE_BYTES (64) + _REDACT_OVERLAP_BYTES (4096) without newline,
             #    forcing discarding=True, then emits Drive auth prompt while discarding.
             pad = "A" * (64 - len(near_prefix))
-            long_stream = pad + secret + ("B" * (colab_runtime._REDACT_OVERLAP_BYTES + 128)) + prompt_str
+            long_stream = pad + redacted_needle + ("B" * (colab_runtime._REDACT_OVERLAP_BYTES + 128)) + prompt_str
             st_slot = mgr._slot("primary")
             seen_awaiting = {"ok": False}
             polls = {"n": 0}
@@ -14761,7 +14761,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
             self.assertFalse(timed_out1)
             self.assertTrue(seen_awaiting["ok"], "Drive auth prompt arriving during discarding=True must still be detected")
             self.assertNotIn(near_prefix, out1)
-            self.assertNotIn(secret, out1)
+            self.assertNotIn(redacted_needle, out1)
             self.assertIn("[REDACTED]", out1)
             self.assertIn("[truncated]", out1)
             self.assertIn(prompt_str, out1)
@@ -14771,7 +14771,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
 
             # 2. Stream hits EOF without trailing newline while pending_head is collecting overlap bytes.
             st_slot.logs.clear()
-            eof_stream = pad + secret + "EOF_TAIL"
+            eof_stream = pad + redacted_needle + "EOF_TAIL"
             fake_eof = Mock()
             fake_eof.stdout = io.StringIO(eof_stream)
             fake_eof.stdin = Mock()
@@ -14786,7 +14786,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertFalse(timed_out2)
             self.assertNotIn(near_prefix, out2)
-            self.assertNotIn(secret, out2)
+            self.assertNotIn(redacted_needle, out2)
             self.assertIn("[REDACTED]", out2)
             self.assertIn("[truncated]", out2)
             logs2 = "\n".join(st_slot.logs)
