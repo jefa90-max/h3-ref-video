@@ -11938,8 +11938,13 @@ class ShipStep7FinalAuditGapsTest(unittest.TestCase):
             self.assertEqual(json.loads(normal_file.read_text(encoding="utf-8")), {"ok": True, "n": 1})
             self.assertEqual([p.name for p in target_dir.iterdir()], ["state.json"])
 
-            # 2. Failure during config.atomic_replace unlinks the unique sibling .tmp file and preserves original content.
-            with mock.patch.object(control.config, "atomic_replace", side_effect=OSError("EXDEV")):
+            # 2. Failure during atomic replace unlinks the unique sibling .tmp file and preserves original content.
+            replace_patch = (
+                mock.patch.object(control.os, "replace", side_effect=OSError("EXDEV"))
+                if control._supports_posix_dir_fd_ops()
+                else mock.patch.object(control.config, "atomic_replace", side_effect=OSError("EXDEV"))
+            )
+            with replace_patch:
                 with self.assertRaises(OSError):
                     control.atomic_write_text_safe(normal_file, '{"ok": false}')
             self.assertEqual(json.loads(normal_file.read_text(encoding="utf-8")), {"ok": True, "n": 1})
@@ -11966,21 +11971,36 @@ class ShipStep7FinalAuditGapsTest(unittest.TestCase):
                     control.atomic_write_text_safe(sym_parent / "child.txt", "nope")
                 self.assertEqual(list(real_dir.iterdir()), [])
 
-                # 5. TOCTOU: target swapped to symlink right before atomic_replace is caught and .tmp is unlinked.
+                # 5. TOCTOU: target swapped to symlink right before replace is caught and .tmp is unlinked.
                 toctou_target = target_dir / "toctou.txt"
-                real_is_reparse = control.is_reparse_or_symlink
-                calls = {"n": 0}
+                if control._supports_posix_dir_fd_ops():
+                    real_lstat = os.lstat
+                    lstat_calls = {"n": 0}
 
-                def _swap_before_replace(path_obj):
-                    if Path(path_obj) == toctou_target:
-                        calls["n"] += 1
-                        if calls["n"] == 2:
-                            os.symlink(outside, toctou_target)
-                    return real_is_reparse(path_obj)
+                    def _swap_before_replace_dirfd(path_obj, *args, **kwargs):
+                        if str(path_obj) == toctou_target.name and kwargs.get("dir_fd") is not None:
+                            lstat_calls["n"] += 1
+                            if lstat_calls["n"] == 2:
+                                os.symlink(outside, toctou_target)
+                        return real_lstat(path_obj, *args, **kwargs)
 
-                with mock.patch.object(control, "is_reparse_or_symlink", side_effect=_swap_before_replace):
-                    with self.assertRaises(OSError):
-                        control.atomic_write_text_safe(toctou_target, "NEW_DATA")
+                    with mock.patch.object(control.os, "lstat", side_effect=_swap_before_replace_dirfd):
+                        with self.assertRaises(OSError):
+                            control.atomic_write_text_safe(toctou_target, "NEW_DATA")
+                else:
+                    real_is_reparse = control.is_reparse_or_symlink
+                    calls = {"n": 0}
+
+                    def _swap_before_replace(path_obj):
+                        if Path(path_obj) == toctou_target:
+                            calls["n"] += 1
+                            if calls["n"] == 2:
+                                os.symlink(outside, toctou_target)
+                        return real_is_reparse(path_obj)
+
+                    with mock.patch.object(control, "is_reparse_or_symlink", side_effect=_swap_before_replace):
+                        with self.assertRaises(OSError):
+                            control.atomic_write_text_safe(toctou_target, "NEW_DATA")
                 self.assertEqual(outside.read_text(encoding="utf-8"), "KEEP_OUTSIDE")
                 self.assertFalse(any(p.name.endswith(".tmp") for p in target_dir.iterdir()))
 
@@ -14634,6 +14654,613 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
             self.assertEqual((cnt, sorted(ids), blk), (2, ["p0", "p1"], []))
             self.assertEqual(active["cur"], 0)
             self.assertLessEqual(active["peak"], 1)
+
+
+class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
+    """Step 7 coverage audit additions for uncovered edge branches in Pass 3 / Step 11 fixes."""
+
+    # Value: protects=h3ref/control.py unlink_control_file POSIX dir_fd S_ISLNK leaf guard and TOCTOU directory-inode pinning; fails_when=unlink_control_file unlinks a symlinked control.json leaf or follows a mid-call inputs/ symlink swap to delete victim/control.json; why_new=test_07 only covers write_control_file TOCTOU and earlier unlink_control_file tests only use symlinked inputs/ or ancestors, leaving the new POSIX dir_fd S_ISLNK leaf check and unlink dir_fd pinning untested; seam=none; no_claim=Windows reparse-point unlink semantics (POSIX dir_fd only)
+    @unittest.skipIf(os.name == "nt", "POSIX dir_fd symlink-leaf and TOCTOU unlink test")
+    def test_unlink_control_file_dirfd_refuses_symlink_leaf_and_pins_toctou_swap(self):
+        from unittest.mock import patch
+        from h3ref import control as h3_control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Regular control.json is unlinked cleanly; symlinked control.json leaf is left untouched along with target.
+            job_leaf = root / "job-leaf"
+            (job_leaf / "inputs").mkdir(parents=True)
+            reg_ctrl = job_leaf / "inputs" / "control.json"
+            reg_ctrl.write_text(json.dumps({"action": "pause"}), encoding="utf-8")
+            h3_control.unlink_control_file(job_leaf)
+            self.assertFalse(reg_ctrl.exists())
+
+            outside = root / "outside-keep.json"
+            outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
+            os.symlink(outside, reg_ctrl)
+            h3_control.unlink_control_file(job_leaf)
+            self.assertTrue(reg_ctrl.is_symlink(), "unlink_control_file must refuse symlinked control.json leaf")
+            self.assertEqual(json.loads(outside.read_text(encoding="utf-8")), {"keep": True})
+
+            # 2. TOCTOU swap of job_dir/inputs -> victim_dir between lstat and unlink leaves victim/control.json intact.
+            job_toctou = root / "job-unlink-toctou"
+            orig_inputs = job_toctou / "inputs"
+            orig_inputs.mkdir(parents=True)
+            (orig_inputs / "control.json").write_text(json.dumps({"action": "pause"}), encoding="utf-8")
+            moved_inputs = root / "orig-inputs-moved"
+            victim_dir = root / "victim"
+            victim_dir.mkdir()
+            victim_ctrl = victim_dir / "control.json"
+            victim_ctrl.write_text(json.dumps({"victim": True}), encoding="utf-8")
+
+            real_lstat = os.lstat
+            swapped = {"done": False}
+
+            def swap_inputs_on_lstat(path, *args, **kwargs):
+                res = real_lstat(path, *args, **kwargs)
+                if not swapped["done"] and str(path) == "control.json" and kwargs.get("dir_fd") is not None:
+                    swapped["done"] = True
+                    orig_inputs.rename(moved_inputs)
+                    os.symlink(victim_dir, orig_inputs)
+                return res
+
+            with patch.object(h3_control.os, "lstat", side_effect=swap_inputs_on_lstat):
+                h3_control.unlink_control_file(job_toctou)
+
+            self.assertTrue(swapped["done"])
+            self.assertTrue(victim_ctrl.is_file(), "Victim control.json must not be deleted on inputs/ symlink swap")
+            self.assertEqual(json.loads(victim_ctrl.read_text(encoding="utf-8")), {"victim": True})
+            self.assertFalse((moved_inputs / "control.json").exists(), "Original pinned directory control.json must be unlinked")
+
+    # Value: protects=h3ref/colab_runtime.py _run_drivemount_once overlap exhaustion into discarding=True, post-discard Drive prompt detection, and EOF redaction while pending_head is active; fails_when=a >64KiB+4KiB line fails to redact a straddling secret or swallows the Drive auth prompt while discarding, or EOF during overlap leaks/drops the truncated head; why_new=test_06 and prior drivemount tests send <4096 bytes of overlap ending with newline, leaving overlap_len>=_REDACT_OVERLAP_BYTES, discarding hit_prompt recovery, and EOF pending_head flush unexercised; seam=none; no_claim=real Google Colab CLI OAuth/Drive subprocesses (mocked subprocess.Popen with io.StringIO)
+    def test_drivemount_reader_overlap_discard_prompt_recovery_and_eof_redaction(self):
+        from unittest.mock import Mock, patch
+        from h3ref import colab_runtime
+
+        secret = "demo-secret-boundary-00001"
+        near_prefix = secret[:-1]
+        prompt_str = "Press Enter after you have granted access"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = colab_runtime.ColabRuntimeManager(
+                root / "rt-dm",
+                redactor=lambda s: s.replace(secret, "[REDACTED]"),
+            )
+            mgr.drive_auth_timeout = 2.0
+
+            # 1. Line exceeds MAX_READER_LINE_BYTES (64) + _REDACT_OVERLAP_BYTES (4096) without newline,
+            #    forcing discarding=True, then emits Drive auth prompt while discarding.
+            pad = "A" * (64 - len(near_prefix))
+            long_stream = pad + secret + ("B" * (colab_runtime._REDACT_OVERLAP_BYTES + 128)) + prompt_str
+            st_slot = mgr._slot("primary")
+            seen_awaiting = {"ok": False}
+            polls = {"n": 0}
+
+            def _fake_poll():
+                polls["n"] += 1
+                if st_slot.active_state == "awaiting_drive_auth":
+                    seen_awaiting["ok"] = True
+                    st_slot.drive_ack_event.set()
+                    return 0
+                return 0 if polls["n"] > 60 else None
+
+            fake_proc = Mock()
+            fake_proc.stdout = io.StringIO(long_stream)
+            fake_proc.stdin = Mock()
+            fake_proc.poll.side_effect = _fake_poll
+            fake_proc.wait.return_value = 0
+            fake_proc.returncode = 0
+
+            with patch.object(colab_runtime, "MAX_READER_LINE_BYTES", 64), \
+                 patch.object(colab_runtime.subprocess, "Popen", return_value=fake_proc):
+                rc1, out1, timed_out1 = mgr._run_drivemount_once("colab", "oauth", "s-disc", {"H3_LANG": "en"})
+
+            self.assertEqual(rc1, 0)
+            self.assertFalse(timed_out1)
+            self.assertTrue(seen_awaiting["ok"], "Drive auth prompt arriving during discarding=True must still be detected")
+            self.assertNotIn(near_prefix, out1)
+            self.assertNotIn(secret, out1)
+            self.assertIn("[REDACTED]", out1)
+            self.assertIn("[truncated]", out1)
+            self.assertIn(prompt_str, out1)
+            logs1 = "\n".join(st_slot.logs)
+            self.assertNotIn(near_prefix, logs1)
+            self.assertIn("[REDACTED]", logs1)
+
+            # 2. Stream hits EOF without trailing newline while pending_head is collecting overlap bytes.
+            st_slot.logs.clear()
+            eof_stream = pad + secret + "EOF_TAIL"
+            fake_eof = Mock()
+            fake_eof.stdout = io.StringIO(eof_stream)
+            fake_eof.stdin = Mock()
+            fake_eof.poll.return_value = 0
+            fake_eof.wait.return_value = 0
+            fake_eof.returncode = 0
+
+            with patch.object(colab_runtime, "MAX_READER_LINE_BYTES", 64), \
+                 patch.object(colab_runtime.subprocess, "Popen", return_value=fake_eof):
+                rc2, out2, timed_out2 = mgr._run_drivemount_once("colab", "oauth", "s-eof", {"H3_LANG": "en"})
+
+            self.assertEqual(rc2, 0)
+            self.assertFalse(timed_out2)
+            self.assertNotIn(near_prefix, out2)
+            self.assertNotIn(secret, out2)
+            self.assertIn("[REDACTED]", out2)
+            self.assertIn("[truncated]", out2)
+            logs2 = "\n".join(st_slot.logs)
+            self.assertNotIn(near_prefix, logs2)
+            self.assertIn("[REDACTED]", logs2)
+
+    # Value: protects=workbench/storyboard.py regenerate non-finite/overflow cny accumulation and strict demo-frames.json corruption/budget guards plus workbench/demo.py strict demo-frames.json guard; fails_when=regenerate writes NaN/Infinity into state.json or regenerate/demo.run silently overwrites corrupt demo-frames.json or exceeds SAFE_JSON_MAX_BYTES; why_new=test_08 only calls frame_records(strict=True) directly and test_10 only exercises frames.poll/GET snapshot, never storyboard.regenerate or demo.run; seam=none; no_claim=live APIMart generation (mocked frames.draw)
+    def test_storyboard_regenerate_sanitizes_non_finite_cny_and_enforces_strict_demo_frames_budget(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from h3ref import control as h3_control
+        from workbench.i18n import InputError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _sample_film(root, shots=1)
+
+            def _reject_non_finite(tok):
+                raise ValueError(f"Non-standard JSON token emitted: {tok}")
+
+            # 1. Live regenerate: overflow (1e308 + 1e308 -> inf -> 0.0) and NaN previous cny (NaN + 0.25 -> 0.25).
+            for case_name, prev_cny, draw_cny, expected_cny in (
+                ("overflow", 1e308, 1e308, 0.0),
+                ("nan_prev", "NaN", 0.25, 0.25),
+            ):
+                with self.subTest(cny_case=case_name):
+                    out = root / f"live-{case_name}"
+                    (out / "inputs").mkdir(parents=True)
+                    (out / "frames").mkdir(parents=True)
+                    (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+                    (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
+                    (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+                    pending = {
+                        "key": "s1-1", "prompt": "clean frame prompt", "revision": f"rev-{case_name}",
+                        "previous": {"cny": prev_cny}, "task": None, "applied": False,
+                    }
+                    (out / "inputs" / "frame-edit.json").write_text(json.dumps(pending), encoding="utf-8")
+                    req = {
+                        "kind": "film", "demo": False, "frames": "shot", "operation": "frame",
+                        "output_dir": str(out), "lang": "en", "film": script,
+                    }
+
+                    def _fake_draw(_p, _refs, _aspect, target_path, **_kw):
+                        Image.new("RGB", (32, 32), "#335577").save(target_path)
+                        return draw_cny
+
+                    with patch.object(frames, "draw", side_effect=_fake_draw):
+                        storyboard.regenerate(req)
+
+                    raw_state = (out / "state.json").read_text(encoding="utf-8")
+                    parsed_state = json.loads(raw_state, parse_constant=_reject_non_finite)
+                    self.assertEqual(parsed_state["frames"]["s1-1"]["cny"], expected_cny)
+
+            # 2. Demo regenerate & demo.run refuse corrupt inputs/demo-frames.json without overwriting it.
+            out_corrupt = root / "demo-corrupt-regen"
+            (out_corrupt / "inputs").mkdir(parents=True)
+            (out_corrupt / "frames").mkdir(parents=True)
+            (out_corrupt / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_corrupt / "inputs" / "demo-film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_corrupt / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
+            corrupt_path = out_corrupt / "inputs" / "demo-frames.json"
+            corrupt_path.write_text("{corrupt-demo-json", encoding="utf-8")
+            (out_corrupt / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "prompt": "demo prompt", "revision": "rev-corrupt",
+                "previous": {"cny": 0}, "task": None, "applied": False,
+            }), encoding="utf-8")
+            demo_req = {
+                "kind": "film", "demo": True, "frames": "shot", "operation": "frame",
+                "output_dir": str(out_corrupt), "lang": "en", "film": script,
+            }
+            with self.assertRaises(OSError):
+                storyboard.regenerate(demo_req)
+            self.assertEqual(corrupt_path.read_text(encoding="utf-8"), "{corrupt-demo-json")
+
+            with self.assertRaises(OSError):
+                demo.run({**demo_req, "operation": "frames"})
+            self.assertEqual(corrupt_path.read_text(encoding="utf-8"), "{corrupt-demo-json")
+
+            # 3. Demo regenerate rejects oversized demo_payload before overwriting existing valid demo-frames.json.
+            #    Keep demo-film.json, frame-edit.json, and existing demo-frames.json each under SAFE_JSON_MAX_BYTES (1024),
+            #    while the merged demo_payload (s1-1 + existing s1-2) exceeds 1024 bytes.
+            valid_demo_text = json.dumps({"frames": {"s1-2": {"prompt": "Y" * 700, "cny": 0}}})
+            corrupt_path.write_text(valid_demo_text, encoding="utf-8")
+            (out_corrupt / "inputs" / "frame-edit.json").write_text(json.dumps({
+                "key": "s1-1", "prompt": "X" * 400, "revision": "rev-over",
+                "previous": {"cny": 0}, "task": None, "applied": False,
+            }), encoding="utf-8")
+            with patch.object(h3_control, "SAFE_JSON_MAX_BYTES", 1024):
+                with self.assertRaises(InputError) as cap_err:
+                    storyboard.regenerate(demo_req)
+            self.assertEqual(cap_err.exception.values.get("field"), "prompt")
+            self.assertEqual(corrupt_path.read_text(encoding="utf-8"), valid_demo_text)
+
+    # Value: protects=workbench/jobs.py Jobs.restart review.json rollback (both unlink-newly-created and restore-prior-text) plus prior_record restoration when request.json write fails; fails_when=a failed request.json write leaves behind a newly created or modified review.json or fails to restore prior_record on disk; why_new=test_03 fails both request.json and rollback save without mutating review.json, and test_restart_save_failure fails before review.json is written, leaving Jobs.restart lines 3635-3646 unexercised; seam=none; no_claim=filesystem power-loss atomicity across independent files
+    def test_restart_rolls_back_review_json_and_record_when_request_write_fails(self):
+        from unittest.mock import patch
+        from workbench import jobs as jobs_mod
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            film_doc = _sample_film(root, shots=1)
+
+            # Case A: No pre-existing review.json -> request.json write fails -> new review.json is unlinked and prior_record restored.
+            storage_a = root / "wb-a"
+            (storage_a / "jobs").mkdir(parents=True)
+            out_a = root / "jobs" / "rev-new"
+            (out_a / "inputs").mkdir(parents=True)
+            (out_a / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out_a / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            orig_req_a = {
+                "kind": "film", "demo": True, "frames": "shot", "operation": "frames",
+                "output_dir": str(out_a), "film": film_doc, "lang": "en",
+            }
+            (out_a / "inputs" / "request.json").write_text(json.dumps(orig_req_a), encoding="utf-8")
+            rec_a_path = storage_a / "jobs" / "ra1.json"
+            rec_a_path.write_text(json.dumps({
+                "id": "ra1", "kind": "film", "status": "paused", "output_dir": str(out_a),
+                "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner_a = Jobs(ROOT, storage_a)
+            self.addCleanup(runner_a.close)
+            real_wj = jobs_mod.write_json
+            wrote_review = {"seen": False}
+
+            def _fail_req_only(path, value):
+                if Path(path).name == "review.json":
+                    wrote_review["seen"] = True
+                if Path(path).name == "request.json":
+                    raise OSError("ENOSPC on request.json")
+                return real_wj(path, value)
+
+            with patch.object(jobs_mod, "write_json", side_effect=_fail_req_only), \
+                 patch.object(runner_a, "launch"):
+                with self.assertRaises(OSError):
+                    runner_a.restart(runner_a.find("ra1"), {**orig_req_a, "operation": "pipeline"}, {})
+
+            self.assertTrue(wrote_review["seen"])
+            self.assertFalse((out_a / "inputs" / "review.json").exists(), "Newly created review.json must be unlinked on rollback")
+            disk_a = json.loads(rec_a_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_a["status"], "paused")
+            self.assertEqual(disk_a["operation"], "frames")
+            self.assertNotIn("restart_prev_operation", disk_a)
+            self.assertFalse(runner_a.snapshot("ra1", include_logs=False).get("state_unreadable"))
+
+            # Case B: Pre-existing review.json with custom formatting -> request.json write fails -> exact prior text restored.
+            storage_b = root / "wb-b"
+            (storage_b / "jobs").mkdir(parents=True)
+            out_b = root / "jobs" / "rev-existing"
+            (out_b / "inputs").mkdir(parents=True)
+            (out_b / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
+            (out_b / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            prior_rev_raw = '{"dirty_segments":[1],"confirmed_version":"prior-v1","custom_marker":"keep"}\n'
+            rev_b_path = out_b / "inputs" / "review.json"
+            rev_b_path.write_text(prior_rev_raw, encoding="utf-8")
+            orig_req_b = {
+                "kind": "film", "demo": True, "frames": "shot", "operation": "frames",
+                "output_dir": str(out_b), "film": film_doc, "lang": "en",
+            }
+            (out_b / "inputs" / "request.json").write_text(json.dumps(orig_req_b), encoding="utf-8")
+            rec_b_path = storage_b / "jobs" / "rb1.json"
+            rec_b_path.write_text(json.dumps({
+                "id": "rb1", "kind": "film", "status": "succeeded", "output_dir": str(out_b),
+                "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner_b = Jobs(ROOT, storage_b)
+            self.addCleanup(runner_b.close)
+            with patch.object(jobs_mod, "write_json", side_effect=_fail_req_only), \
+                 patch.object(runner_b, "launch"):
+                with self.assertRaises(OSError):
+                    runner_b.restart(runner_b.find("rb1"), {**orig_req_b, "operation": "pipeline"}, {})
+
+            self.assertEqual(rev_b_path.read_text(encoding="utf-8"), prior_rev_raw)
+            disk_b = json.loads(rec_b_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_b["status"], "succeeded")
+            self.assertEqual(disk_b["operation"], "frames")
+            self.assertNotIn("restart_prev_operation", disk_b)
+            self.assertFalse(runner_b.snapshot("rb1", include_logs=False).get("state_unreadable"))
+
+
+class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
+    """Regressions for all 5 Pass 1 specialist + Red Team CRITICAL fixes."""
+
+    # Value: protects=workbench/jobs.py Jobs._snapshot and Jobs.resume against stale _restore_operation='frame' when inputs/frame-edit.json already has applied=True; fails_when=_snapshot flips operation to 'frame' or reports can_resume_video=True on a blocked pipeline job, or resume() silently runs storyboard.regenerate() as an exit-0 no-op; why_new=test_02 only covered prepare_downgrade and _restore_drain_operation_if_needed, leaving _snapshot and resume untested with applied=True frame-edit.json; seam=none; no_claim=live external video provider calls (offline unit test)
+    def test_01_snapshot_and_resume_ignore_stale_restore_operation_when_frame_edit_applied(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from workbench.i18n import InputError
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "stale-restore"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            script = _sample_film(root, shots=1)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            Image.new("RGB", (32, 32), "#224466").save(out / "frames" / "s1-1.png")
+            (out / "inputs" / "frame-edit.json").write_text(
+                json.dumps({"key": "s1-1", "prompt": "p", "revision": "r1", "applied": True}),
+                encoding="utf-8",
+            )
+            (out / "state.json").write_text(
+                json.dumps({
+                    "frames": {"s1-1": {"file": str(out / "frames" / "s1-1.png"), "prompt": "p", "cny": 0.1}},
+                    "segs": {"0": {"submission_unknown": True, "provider": "runninghub"}},
+                }),
+                encoding="utf-8",
+            )
+            req = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
+                "_restore_operation": "frame", "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (out / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8"
+            )
+            (storage / "jobs" / "sr1.json").write_text(json.dumps({
+                "id": "sr1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner = Jobs(ROOT, storage)
+            self.addCleanup(runner.close)
+            init_snap = runner.snapshot("sr1", include_logs=False)
+            (out / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": init_snap["review"]["version"], "dirty_segments": []}),
+                encoding="utf-8",
+            )
+            snap = runner.snapshot("sr1", include_logs=False)
+            self.assertTrue(snap["review"]["complete"])
+            self.assertFalse(snap["can_resume_video"], "Applied frame-edit.json must not override blocked pipeline can_resume_video")
+            with patch.object(runner, "launch") as launch_mock:
+                with self.assertRaises(InputError):
+                    runner.resume("sr1", {"APIMART_API_KEY": "am-test-0001", "RUNNINGHUB_API_KEY": "rh-test-0001"})
+            launch_mock.assert_not_called()
+
+            # Corrupt frame-edit.json alongside _restore_operation='frame' must also fail closed.
+            (out / "inputs" / "frame-edit.json").write_text("{corrupt-json", encoding="utf-8")
+            snap_bad = runner.snapshot("sr1", include_logs=False)
+            self.assertTrue(snap_bad["state_unreadable"])
+            with self.assertRaises(InputError):
+                runner.resume("sr1", {"APIMART_API_KEY": "am-test-0001", "RUNNINGHUB_API_KEY": "rh-test-0001"})
+
+    # Value: protects=h3ref/control.py atomic_write_text_safe against symlinked ancestor directories and mid-call POSIX parent symlink swap TOCTOU; fails_when=writing through a symlinked ancestor overwrites victim/inputs/<file> or swapping parent dir during os.open overwrites victim/<file>; why_new=prior atomic_write_text_safe tests only checked immediate symlink parent/leaf, never multi-level symlink ancestors or dir_fd parent swap TOCTOU; seam=none; no_claim=Windows kernel directory-rename races (POSIX dir_fd only)
+    @unittest.skipIf(os.name == "nt", "POSIX ancestor symlink and dir_fd TOCTOU test")
+    def test_02_atomic_write_text_safe_blocks_ancestor_symlink_and_parent_swap_toctou(self):
+        from unittest.mock import patch
+        from h3ref import control as h3_control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Symlinked ancestor directory (symlink_job -> victim_root where victim_root/inputs is a real subdir).
+            victim_root = root / "victim-root"
+            (victim_root / "inputs").mkdir(parents=True)
+            victim_review = victim_root / "inputs" / "review.json"
+            victim_review.write_text('{"victim": true}', encoding="utf-8")
+            symlink_job = root / "symlink-job"
+            os.symlink(victim_root, symlink_job)
+            with self.assertRaises(OSError):
+                h3_control.atomic_write_text_safe(symlink_job / "inputs" / "review.json", '{"pwned": true}')
+            self.assertEqual(victim_review.read_text(encoding="utf-8"), '{"victim": true}')
+
+            # 2. TOCTOU swap of job_dir/inputs -> victim_dir right when the temp file is opened.
+            job_dir = root / "job-toctou"
+            orig_inputs = job_dir / "inputs"
+            orig_inputs.mkdir(parents=True)
+            moved_inputs = root / "moved-inputs"
+            victim_dir = root / "victim-dir"
+            victim_dir.mkdir()
+            victim_req = victim_dir / "request.json"
+            victim_req.write_text('{"victim": true}', encoding="utf-8")
+
+            real_open = os.open
+            swapped = {"done": False}
+
+            def _swap_on_tmp_open(path, *args, **kwargs):
+                if not swapped["done"] and ".request.json." in str(path) and str(path).endswith(".tmp"):
+                    swapped["done"] = True
+                    orig_inputs.rename(moved_inputs)
+                    os.symlink(victim_dir, orig_inputs)
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(h3_control.os, "open", side_effect=_swap_on_tmp_open):
+                h3_control.atomic_write_text_safe(orig_inputs / "request.json", '{"safe": true}')
+
+            self.assertTrue(swapped["done"])
+            self.assertEqual(victim_req.read_text(encoding="utf-8"), '{"victim": true}')
+            self.assertEqual((moved_inputs / "request.json").read_text(encoding="utf-8"), '{"safe": true}')
+
+    # Value: protects=h3ref/control.py open_safe_posix_worker_lock POSIX dir_fd pinning of inputs/ against mid-call symlink swap TOCTOU; fails_when=swapping job_dir/inputs -> victim_dir between validation and os.open creates or probes victim/worker.lock outside job_dir; why_new=prior worker lock tests only check static symlinks before call, leaving path-string os.open TOCTOU uncovered; seam=none; no_claim=Windows locking semantics (POSIX only)
+    @unittest.skipIf(os.name == "nt", "POSIX dir_fd worker.lock TOCTOU test")
+    def test_03_open_safe_posix_worker_lock_pins_inputs_dirfd_against_toctou_swap(self):
+        from unittest.mock import patch
+        from h3ref import control as h3_control
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_dir = root / "job-lock-toctou"
+            orig_inputs = job_dir / "inputs"
+            orig_inputs.mkdir(parents=True)
+            moved_inputs = root / "moved-lock-inputs"
+            victim_dir = root / "victim-lock-dir"
+            victim_dir.mkdir()
+
+            real_open = os.open
+            swapped = {"done": False}
+
+            def _swap_on_lock_open(path, *args, **kwargs):
+                if not swapped["done"] and str(path).endswith("worker.lock"):
+                    swapped["done"] = True
+                    orig_inputs.rename(moved_inputs)
+                    os.symlink(victim_dir, orig_inputs)
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(h3_control.os, "open", side_effect=_swap_on_lock_open):
+                fd = h3_control.open_safe_posix_worker_lock(job_dir, create=True)
+                os.close(fd)
+
+            self.assertTrue(swapped["done"])
+            self.assertFalse((victim_dir / "worker.lock").exists(), "Victim directory must never receive worker.lock")
+            self.assertTrue((moved_inputs / "worker.lock").exists(), "Original pinned inputs/ directory must receive worker.lock")
+
+    # Value: protects=workbench/jobs.py Jobs._snapshot and Jobs.resume blocking when operation=='frames' has an errored submission_unknown frame and no remaining frames, plus assemble and empty-active_frame submission_unknown guards; fails_when=can_resume_video falls through to else and returns True, recovery_action returns resume_pipeline instead of jump_blocker, or resume() launches a no-op worker; why_new=no existing test covers a paused/stopped operation=='frames' job whose only missing frame has both submission_unknown=True and error set; seam=none; no_claim=live APIMart frame submission (offline unit test)
+    def test_04_paused_frames_and_assemble_submission_unknown_block_resume(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from workbench.i18n import InputError
+        from workbench.jobs import Jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out = root / "jobs" / "frames-unk"
+            (out / "inputs").mkdir(parents=True)
+            (out / "frames").mkdir(parents=True)
+            script = _sample_film(root, shots=2)
+            (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            Image.new("RGB", (32, 32), "#224466").save(out / "frames" / "s1-1.png")
+            (out / "state.json").write_text(
+                json.dumps({
+                    "frames": {
+                        "s1-1": {"file": str(out / "frames" / "s1-1.png"), "prompt": "p1", "cny": 0.1},
+                        "s1-2": {"submission_unknown": True, "error": "RuntimeError: read timed out", "prompt": "p2"},
+                    },
+                    "segs": {},
+                }),
+                encoding="utf-8",
+            )
+            req = {
+                "kind": "film", "demo": False, "frames": "shot", "operation": "frames",
+                "output_dir": str(out), "film": script, "lang": "en",
+            }
+            (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
+            (storage / "jobs" / "fu1.json").write_text(json.dumps({
+                "id": "fu1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+
+            runner = Jobs(ROOT, storage)
+            self.addCleanup(runner.close)
+            snap = runner.snapshot("fu1", include_logs=False)
+            self.assertFalse(snap["can_resume_frames"])
+            self.assertFalse(snap["can_resume_video"])
+            self.assertEqual(snap["recovery_action"], "jump_blocker")
+            self.assertEqual(snap["blocking_target"], {"kind": "frame", "key_or_number": "s1-2"})
+            with patch.object(runner, "launch") as launch_mock:
+                with self.assertRaises(InputError):
+                    runner.resume("fu1", {"APIMART_API_KEY": "am-test-0001"})
+            launch_mock.assert_not_called()
+
+            # Also verify operation=='assemble' with a submission_unknown segment blocks resume.
+            out_asm = root / "jobs" / "asm-unk"
+            (out_asm / "inputs").mkdir(parents=True)
+            (out_asm / "frames").mkdir(parents=True)
+            Image.new("RGB", (32, 32), "#224466").save(out_asm / "frames" / "s1-1.png")
+            Image.new("RGB", (32, 32), "#224466").save(out_asm / "frames" / "s1-2.png")
+            (out_asm / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
+            (out_asm / "inputs" / "review.json").write_text(json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8")
+            (out_asm / "state.json").write_text(
+                json.dumps({
+                    "frames": {
+                        "s1-1": {"file": str(out_asm / "frames" / "s1-1.png"), "prompt": "p1", "cny": 0.1},
+                        "s1-2": {"file": str(out_asm / "frames" / "s1-2.png"), "prompt": "p2", "cny": 0.1},
+                    },
+                    "segs": {"0": {"submission_unknown": True, "provider": "runninghub"}},
+                }),
+                encoding="utf-8",
+            )
+            (out_asm / "inputs" / "request.json").write_text(json.dumps({
+                "kind": "film", "demo": False, "frames": "shot", "operation": "assemble",
+                "output_dir": str(out_asm), "film": script, "lang": "en",
+            }), encoding="utf-8")
+            (storage / "jobs" / "au1.json").write_text(json.dumps({
+                "id": "au1", "kind": "film", "status": "paused", "output_dir": str(out_asm),
+                "demo": False, "operation": "assemble", "state_seeded": True, "lang": "en",
+            }), encoding="utf-8")
+            runner_asm = Jobs(ROOT, storage)
+            self.addCleanup(runner_asm.close)
+            init_asm = runner_asm.snapshot("au1", include_logs=False)
+            (out_asm / "inputs" / "review.json").write_text(
+                json.dumps({"confirmed_version": init_asm["review"]["version"], "dirty_segments": []}),
+                encoding="utf-8",
+            )
+            snap_asm = runner_asm.snapshot("au1", include_logs=False)
+            self.assertFalse(snap_asm["can_resume_video"])
+            with self.assertRaises(InputError):
+                runner_asm.resume("au1", {"APIMART_API_KEY": "am-test-0001", "RUNNINGHUB_API_KEY": "rh-test-0001"})
+
+    # Value: protects=scripts/prepare_downgrade.py all-or-nothing atomicity (zero files mutated on read-only inputs/ or mid-loop lock contention while keeping O(1) peak worker.lock handles); fails_when=job_a is converted on disk before job_b fails lock acquisition and main() reports refusal without rollback; why_new=test_12 only checked O(1) FD peak on writable jobs and never tested lock failure on the second candidate; seam=none; no_claim=filesystem power loss mid-rollback (POSIX chmod/mock lock test)
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock permission and mid-loop lock atomicity test")
+    def test_05_prepare_downgrade_modifies_zero_files_when_second_job_lock_fails(self):
+        from unittest.mock import patch
+        from scripts import prepare_downgrade as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "wb"
+            (storage / "jobs").mkdir(parents=True)
+            out_a = root / "jobs" / "job-a"
+            out_b = root / "jobs" / "job-b"
+            (out_a / "inputs").mkdir(parents=True)
+            (out_b / "inputs").mkdir(parents=True)
+            (out_a / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_b / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            rec_a = storage / "jobs" / "01-job-a.json"
+            rec_b = storage / "jobs" / "02-job-b.json"
+            rec_a.write_text(json.dumps({
+                "id": "01-job-a", "kind": "one", "demo": True, "status": "paused",
+                "output_dir": str(out_a), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+            rec_b.write_text(json.dumps({
+                "id": "02-job-b", "kind": "one", "demo": True, "status": "paused",
+                "output_dir": str(out_b), "operation": "pipeline", "lang": "en",
+                "has_unsettled_tasks": False, "state_unreadable": False,
+            }), encoding="utf-8")
+
+            # Case 1: Second job has read-only inputs/ without worker.lock -> zero files modified.
+            os.chmod(out_b / "inputs", 0o555)
+            try:
+                count, ids, blockers = pd.prepare_downgrade(storage, dry_run=False)
+            finally:
+                os.chmod(out_b / "inputs", 0o755)
+            self.assertTrue(blockers)
+            self.assertEqual(count, 0)
+            self.assertEqual(ids, [])
+            self.assertEqual(json.loads(rec_a.read_text(encoding="utf-8"))["status"], "paused")
+            self.assertEqual(json.loads(rec_b.read_text(encoding="utf-8"))["status"], "paused")
+
+            # Case 2: Concurrent worker takes lock on second job mid-write-loop -> earlier job_a rolled back cleanly.
+            real_acq = pd._acquire_posix_worker_lock
+            calls_b = {"n": 0}
+
+            def _fail_second_lock_of_b(d):
+                if Path(d).resolve() == out_b.resolve():
+                    calls_b["n"] += 1
+                    if calls_b["n"] >= 2:
+                        raise BlockingIOError("locked mid-loop")
+                return real_acq(d)
+
+            with patch.object(pd, "_acquire_posix_worker_lock", side_effect=_fail_second_lock_of_b):
+                count2, ids2, blockers2 = pd.prepare_downgrade(storage, dry_run=False)
+            self.assertTrue(blockers2)
+            self.assertEqual(count2, 0)
+            self.assertEqual(ids2, [])
+            self.assertEqual(json.loads(rec_a.read_text(encoding="utf-8"))["status"], "paused")
+            self.assertEqual(json.loads(rec_b.read_text(encoding="utf-8"))["status"], "paused")
 
 
 if __name__ == "__main__":
