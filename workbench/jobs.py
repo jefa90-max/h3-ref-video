@@ -2482,16 +2482,7 @@ class Jobs:
             )
             if result['can_resume_pipeline']:
                 result['segment_number'] = None
-            if (
-                not result["can_resume_pipeline"]
-                and (
-                    result["can_resume_frames"]
-                    or saved.get("operation") == "frames"
-                    or (saved.get("operation") == "pipeline" and not result["review"]["complete"])
-                )
-            ):
-                result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
-            elif saved.get("operation") in ("frame", "assemble", "rewrite_segment", "rewrite_prompts") and not result["can_resume_pipeline"]:
+            if saved.get("operation") in ("frames", "frame", "assemble", "rewrite_segment", "rewrite_prompts") and not result["can_resume_pipeline"]:
                 if saved.get("operation") in ("rewrite_segment", "rewrite_prompts"):
                     raw_prompt_rw = context.get("prompt_rewrite") or {}
                     if saved.get("operation") == "rewrite_segment" and raw_prompt_rw and not raw_prompt_rw.get("applied"):
@@ -2499,6 +2490,8 @@ class Jobs:
                     else:
                         rw_targets = result["segments"]
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in rw_targets)
+                elif saved.get("operation") == "frames":
+                    result["can_resume_video"] = not any(frame.get("submission_unknown") for frame in result["storyboard"])
                 elif saved.get("operation") == "assemble":
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in result["segments"])
                 else:
@@ -2540,6 +2533,16 @@ class Jobs:
                         and has_inflight
                     )
                 )
+            if (
+                not result["can_resume_pipeline"]
+                and (
+                    result["can_resume_frames"]
+                    or saved.get("operation") == "frames"
+                    or (saved.get("operation") == "pipeline" and not result["review"]["complete"])
+                )
+                and any(frame.get("submission_unknown") for frame in result["storyboard"])
+            ):
+                result["can_resume_video"] = False
             if result["can_continue"] and record["status"] != "succeeded":
                 has_locked_frame_edit = bool(
                     active_frame
