@@ -1743,13 +1743,13 @@ class Jobs:
             def _remember_cursor(cursor: int) -> None:
                 if cursor <= 0:
                     return
-                key = (identifier, st.st_ino, cursor)
+                cursor_slot = (identifier, st.st_ino, cursor)
                 anchor = self._compute_log_cursor_anchor(fd, cursor)
                 with self.lock:
                     if self.closing or identifier not in self.records:
                         return
-                    self._log_cursor_anchors[key] = anchor
-                    self._log_cursor_anchors.move_to_end(key)
+                    self._log_cursor_anchors[cursor_slot] = anchor
+                    self._log_cursor_anchors.move_to_end(cursor_slot)
                     if len(self._log_cursor_anchors) > 256:
                         self._log_cursor_anchors.popitem(last=False)
 
