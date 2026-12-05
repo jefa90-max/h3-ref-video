@@ -14,11 +14,8 @@ from contextlib import contextmanager
 from unittest import mock
 
 from h3ref import colab_runtime, comfy, control, film, frames, rh
-try:
-    from tests.test_job_pause_stop import _sample_film
-except ImportError:
-    from test_job_pause_stop import _sample_film
-from workbench import inputs, jobs, segments, storyboard
+from tests.test_job_pause_stop import _sample_film
+from workbench import demo, inputs, jobs, segments, storyboard
 from workbench.server import create_app
 
 
@@ -51,7 +48,7 @@ class BackendFinalReview(unittest.TestCase):
             request.update(film=self.script, frames=frame_mode)
             self.write_json("inputs/film.json", self.script)
         else:
-            request.update(prompt="Walk.", seconds=6, aspect="9:16")
+            request.update(prompt="Walk.", seconds=6, aspect="9:16", images=[])
         self.write_json("inputs/request.json", request)
         record = dict(id="job", created_at="2026-12-04T00:00:00+00:00", operation_id="operation",
                       status=status, error=None, **{k: request[k] for k in ("kind", "operation", "output_dir", "lang", "demo")})
@@ -93,7 +90,7 @@ with film.hold_posix_worker_lock(Path(sys.argv[1])):
                     cli.kill()
                     cli.wait(timeout=5)
 
-    def start_leaderless_group(self, *, hold_workbench_lock):
+    def start_leaderless_group(self, *, hold_workbench_lock, operation_id="operation"):
         script = """
 import fcntl, os, subprocess, sys
 from pathlib import Path
@@ -105,13 +102,13 @@ if with_lock:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     pid = os.getpid()
     control.write_posix_worker_lock_meta(fd, {
-        "source": "workbench", "operation_id": "operation", "pid": pid, "pgid": pid,
+        "source": "workbench", "operation_id": sys.argv[3], "pid": pid, "pgid": pid,
     })
 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                  pass_fds=(fd,) if with_lock else ())
 """
         leader = subprocess.Popen(
-            [sys.executable, "-c", script, str(self.out), str(hold_workbench_lock)],
+            [sys.executable, "-c", script, str(self.out), str(hold_workbench_lock), operation_id],
             start_new_session=True,
         )
 
@@ -140,6 +137,322 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.staged_segment({"submission_unknown": True, "task": "recovered", "terminal_failed": True, "cny": 0})
         self.assertFalse(segments.pending_edit_locked(request, segments.read_context(request)))
         segments.require_committed_publication(request)
+
+    def test_stdout_reader_start_failure_settles_and_closes_pipe(self):
+        request, record = self.register_job(kind="one", status="queued")
+        stdout = io.StringIO()
+        child = mock.Mock(pid=3456, stdout=stdout)
+        real_start = threading.Thread.start
+
+        def start_thread(thread):
+            if thread.name.endswith(" (_drain_stdout)"):
+                raise RuntimeError("reader unavailable")
+            return real_start(thread)
+
+        with mock.patch.object(jobs.subprocess, "Popen", return_value=child), \
+             mock.patch.object(jobs, "stop_child"), \
+             mock.patch.object(jobs, "stop_posix_descendants_on_exit"), \
+             mock.patch.object(threading.Thread, "start", start_thread):
+            self.runner.run(record, request, {})
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("reader unavailable", record["error"])
+        self.assertTrue(stdout.closed)
+        self.assertNotIn("job", self.runner.children)
+        self.assertNotIn("job", self.runner._run_states)
+        self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+
+    def test_bounded_text_ignores_empty_redactions(self):
+        path = self.out / "report.md"
+        path.write_bytes(b"example word")
+        self.assertEqual(control.safe_read_text_bounded(path, redactions=(b"", b"word")),
+                         "example [REDACTED]")
+
+    @unittest.skipUnless(control._supports_posix_dir_fd_ops(), "requires POSIX dir_fd")
+    def test_readers_open_artifacts_relative_to_pinned_directory(self):
+        self.register_job(kind="one", status="succeeded")
+        client = self.workbench_client()
+        report = self.out / "report.md"
+        report.write_text("report", encoding="utf-8")
+        clip = self.out / "clips" / "seg1.mp4"
+        clip.parent.mkdir()
+        clip.write_bytes(b"sample clip")
+        real_open = os.open
+
+        def require_dir_fd(path, flags, *args, **kwargs):
+            if Path(path).name in ("report.md", "seg1.mp4") and kwargs.get("dir_fd") is None:
+                raise PermissionError("regular file requires a directory descriptor")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", require_dir_fd):
+            self.assertEqual(control.safe_read_text_bounded(report), "report")
+            response = client.get("/api/jobs/job/files/clips/seg1.mp4")
+            with response:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, b"sample clip")
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process group inspection")
+    def test_restart_recovers_pid_from_matching_held_worker_lock(self):
+        _, record = self.register_job(kind="one", status="queued")
+        pid = self.start_leaderless_group(hold_workbench_lock=True)
+        self.assertNotIn("pid", record)
+        client = self.workbench_client()
+        response = client.post("/api/jobs/job/stop", headers=WORKBENCH_HEADERS,
+                               json={"operation_id": "operation", "wait_seconds": 5})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["status"], "stopped")
+        self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+        self.assertFalse(jobs._posix_group_alive(pid))
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process group inspection")
+    def test_restart_recovers_pending_stop_without_saved_pid(self):
+        self.register_job(kind="one", status="stopping")
+        self.start_leaderless_group(hold_workbench_lock=True)
+        restarted = jobs.Jobs(self.root, self.runner.storage)
+        self.addCleanup(restarted.close)
+        run_state = restarted._run_states.get("job")
+        if run_state is not None:
+            self.assertTrue(run_state.event.wait(5))
+        self.assertEqual(restarted.records["job"]["status"], "stopped")
+        self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process group inspection")
+    def test_missing_pid_does_not_adopt_mismatched_or_unkeyed_lock(self):
+        _, record = self.register_job(kind="one", status="queued")
+        self.start_leaderless_group(hold_workbench_lock=True, operation_id="other")
+        for operation_id in ("operation", ""):
+            with self.subTest(operation_id=operation_id):
+                record["operation_id"] = operation_id
+                self.runner.save(record)
+                restarted = jobs.Jobs(self.root, self.runner.storage)
+                self.addCleanup(restarted.close)
+                restored = restarted.records["job"]
+                self.assertNotIn("pid", restored)
+                self.assertFalse(jobs._has_terminable_workbench_orphan(restored))
+
+    def test_failed_frame_draft_survives_until_pipeline_restart_is_durable(self):
+        self.register_job(operation="frame")
+        draft = self.write_json("inputs/frame-edit.json", {"key": "s1-1", "prompt": "p",
+                                "task": "frame-failed", "task_failed": True})
+        self.write_json("state.json", {"frames": {}, "segs": {"1": {"task": "paid"}}})
+        request_path = self.out / "inputs" / "request.json"
+        real_save = self.runner.save
+
+        def check_disk_and_save(record):
+            if record["status"] == "queued":
+                self.assertEqual(json.loads(request_path.read_text())["operation"], "frame")
+                self.assertTrue(draft.is_file(), "a crash here would lose the frame edit")
+            real_save(record)
+
+        with mock.patch.object(self.runner, "save", side_effect=check_disk_and_save), \
+             mock.patch.object(self.runner, "launch"), mock.patch("shutil.which", return_value="/bin/tool"):
+            self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
+        self.assertEqual(json.loads(request_path.read_text())["operation"], "pipeline")
+        self.assertFalse(draft.exists())
+
+    def test_request_budget_counts_only_records_that_can_be_written(self):
+        request = {"kind": "film", "film": self.script, "frames": "shot"}
+        self.script["look"] = "A" * 135_000
+        with mock.patch.object(control, "effective_state_json_max_bytes", return_value=25_000):
+            with self.assertRaises(jobs.InputError):
+                jobs._validate_request_json_size(request)
+            jobs._validate_request_json_size({**request, "drain_only": True})
+            with mock.patch.object(control, "SAFE_JSON_MAX_BYTES", 100_000):
+                with self.assertRaises(jobs.InputError):
+                    jobs._validate_request_json_size({**request, "drain_only": True})
+        with mock.patch.object(control, "effective_state_json_max_bytes", return_value=1_300_000):
+            jobs._validate_request_json_size({**request, "frames": "none"})
+
+    def test_missing_paid_clip_remains_retrievable_with_unknown_sibling(self):
+        self.register_job(frame_mode="none")
+        self.write_json("state.json", {"frames": {}, "segs": {
+            "0": {"task": "paid", "file": "clips/seg1.mp4", "cny": 2},
+            "1": {"submission_unknown": True},
+        }})
+        snapshot = self.runner.snapshot("job")
+        self.assertTrue(snapshot["segments"][0]["task_pending"])
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        pending, bad = jobs.unsettled_tasks(self.out, "film")
+        self.assertFalse(bad)
+        self.assertIn("paid", [task["task_id"] for task in pending])
+        with mock.patch.object(self.runner, "launch") as launch, \
+             mock.patch("shutil.which", return_value="/bin/tool"):
+            self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
+        self.assertTrue(launch.call_args.args[1]["drain_only"])
+
+    def test_retrieve_worker_replaces_empty_paid_clip_using_saved_task(self):
+        self.register_job(frame_mode="none")
+        clip = self.out / "clips" / "seg1.mp4"
+        clip.parent.mkdir()
+        clip.touch()
+        job = film.Job(self.out)
+        job.put("segs", "0", task="paid", file=str(clip), cny=2, provider="runninghub")
+        job.put("segs", "1", submission_unknown=True)
+        planned = film.plan(self.script["shots"])
+        references = {segment["idx"]: [] for segment in planned}
+
+        def download(url, path):
+            path.write_bytes(b"restored clip")
+
+        with mock.patch.object(rh, "poll", return_value={"state": "done", "url": "https://example.invalid/clip.mp4", "cny": 2}) as poll, \
+             mock.patch.object(film.http, "download", side_effect=download), \
+             mock.patch.object(film.media, "last_frame"):
+            with self.assertRaises(control.JobPaused):
+                film.stage_generate(job, self.script, planned, references, "none", drain_only=True)
+        self.assertEqual(clip.read_bytes(), b"restored clip")
+        poll.assert_called_once_with("paid")
+
+    def test_completed_jobs_with_nonfinite_billing_cannot_be_deleted(self):
+        _, record = self.register_job(status="succeeded", frame_mode="none")
+        record.update(has_unsettled_tasks=False, state_unreadable=False)
+        self.runner.save(record)
+        (self.out / "clips").mkdir()
+        (self.out / "clips" / "seg1.mp4").write_bytes(b"sample clip")
+        self.write_json("state.json", {"frames": {}, "segs": {
+            "0": {"task": "paid", "file": "clips/seg1.mp4", "cny": float("nan")},
+        }})
+        client = self.workbench_client()
+        self.assertTrue(client.get("/api/jobs/job").get_json()["state_unreadable"])
+        response = client.delete("/api/jobs/job", headers=WORKBENCH_HEADERS)
+        self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertTrue(self.out.is_dir())
+
+    def test_runninghub_invalid_metrics_are_finite_and_unknown(self):
+        for invalid in ("NaN", "Infinity", "unknown", True):
+            with self.subTest(invalid=invalid), mock.patch.object(rh, "_post", return_value={
+                "code": 0, "data": [{"fileUrl": "https://example.invalid/clip.mp4", "fileType": "mp4",
+                                     "consumeMoney": invalid, "consumeCoins": invalid, "taskCostTime": invalid}],
+            }):
+                result = rh.poll("task", report_billing=True)
+                self.assertEqual((result["cny"], result["run_seconds"]), (0, 0))
+                self.assertFalse(result["billing_known"])
+                self.assertFalse(result["billing_complete"])
+                json.dumps(result, allow_nan=False)
+
+    def test_corrupt_log_counters_are_rebuilt_even_with_valid_offset(self):
+        _, record = self.register_job(kind="one", status="running")
+        self.runner.append_job_log("job", "[WARN] first warning\n")
+        record.update(log_alert_counts={"warn": [], "error": True}, log_alert_seq=-1)
+        self.runner.save(record)
+        restarted = jobs.Jobs(self.root, self.runner.storage)
+        self.addCleanup(restarted.close)
+        restored = restarted.records["job"]
+        self.assertEqual(restored["log_alert_counts"], {"warn": 1, "error": 0})
+        self.assertEqual(restored["log_alert_seq"], 1)
+
+    def test_deep_json_rejected_by_required_and_optional_routes(self):
+        client = self.workbench_client()
+        # Newer Python releases parse deeply nested arrays without a RecursionError.
+        # Simulate the decoder failure to exercise the handler on every supported version.
+        deep_json = b"[" * 2000 + b"]" * 2000
+        real_loads = json.loads
+
+        def load_request_body(value, **kwargs):
+            if value == deep_json or value == deep_json.decode():
+                raise RecursionError
+            return real_loads(value, **kwargs)
+
+        for route in ("/api/config", "/api/jobs/job/frames/s1-1/unlock", "/api/runtime/start"):
+            with self.subTest(route=route):
+                with mock.patch.object(json, "loads", side_effect=load_request_body):
+                    response = client.post(route, headers=WORKBENCH_HEADERS, data=deep_json,
+                                           content_type="application/json")
+                self.assertEqual(response.status_code, 400, response.get_json())
+                self.assertEqual(response.get_json()["code"], "request_json_invalid")
+                self.assertEqual(response.get_json()["recovery"]["side_effects"], "none")
+
+    def test_historical_bad_billing_keeps_valid_sibling_retrievable(self):
+        self.register_job(frame_mode="none")
+        (self.out / "clips").mkdir()
+        (self.out / "clips" / "seg1.mp4").write_bytes(b"sample clip")
+        self.write_json("state.json", {"frames": {}, "segs": {
+            "0": {"task": "finished", "file": "clips/seg1.mp4", "cny": float("inf")},
+            "1": {"task": "paid"},
+        }})
+        snapshot = self.runner.snapshot("job")
+        self.assertTrue(snapshot["state_unreadable"])
+        self.assertFalse(snapshot["segments"][0]["task_pending"])
+        self.assertEqual(snapshot["recovery_action"], "retrieve_only")
+        with mock.patch.object(self.runner, "launch") as launch, \
+             mock.patch("shutil.which", return_value="/bin/tool"):
+            self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
+        self.assertTrue(launch.call_args.args[1]["drain_only"])
+
+    def test_worker_bounds_unterminated_stdout_and_redacts_split_value(self):
+        request, record = self.register_job(kind="one", status="queued")
+        redact_value = "sample-credential"
+        self.runner.remember_secrets({"APIMART_API_KEY": redact_value})
+        stdout = io.StringIO("a" * (65536 - 5) + redact_value + "z" * 400_000 + "\n[WARN] after\n")
+        child = mock.Mock(pid=3456, stdout=stdout)
+        child.wait.return_value = jobs.EXIT_CODE_PAUSED
+        with mock.patch.object(jobs.subprocess, "Popen", return_value=child), \
+             mock.patch.object(jobs, "stop_child"), mock.patch.object(jobs, "stop_posix_descendants_on_exit"):
+            self.runner.run(record, request, {})
+        report = (self.runner.storage / "jobs" / "job.log").read_text()
+        self.assertLess(len(report), 70_000)
+        self.assertIn("[REDACTED]", report)
+        self.assertNotIn(redact_value[:5], report)
+        self.assertIn("[WARN] after", report)
+
+    def test_fallback_control_write_removes_temp_on_keyboard_interrupt(self):
+        with mock.patch.object(control, "_supports_posix_dir_fd_ops", return_value=False), \
+             mock.patch.object(control.config, "atomic_replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                control.write_control_file(self.out, {"action": "stop"})
+        self.assertEqual(list((self.out / "inputs").glob(".control.*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX worker lock")
+    def test_shutdown_never_report_stopped_with_unreleased_worker_lock(self):
+        request, record = self.register_job(kind="one", status="queued")
+        child = mock.Mock(pid=3456, stdout=io.StringIO())
+        inherited_fds = []
+        self.addCleanup(lambda: [os.close(fd) for fd in inherited_fds])
+
+        def start_child(*args, **kwargs):
+            inherited_fds.append(os.dup(kwargs["pass_fds"][0]))
+            return child
+
+        def finish_during_stop():
+            record["status"] = "stopping"
+            self.runner.close()
+            return 0
+
+        child.wait.side_effect = finish_during_stop
+        with mock.patch.object(jobs.subprocess, "Popen", side_effect=start_child), \
+             mock.patch.object(jobs, "stop_child"), mock.patch.object(jobs, "stop_posix_descendants_on_exit"):
+            self.runner.run(record, request, {})
+        self.assertEqual(jobs.probe_worker_lock(self.out), "held")
+        self.assertNotEqual(record["status"], "stopped")
+        self.assertEqual(record.get("pid"), 3456)
+
+    def test_colab_collector_keeps_complete_output_when_tail_has_capacity(self):
+        collector = colab_runtime._BoundedTextCollector()
+        head = "a" * (1024 * 1024)
+        tail = "b" * (512 * 1024)
+        collector.append(head)
+        collector.append(tail)
+        self.assertEqual(collector.text(), head + tail)
+
+    def test_colab_unicode_logs_are_bounded_on_enqueue(self):
+        manager = colab_runtime.ColabRuntimeManager(self.root)
+        self.addCleanup(manager.close)
+        for index in range(20):
+            manager._append_log("😀" * 40000 + f" line {index}")
+        slot = manager._slot("primary")
+        line_sizes = [len(line.encode()) for line in slot.logs]
+        self.assertTrue(slot.logs_truncated)
+        self.assertLessEqual(max(line_sizes), colab_runtime.MAX_READER_LINE_BYTES)
+        self.assertLessEqual(sum(line_sizes), colab_runtime.STATUS_LOG_SLOT_MAX_BYTES * 2)
+        self.assertTrue(slot.logs[-1].endswith("line 19"))
+
+    def test_interrupted_demo_film_publication_preserves_previous_document(self):
+        request, _ = self.register_job(demo=True)
+        previous = self.write_json("inputs/demo-film.json", {"title": "previous"})
+        with mock.patch.object(control, "_replace_at", side_effect=KeyboardInterrupt), \
+             mock.patch.object(control.config, "atomic_replace", side_effect=KeyboardInterrupt), \
+             mock.patch.object(film, "log_created_preflight", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                demo.run(request)
+        self.assertEqual(json.loads(previous.read_text()), {"title": "previous"})
 
     def test_terminal_video_poll_clears_recovered_unknown_marker(self):
         job = film.Job(self.out)
