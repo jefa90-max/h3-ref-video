@@ -873,24 +873,57 @@ def stop_posix_descendants_on_exit(child):
 def _safe_finite_float(value) -> tuple[float, bool]:
     if value is None:
         return 0.0, False
-    if isinstance(value, bool):
-        return 0.0, True
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0, True
-    if not math.isfinite(num):
-        return 0.0, True
-    return num, False
+    num = frames.finite_nonnegative_number(value)
+    return (0.0, True) if num is None else (num, False)
 
 
-def _record_billing_complete(record) -> bool:
+def _record_billing_complete(record, *, has_output: bool | None = None) -> bool:
     if not isinstance(record, dict) or record.get("billing_complete") is False:
         return False
     cny = record.get("cny")
     if cny is None:
-        return not record.get("file") or bool(record.get("terminal_failed") or record.get("task_failed"))
+        if has_output is None:
+            has_output = bool(record.get("file"))
+        return not has_output or bool(record.get("terminal_failed") or record.get("task_failed"))
     return frames.finite_nonnegative_number(cny) is not None
+
+
+def _pending_edits_billing_complete(out, state) -> bool:
+    from . import segments
+
+    frame_path = control.safe_inputs_child(out, "frame-edit.json")
+    frame_edit, bad = _safe_read_json_dict(frame_path) if frame_path is not None else (None, True)
+    if bad:
+        return False
+    if frame_edit and not frame_edit.get("applied") and not frame_edit.get("task_failed"):
+        if not _record_billing_complete(frame_edit, has_output=bool(frame_edit.get("downloaded"))):
+            return False
+
+    edit_path = control.safe_inputs_child(out, "segment-edit.json")
+    edit, bad = _safe_read_json_dict(edit_path) if edit_path is not None else (None, True)
+    if bad:
+        return False
+    if not edit or edit.get("applied"):
+        return True
+    number = edit.get("number")
+    staged_path = control.safe_staged_state_path(out, edit.get("revision"))
+    if not segments._valid_segment_number(number) or staged_path is None:
+        return False
+    staged, bad = _safe_read_state_json_dict(staged_path)
+    if bad:
+        return False
+    staged_records = (staged or {}).get("segs")
+    if staged_records is None:
+        return True
+    if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
+        return False
+    try:
+        live = segments._live_segment_record(state, number)
+    except InputError:
+        return False
+    if segments.pending_superseded(live, edit, staged_records.get(str(number - 1), {}), out=out, number=number):
+        return True
+    return all(rec.get("terminal_failed") or _record_billing_complete(rec) for rec in staged_records.values())
 
 
 def _windows_final_path(fd: int) -> Path:
@@ -1326,6 +1359,18 @@ def _unsubmitted_frame_edit(edit):
     return bool(unsubmitted_frame_pending(edit) and not any(
         edit.get(key) for key in ("error", "task_failed", "moderation_error")
     ))
+
+
+def _frame_edit_safe_to_route_away(edit, bad):
+    from .storyboard import frame_edit_task_pending
+
+    return not bad and (
+        not edit or edit.get("applied") or (
+            not edit.get("downloaded")
+            and not (edit.get("submission_unknown") and not edit.get("task"))
+            and not frame_edit_task_pending(edit)
+        )
+    )
 
 
 def _retrievable_frame_edit(edit):
@@ -2564,7 +2609,9 @@ class Jobs:
                 json_corrupt = True
                 result["state_unreadable"] = True
             if out_is_dir:
-                billing_complete = True if record.get("demo") else _record_billing_complete(one_state)
+                billing_complete = True if record.get("demo") else _record_billing_complete(
+                    one_state, has_output=bool(one_state.get("file") or _has_safe_one_clip(out)),
+                )
             raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
             raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
             billing_unreadable |= bad_cny or bad_run_s
@@ -2590,9 +2637,10 @@ class Jobs:
                 saved, req_bad = None, False
             if saved is None or not isinstance(saved.get("film"), dict) or not isinstance(saved["film"].get("shots"), list):
                 result["output_dir_missing"] = (not out_is_dir) or (not req_bad and req_path is not None and not req_path.exists())
-                if req_bad or (saved is not None):
+                if out_is_dir:
                     result["state_unreadable"] = True
                 result["can_resume_video"] = False
+                result["billing_complete"] = bool(billing_complete and not json_corrupt and not result["state_unreadable"])
                 return result
             fe_snap_path = control.safe_inputs_child(out, "frame-edit.json")
             restore_op = saved.get("_restore_operation")
@@ -2639,6 +2687,7 @@ class Jobs:
                 result["state_unreadable"] = True
                 result["can_resume_video"] = False
                 result["can_continue"] = False
+                result["billing_complete"] = False
                 return result
             result["progress"]["frames_total"] = int(result["review"]["total"])
             result["frame_failures"] = sum(bool(frame.get("error")) for frame in result["storyboard"])
@@ -2663,10 +2712,7 @@ class Jobs:
                 and not result["state_unreadable"]
                 and not context.get("state_unreadable")
             )
-            if saved.get("operation") == "frame":
-                raw_frame_pending, fe_bad = _safe_read_json_dict(fe_snap_path) if fe_snap_path is not None else (None, True)
-            else:
-                raw_frame_pending, fe_bad = {}, False
+            raw_frame_pending, fe_bad = _safe_read_json_dict(fe_snap_path) if fe_snap_path is not None else (None, True)
             if fe_bad:
                 json_corrupt = True
                 result["state_unreadable"] = True
@@ -2692,6 +2738,7 @@ class Jobs:
                 record["status"] in SETTLED_STATUSES
                 and bool(result["storyboard"])
                 and has_remaining_frame
+                and not active_frame.get("downloaded")
                 and not frame_edit_task_pending(active_frame)
                 and not (active_frame.get("submission_unknown") and not active_frame.get("task"))
                 and not in_video_phase
@@ -2751,7 +2798,7 @@ class Jobs:
                 _record_billing_complete(rec)
                 for records in (raw_frames_state, raw_segs_state)
                 for rec in (records or {}).values()
-            )
+            ) and (saved.get("demo") or _pending_edits_billing_complete(out, context["state"]))
             video_sum = 0.0
             gpu_sum = 0.0
             for r in (raw_segs_state or {}).values():
@@ -3066,7 +3113,9 @@ class Jobs:
                 val, bad = _safe_finite_float(state.get("cny"))
                 cost_bad = cost_bad or bad
                 cost_cny = round(val, 4)
-                billing_complete = True if record.get("demo") else _record_billing_complete(state)
+                billing_complete = True if record.get("demo") else _record_billing_complete(
+                    state, has_output=bool(state.get("file") or _has_safe_one_clip(out)),
+                )
             elif not record.get("demo"):
                 raw_fr = state.get("frames")
                 raw_sg = state.get("segs")
@@ -3092,7 +3141,7 @@ class Jobs:
                     _record_billing_complete(rec)
                     for records in (raw_fr, raw_sg)
                     for rec in (records or {}).values()
-                )
+                ) and _pending_edits_billing_complete(out, state)
                 cost_cny, sum_ovf = _finalize_finite_sum(fr + vid, 4)
                 cost_bad = cost_bad or sum_ovf
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
@@ -3628,7 +3677,7 @@ class Jobs:
                 if not can_edit_frames(request, record["status"]):
                     raise InputError("frame_operation")
                 try:
-                    script, planned_segments, _, descriptions = plan(request, check_images=False)
+                    script, planned_segments, _, descriptions = plan(request, check_images=False, enforce_limit=not request.get("demo"))
                     description = next((item for item in descriptions if item["key"] == key), None)
                 except (SystemExit, FilmValidationError) as exc:
                     raise InputError("film_invalid", detail=str(exc)) from exc
@@ -4369,6 +4418,7 @@ class Jobs:
                 fallback = {k: v for k, v in fallback_record.items() if k not in ("pid", "lang", "state_seeded")}
                 fallback["logs"] = None
                 fallback["state_unreadable"] = True
+                fallback["billing_complete"] = False
                 return fallback
 
     def pause(self, identifier, *, operation_id=None):
@@ -4938,24 +4988,6 @@ class Jobs:
                 request["drain_only"] = True
                 drain_routed_to_pipeline = False
 
-                def _frame_edit_safe_to_route_away(fe_cur, fe_bad):
-                    return bool(
-                        not fe_bad
-                        and (
-                            not fe_cur
-                            or fe_cur.get("applied")
-                            or (
-                                not fe_cur.get("downloaded")
-                                and not (fe_cur.get("submission_unknown") and not fe_cur.get("task"))
-                                and (
-                                    not fe_cur.get("task")
-                                    or fe_cur.get("task_failed")
-                                    or fe_cur.get("moderation_error")
-                                )
-                            )
-                        )
-                    )
-
                 def _should_preserve_frame_edit(fe_cur):
                     return bool(
                         fe_cur
@@ -5225,20 +5257,22 @@ class Jobs:
                                 cleared_blocker = True
                         if cleared_blocker:
                             job.save()
+                    frame_edit_path = control.safe_inputs_child(out_dir, "frame-edit.json")
+                    pending_frame, frame_edit_bad = (
+                        _safe_read_json_dict(frame_edit_path) if frame_edit_path is not None else (None, True)
+                    )
                     discard_frame_edit = (
                         not preserve_frame_edit_draft
                         and _drain_restore_edit_name(request.get("_restore_operation")) != "segment-edit.json"
                         and request.get("operation") != "frame"
                         and (remaining_frames or (remaining_pipeline and original_operation == "frame"))
-                        and (out_dir / "inputs" / "frame-edit.json").exists()
+                        and pending_frame is not None
                     )
                     if request.get("operation") == "frames" and not preserve_frame_edit_draft and request.get("_restore_operation") != "frame":
-                        pending, bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                        discard_frame_edit |= not bad and _unsubmitted_frame_edit(pending)
-                    if discard_frame_edit:
+                        discard_frame_edit |= _unsubmitted_frame_edit(pending_frame)
+                    if discard_frame_edit and _frame_edit_safe_to_route_away(pending_frame, frame_edit_bad):
                         from h3ref import film, frames
-                        from .storyboard import read_json, save_frame_failure
-                        pending_frame = read_json(out_dir / "inputs" / "frame-edit.json", {})
+                        from .storyboard import save_frame_failure
                         if pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
                             if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
                                 mod_err = pending_frame.get("moderation_error")
@@ -5539,9 +5573,10 @@ class Jobs:
                     state, st_bad = _safe_read_state_json_dict(state_path)
                     if st_bad or state is None:
                         raise OSError("Unreadable state.json")
-                    amount = state.get("cny")
+                    amount = frames.finite_nonnegative_number(state.get("cny"))
+                    gpu_seconds = frames.finite_nonnegative_number(state.get("run_s"))
                     cost_label = f"¥{amount}" if amount is not None and state.get("billing_complete") is not False else "—"
-                    rep_text = message("one_report", lang, path=out / "clip.mp4", cost=cost_label, gpu=state.get("run_s"),
+                    rep_text = message("one_report", lang, path=out / "clip.mp4", cost=cost_label, gpu=gpu_seconds if gpu_seconds is not None else "—",
                                        checks=json.dumps(state.get("subtitles", message("unchecked", lang)), ensure_ascii=False, indent=2))
                     safe_rep = segments.is_safe_output_artifact_path(out, "report.md")
                     if safe_rep is None:

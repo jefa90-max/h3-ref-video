@@ -138,7 +138,7 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
             script["board"] = image_path(script["board"], base, skip_images, verify=verify_images)
         shots = array(script.get("shots"), "film.shots")
         limit_shots = config.max_shots()
-        if len(shots) > max(2000, limit_shots * 2):
+        if not drain_only and len(shots) > max(2000, limit_shots * 2):
             raise InputError("film_invalid", detail=f"shots>{limit_shots}")
         for index, shot in enumerate(shots):
             prefix = f"shots[{index}]"

@@ -1,7 +1,6 @@
 """Review individual frames using the original film/frames APIs, never a second generator."""
 import json
 import hashlib
-import math
 import os
 import stat
 import sys
@@ -116,13 +115,7 @@ def plan(request, check_images=True, *, records=None, enforce_limit=False):
 
 
 def _finite_cost(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return num if math.isfinite(num) else None
+    return frames.finite_nonnegative_number(value)
 
 
 def frame_records(request, *, strict: bool = False):
@@ -413,7 +406,10 @@ def regenerate(request):
     backup = control.safe_inputs_child(out, f"previous-frame-{revision}.png")
     if temporary is None or backup is None:
         raise InputError("frame_operation")
-    script, _, _, descriptions = plan(request, check_images=False)
+    script, _, _, descriptions = plan(
+        request, check_images=False,
+        enforce_limit=not request.get("demo") and not _is_drain_only(request) and not pending.get("task") and not pending.get("downloaded"),
+    )
     description = next((item for item in descriptions if item["key"] == pending.get("key")), None)
     if not description:
         raise InputError("not_found", value=pending.get("key"))
@@ -444,17 +440,20 @@ def regenerate(request):
             # Resume the saved task; a terminal failure waits for a new manual edit.
             try:
                 record(error=None)
+                published = bool(pending.get("task") and film._published_frame(temporary))
                 if pending.get("task"):
                     record(submission_unknown=False, submission_attempt=None)
+                if pending.get("task") and not published:
                     status = frames.poll(pending["task"])
                     if status["state"] == "failed":
                         if status.get("moderation_failed") or frames.is_moderation_error(status.get("error")):
                             raise frames.ContentPolicyError(status.get("error"))
                         record(task_failed=True, error=str(status.get("error")))
                         raise RuntimeError(str(status.get("error")))
+                draw_options = {"published": True} if published else {}
                 with control.admission_scope(pause_check if not pending.get("task") else None):
                     cost = frames.draw(pending["prompt"], [Path(p) for p in pending.get("reference_paths", description["reference_paths"])], script["aspect"], temporary,
-                                       record=record, task=pending.get("task"))
+                                       record=record, task=pending.get("task"), **draw_options)
             except control.JobPaused:
                 raise
             except frames.ContentPolicyError as exc:
@@ -486,15 +485,18 @@ def regenerate(request):
     previous = pending["previous"]
     prev_cny = frames.finite_nonnegative_number(previous.get("cny"))
     pend_cny = frames.finite_nonnegative_number(pending.get("cny"))
-    total_cny = None
-    if (
-        pend_cny is not None and pending.get("billing_complete") is not False
+    total_cny = prev_cny if pend_cny is None else pend_cny
+    if prev_cny is not None and pend_cny is not None:
+        total_cny = frames.finite_nonnegative_number(prev_cny + pend_cny)
+        if total_cny is not None:
+            total_cny = round(total_cny, 4)
+    billing_complete = (
+        total_cny is not None and pend_cny is not None and pending.get("billing_complete") is not False
         and previous.get("billing_complete") is not False
         and (prev_cny is not None or (previous.get("cny") is None and not previous.get("file")))
-    ):
-        total_cny = frames.finite_nonnegative_number((prev_cny or 0.0) + pend_cny)
+    )
     updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
-               "cny": total_cny, "billing_complete": total_cny is not None, "revision": pending["revision"],
+               "cny": total_cny, "billing_complete": billing_complete, "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
     recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
     updated.update(recovered)
@@ -579,14 +581,13 @@ def run(request):
             run_redo = None
             if paused:
                 opt_kw.update(should_pause=lambda: True, no_assemble=True)
-            if drain_only or paused:
+            deferred_redo = bool(request.get("reset_skipped_segments"))
+            if drain_only or paused or deferred_redo:
                 opt_kw["drain_only"] = True
                 opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):
                     run_redo = list(request.get("redo") or [])
-            if (drain_only and drain_no_assemble) or (
-                (drain_only or request.get("reset_skipped_segments")) and review_state(out, strict=True)["dirty_segments"]
-            ):
+            if deferred_redo or (drain_only and (drain_no_assemble or review_state(out, strict=True)["dirty_segments"])):
                 opt_kw["no_assemble"] = True
             film.run(out, out / "inputs" / "film.json", request["frames"], run_redo, **opt_kw)
         finally:

@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from h3ref import config, control, frames  # noqa: E402
+from workbench.i18n import message  # noqa: E402
 from workbench.instance import single_instance, validate_instance_path  # noqa: E402
 from workbench.jobs import (  # noqa: E402
     ACTIVE_STATUSES,
@@ -39,6 +40,11 @@ from workbench.jobs import (  # noqa: E402
     worker_locked,
     write_json,
 )
+
+
+def _downgrade_message(name, **values):
+    lang = "zh-CN" if os.environ.get("H3_LANG", "").strip().lower().startswith("zh") else "en"
+    return message(name, lang, **values)
 
 
 def _probe_dir_writable_safe(directory: Path) -> bool:
@@ -204,7 +210,10 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
         missing_flags = status != "succeeded" and (
             "has_unsettled_tasks" not in record or "state_unreadable" not in record
         )
-        if unsettled or status in ("paused", "stopped") or record.get("state_seeded") is True or missing_flags:
+        if "billing_complete" in record and record["billing_complete"] is not True:
+            raise ValueError(_downgrade_message("downgrade_offline_billing"))
+        if (unsettled or status in ("paused", "stopped") or missing_flags
+                or (record.get("state_seeded") is True and status != "succeeded")):
             raise ValueError("output directory is missing; cannot verify single-clip paid task state")
         return b""
     state_path = control.safe_output_child(out_dir, "state.json")
@@ -219,10 +228,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if state:
         task = state.get("task")
         cny = state.get("cny")
-        if cny is not None and frames.finite_nonnegative_number(cny) is None:
-            raise ValueError("single-clip state.json cny is not a finite non-negative number")
-        if state.get("billing_complete") is False and cny is None and not state.get("terminal_failed"):
-            raise ValueError("single-clip billing is incomplete; older releases cannot recognize the completed clip")
+        _check_record_billing(state, "state.json")
         if (task is not None and (not isinstance(task, str) or not task.strip())
                 or state.get("submission_unknown") and not task
                 or task and not state.get("terminal_failed") and not state.get("h3")
@@ -239,8 +245,15 @@ def _check_downgrade_billing(records, location: str) -> None:
     ):
         raise ValueError(f"{location} is unreadable; inspect before downgrading")
     for key, rec in records.items():
-        if not rec.get("terminal_failed") and rec.get("billing_complete") is False and rec.get("cny") is None:
-            raise ValueError(f"{location}.{key} has incomplete billing; older releases cannot account for the completed output")
+        _check_record_billing(rec, f"{location}.{key}")
+
+
+def _check_record_billing(record: dict, location: str) -> None:
+    cny = record.get("cny")
+    if cny is not None and frames.finite_nonnegative_number(cny) is None:
+        raise ValueError(_downgrade_message("downgrade_invalid_cost", location=location))
+    if record.get("billing_complete") is False and not (record.get("terminal_failed") or record.get("task_failed")):
+        raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
 
 
 def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
@@ -259,11 +272,8 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         )
     _check_downgrade_billing((state or {}).get("frames"), "state.json:frames")
     _check_downgrade_billing((state or {}).get("segs"), "state.json:segs")
-    if (
-        frame_edit and not frame_edit.get("applied") and not frame_edit.get("task_failed")
-        and frame_edit.get("billing_complete") is False and frame_edit.get("cny") is None
-    ):
-        raise ValueError("inputs/frame-edit.json has incomplete billing; older releases cannot account for the completed output")
+    if frame_edit and not frame_edit.get("applied"):
+        _check_record_billing(frame_edit, "inputs/frame-edit.json")
     unknown_frames = [
         f"state.json:frames.{key}"
         for key, frame in ((state or {}).get("frames") or {}).items()
@@ -335,7 +345,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
 
 def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
     try:
-        return _acquire_posix_worker_lock(out_dir)
+        handle = _acquire_posix_worker_lock(out_dir)
     except OSError as exc:
         if restore_request or exc.errno not in (errno.EACCES, errno.EROFS):
             raise
@@ -347,6 +357,87 @@ def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
             return None
         os.close(fd)
         raise
+    try:
+        if not os.path.samestat(os.fstat(handle.fileno()), (out_dir / "inputs" / "worker.lock").lstat()):
+            raise OSError(_downgrade_message("downgrade_changed_lock"))
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def _inputs_signature(out_dir: Path) -> tuple[str, tuple[int, int] | None]:
+    inputs = out_dir / "inputs"
+    state = _probe_output_dir_state(inputs)
+    if state != "dir":
+        return state, None
+    try:
+        info = inputs.lstat()
+    except OSError:
+        return "unreadable", None
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if not stat.S_ISDIR(info.st_mode) or reparse:
+        return "unreadable", None
+    return state, (info.st_dev, info.st_ino)
+
+
+def _revalidate_candidate(candidate, expected_inputs) -> None:
+    path, record, out_dir, fingerprint, _ = candidate
+    current, bad = _safe_read_json_dict(path)
+    if bad or current != record:
+        raise ValueError("job metadata changed after preflight")
+    current_out = Path(record["output_dir"]) if record.get("output_dir") else None
+    if current_out is not None and _probe_output_dir_state(current_out) != ("dir" if out_dir is not None else "missing"):
+        raise ValueError("output directory changed after preflight")
+    if out_dir is not None and _inputs_signature(out_dir) != expected_inputs:
+        raise ValueError(_downgrade_message("downgrade_changed_inputs", path=out_dir))
+    if fingerprint is not None:
+        if record.get("kind") == "one":
+            current_fingerprint = _inspect_one(out_dir, current)
+        else:
+            current_fingerprint, _ = _inspect_film(out_dir, current)
+        if current_fingerprint != fingerprint:
+            raise ValueError("state or request changed after preflight")
+
+
+def _raise_worker_lock_fd_limit(count: int) -> None:
+    import resource
+
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = count + 32 if hard == resource.RLIM_INFINITY else min(hard, count + 32)
+        if soft != resource.RLIM_INFINITY and soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except (OSError, ValueError):
+        # The lock acquisition path handles a hard budget we cannot expand.
+        return
+
+
+def _rollback_written(written_jobs, *, reacquire_locks: bool) -> list[str]:
+    unrolled = []
+    for jid, backups in reversed(written_jobs):
+        failed_restore = False
+        for path, original, written, lock_dir, expected_inputs in reversed(backups):
+            try:
+                with ExitStack() as rollback_lock:
+                    if reacquire_locks and lock_dir is not None:
+                        handle = _acquire_downgrade_lock(lock_dir, restore_request=True)
+                        rollback_lock.callback(handle.close)
+                    if lock_dir is not None and _inputs_signature(lock_dir) != expected_inputs:
+                        raise OSError("inputs directory changed before rollback")
+                    current = _safe_read_backup_text(
+                        path, out_dir=lock_dir, inputs_name="request.json" if lock_dir is not None else None,
+                    )
+                    if current == original:
+                        continue
+                    if current != written:
+                        raise OSError("file changed after downgrade write")
+                    control.atomic_write_text_safe(path, original)
+            except (OSError, UnicodeError):
+                failed_restore = True
+        if failed_restore:
+            unrolled.append(jid)
+    return list(reversed(unrolled))
 
 
 def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, list[str], list[str]]:
@@ -462,6 +553,9 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         blockers.append(f"job {jid}: {exc}")
                         continue
                 else:
+                    if not record.get("demo") and "billing_complete" in record and record["billing_complete"] is not True:
+                        blockers.append(f"job {jid}: {_downgrade_message('downgrade_offline_billing')}")
+                        continue
                     missing_flags = (
                         not record.get("demo")
                         and status != "succeeded"
@@ -498,6 +592,8 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             and os.name != "nt"
             and worker_locked is _DEFAULT_WORKER_LOCKED
         )
+        sequential_locks = False
+        expected_inputs = {}
         if not dry_run and candidates:
             if not _probe_dir_writable_safe(jobs_dir):
                 blockers.append(f"jobs directory is not writable or unsafe: {jobs_dir}")
@@ -510,7 +606,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     if restore_req is not None:
                         blockers.append(f"job {jid}: output_dir is missing or unsafe for request.json restoration")
                     continue
-                inputs_state = _probe_output_dir_state(out_dir / "inputs")
+                inputs_state, identity = expected_inputs[path] = _inputs_signature(out_dir)
                 if inputs_state == "unreadable":
                     blockers.append(f"job {jid}: inputs directory is unreadable or symlinked in {out_dir}")
                     continue
@@ -520,14 +616,6 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     continue
                 dir_key = os.path.normcase(os.fspath(control._normalize_platform_root_alias(out_dir)))
                 if use_posix_lock:
-                    try:
-                        st = os.stat(out_dir / "inputs", follow_symlinks=False)
-                        if not stat.S_ISDIR(st.st_mode):
-                            raise OSError("inputs directory changed after preflight")
-                    except OSError as exc:
-                        blockers.append(f"job {jid}: cannot inspect inputs directory in {out_dir}: {exc}")
-                        continue
-                    identity = (st.st_dev, st.st_ino)
                     previous = lock_targets.get(identity)
                     if previous is None or (restore_req is not None and not previous[2]):
                         lock_targets[identity] = (jid, Path(dir_key), restore_req is not None)
@@ -538,61 +626,53 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if blockers:
                 return 0, [], blockers
 
-            for jid, out_dir, restore_request in sorted(lock_targets.values(), key=lambda item: item[1]):
+            ordered_locks = sorted(lock_targets.values(), key=lambda item: item[1])
+            if ordered_locks:
+                _raise_worker_lock_fd_limit(len(ordered_locks))
+            candidate_locks = locks.enter_context(ExitStack())
+            for jid, out_dir, restore_request in ordered_locks:
                 try:
                     handle = _acquire_downgrade_lock(out_dir, restore_request=restore_request)
                 except BlockingIOError:
                     return 0, [], [f"job {jid}: POSIX worker.lock is still held in {out_dir}"]
-                except OSError:
-                    return 0, [], [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+                except OSError as exc:
+                    if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                        return 0, [], [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+                    candidate_locks.close()
+                    sequential_locks = True
+                    break
                 if handle is not None:
-                    locks.callback(handle.close)
+                    candidate_locks.callback(handle.close)
 
-            # Revalidate every candidate with the locks pinned, before changing
-            # requests shared by multiple records for the same directory.
-            for path, record, out_dir, fingerprint, restore_req in candidates:
+            if sequential_locks:
+                # A hard descriptor limit can prevent holding the full batch.
+                # Verify all locks before any writes, then recheck each under its own lock.
+                for jid, out_dir, _ in ordered_locks:
+                    lock_state = probe_worker_lock(out_dir)
+                    if lock_state == "held":
+                        return 0, [], [f"job {jid}: POSIX worker.lock is still held in {out_dir}"]
+                    if lock_state == "unreadable":
+                        return 0, [], [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+
+            for candidate in candidates:
+                path, record, *_ = candidate
                 jid = str(record.get("id") or path.stem)
-                current, bad = _safe_read_json_dict(path)
                 try:
-                    if bad or current != record:
-                        raise ValueError("job metadata changed after preflight")
-                    current_out = Path(record["output_dir"]) if record.get("output_dir") else None
-                    if current_out is not None and _probe_output_dir_state(current_out) != (
-                        "dir" if out_dir is not None else "missing"
-                    ):
-                        raise ValueError("output directory changed after preflight")
-                    if out_dir is not None:
-                        inputs_state = _probe_output_dir_state(out_dir / "inputs")
-                        if inputs_state == "unreadable" or (restore_req is not None and inputs_state != "dir"):
-                            raise ValueError(f"inputs directory is unreadable or unsafe in {out_dir}")
-                    if fingerprint is not None:
-                        if record.get("kind") == "one":
-                            current_fingerprint = _inspect_one(out_dir, current)
-                        else:
-                            current_fingerprint, _ = _inspect_film(out_dir, current)
-                        if current_fingerprint != fingerprint:
-                            raise ValueError("state or request changed after preflight")
+                    _revalidate_candidate(candidate, expected_inputs.get(path))
                 except ValueError as exc:
                     return 0, [], [f"job {jid}: {exc}"]
 
-        def _rollback_written(written_jobs: list[tuple[str, list[tuple[Path, str]]]]) -> list[str]:
-            unrolled: list[str] = []
-            for r_jid, file_backups in reversed(written_jobs):
-                failed_restore = False
-                for b_path, b_text in reversed(file_backups):
-                    try:
-                        control.atomic_write_text_safe(b_path, b_text)
-                    except OSError:
-                        failed_restore = True
-                if failed_restore:
-                    unrolled.append(r_jid)
-            unrolled.reverse()
+        def rollback(written_jobs):
+            unrolled = _rollback_written(written_jobs, reacquire_locks=sequential_locks)
+            if unrolled:
+                print(f"WARNING: {_downgrade_message('downgrade_rollback_incomplete', jobs=', '.join(unrolled))}", file=sys.stderr)
             return unrolled
 
         converted_ids: list[str] = []
-        written_jobs: list[tuple[str, list[tuple[Path, str]]]] = []
+        written_jobs = []
 
-        for path, record, out_dir, _, restore_req in candidates:
+        for candidate in candidates:
+            path, record, out_dir, _, restore_req = candidate
             jid = str(record.get("id") or path.stem)
             updated = dict(record)
             if updated.get("status") in ("paused", "stopped"):
@@ -601,34 +681,48 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if restore_req is not None and restore_req[2]:
                 updated["operation"] = restore_req[2]
             if not dry_run:
-                job_backups: list[tuple[Path, str]] = []
-                try:
-                    # Read all backup texts safely BEFORE mutating any file for this candidate.
-                    orig_rec_text = _safe_read_backup_text(path) if updated != record else None
-                    orig_req_text = (
-                        _safe_read_backup_text(restore_req[0], out_dir=out_dir, inputs_name="request.json")
-                        if restore_req is not None
-                        else None
-                    )
-                    if updated != record and orig_rec_text is not None:
-                        job_backups.append((path, orig_rec_text))
-                        write_json(path, updated)
-                    if restore_req is not None and orig_req_text is not None:
-                        req_path, req_doc, restore_op = restore_req
-                        restored = dict(req_doc)
-                        if restore_op is not None:
-                            restored["operation"] = restore_op
-                        restored.pop("_restore_operation", None)
-                        restored.pop("drain_only", None)
-                        restored.pop("drain_no_assemble", None)
-                        job_backups.append((req_path, orig_req_text))
-                        write_json(req_path, restored)
-                except BaseException:
-                    # Restore the current job and prior jobs while every candidate lock is held.
-                    unrolled = _rollback_written([*written_jobs, (jid, job_backups)])
-                    if unrolled:
-                        print(f"WARNING: rollback incomplete for job(s): {', '.join(unrolled)}", file=sys.stderr)
-                    raise
+                job_backups = []
+                with ExitStack() as current_lock:
+                    if sequential_locks:
+                        try:
+                            if out_dir is not None and expected_inputs[path][0] == "dir":
+                                handle = _acquire_downgrade_lock(out_dir, restore_request=restore_req is not None)
+                                if handle is not None:
+                                    current_lock.callback(handle.close)
+                            _revalidate_candidate(candidate, expected_inputs.get(path))
+                        except (OSError, ValueError) as exc:
+                            current_lock.close()
+                            unrolled = rollback(written_jobs)
+                            messages = [f"job {jid}: {_downgrade_message('downgrade_revalidation_failed', detail=exc)}"]
+                            if unrolled:
+                                messages.append(_downgrade_message("downgrade_rollback_incomplete", jobs=", ".join(unrolled)))
+                            return len(unrolled), unrolled, messages
+                    try:
+                        # Back up both files before changing either. Include the
+                        # expected write so rollback also handles errors after replace.
+                        orig_rec_text = _safe_read_backup_text(path) if updated != record else None
+                        orig_req_text = (
+                            _safe_read_backup_text(restore_req[0], out_dir=out_dir, inputs_name="request.json")
+                            if restore_req is not None else None
+                        )
+                        if orig_rec_text is not None:
+                            job_backups.append((path, orig_rec_text, json.dumps(updated, ensure_ascii=False, indent=2), None, None))
+                            write_json(path, updated)
+                        if restore_req is not None and orig_req_text is not None:
+                            req_path, req_doc, restore_op = restore_req
+                            restored = dict(req_doc)
+                            if restore_op is not None:
+                                restored["operation"] = restore_op
+                            restored.pop("_restore_operation", None)
+                            restored.pop("drain_only", None)
+                            restored.pop("drain_no_assemble", None)
+                            written_text = json.dumps(restored, ensure_ascii=False, indent=2)
+                            job_backups.append((req_path, orig_req_text, written_text, out_dir, expected_inputs.get(path)))
+                            write_json(req_path, restored)
+                    except BaseException:
+                        current_lock.close()
+                        rollback([*written_jobs, (jid, job_backups)])
+                        raise
                 if job_backups:
                     written_jobs.append((jid, job_backups))
             converted_ids.append(jid)

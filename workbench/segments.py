@@ -1,7 +1,6 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
 import hashlib
 import json
-import math
 import os
 import shutil
 import stat
@@ -11,7 +10,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from h3ref import comfy, config, control, film, media
+from h3ref import comfy, config, control, film, frames, media
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import plan_film
@@ -21,14 +20,15 @@ from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
 _REVISION_RE = control.REVISION_RE
 
 
+_CLIPLESS_STALE_FIELDS = (
+    'task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress', 'terminal_failed',
+    'submission_unknown', 'submitted', 'phase', 'seed', 'file', 'cny', 'billing_complete',
+    'coins', 'run_s', 'wall_s', 'error_code', 'attempt_blocked',
+)
+
+
 def _finite_metric(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return num if math.isfinite(num) else None
+    return frames.finite_nonnegative_number(value)
 
 
 def _is_drain_only(request) -> bool:
@@ -494,11 +494,9 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
                 rec.pop('live_progress', None)
                 changed = True
             elif not staged.get('task') and not staged.get('submission_unknown'):
-                for stale_key in ('task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress',
-                                  'terminal_failed', 'submission_unknown', 'submitted',
-                                  'phase', 'seed', 'file', 'cny', 'billing_complete', 'coins', 'run_s', 'wall_s',
-                                  'error_code', 'attempt_blocked'):
-                    if rec.pop(stale_key, None) is not None:
+                for stale_key in _CLIPLESS_STALE_FIELDS:
+                    if stale_key in rec:
+                        del rec[stale_key]
                         changed = True
                 err = staged.get('error') or pending.get('error')
                 if err:
@@ -1060,11 +1058,28 @@ def _pending_clip_version_matches(out, pending, number):
         return False
 
 
+def _live_segment_record(state, number):
+    records = state.get('segs')
+    if records is not None and not isinstance(records, dict):
+        raise InputError('segment_changed', number=number)
+    live = (records or {}).get(str(number - 1))
+    if live is not None and not isinstance(live, dict):
+        raise InputError('segment_changed', number=number)
+    return live or {}
+
+
 def edit_retrievable(request, context):
+    number = request.get('segment')
+    if not _valid_segment_number(number):
+        return False
+    try:
+        _live_segment_record(context['state'], number)
+    except InputError:
+        return False
     pending, staged = attempt_record(request, context, request.get('segment'))
     out = Path(request['output_dir'])
     return bool(
-        pending and pending.get('revision') == request.get('segment_revision')
+        pending and pending.get('number') == number and pending.get('revision') == request.get('segment_revision')
         and not (staged.get('submission_unknown') and not staged.get('task'))
         and (pending.get('publishing') or not segment_mutation_locked(
             out, pending['number'], context['records'].get(str(pending['number'] - 1), {}), {}, {},
@@ -1225,11 +1240,13 @@ def preflight(request, env):
         if seg_edit_path is None:
             raise InputError('segment_changed', number=request['segment'])
         pending, pend_bad = _read_json_safe(seg_edit_path, {})
-        if (pend_bad or pending.get('revision') != request.get('segment_revision')
-                or not _pending_clip_version_matches(out, pending, request['segment'])):
+        if (pend_bad or not pending or pending.get('revision') != request.get('segment_revision')
+                or not _valid_segment_number(pending.get('number')) or pending['number'] != request.get('segment')):
             raise InputError('segment_changed', number=request['segment'])
     if pending.get('applied') or pending.get('publishing'):
         return
+    if '_segment_preparation' not in request and not _pending_clip_version_matches(out, pending, request['segment']):
+        raise InputError('segment_changed', number=request['segment'])
     staged, staged_bad = _read_staged_segment(out, pending, str(segment['idx']))
     if staged_bad:
         raise InputError('segment_changed', number=request['segment'])
@@ -1239,10 +1256,8 @@ def preflight(request, env):
     raw_state, raw_state_bad = _read_json_safe(state_path, {})
     if raw_state_bad:
         raise InputError('segment_changed', number=request['segment'])
-    raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
-    raw_active = raw_segs.get(str(segment['idx'])) if isinstance(raw_segs, dict) else {}
-    active_rec = raw_active if isinstance(raw_active, dict) else {}
     number = request['segment']
+    active_rec = _live_segment_record(raw_state, number)
     if '_segment_preparation' not in request and pending_superseded(active_rec, pending, staged, out=out, number=number):
         raise InputError('segment_changed', number=request['segment'])
     if segment_mutation_locked(out, number, active_rec, {}, {}):
@@ -1458,7 +1473,8 @@ def _regenerate(request):
     out = Path(request["output_dir"])
     pending_path = out / "inputs" / "segment-edit.json"
     pending = read_json(pending_path, {})
-    if pending.get("revision") != request.get("segment_revision"):
+    if (not pending or pending.get("revision") != request.get("segment_revision")
+            or (request.get("segment") is not None and pending.get("number") != request.get("segment"))):
         raise InputError("segment_changed", number=request.get("segment"))
     segment = selected_segment(request, pending.get("number"))
     if pending.get("applied"):
@@ -1478,9 +1494,9 @@ def _regenerate(request):
     raw_active_state, active_state_bad = _read_json_safe(active_state_path, {})
     if active_state_bad:
         raise InputError("segment_changed", number=number)
-    raw_active_segs = raw_active_state.get("segs") if isinstance(raw_active_state, dict) else {}
-    raw_active_rec = raw_active_segs.get(index) if isinstance(raw_active_segs, dict) else {}
-    active_rec = raw_active_rec if isinstance(raw_active_rec, dict) else {}
+    active_rec = _live_segment_record(raw_active_state, number)
+    if not pending.get("publishing") and segment_mutation_locked(out, number, active_rec, {}, {}):
+        raise InputError("segment_locked", number=number)
     if pending_superseded(active_rec, pending, staged.state["segs"].get(index, {}), out=out, number=number):
         raise InputError("segment_changed", number=number)
     control.safe_mkdir_child(out, "clips")
@@ -1656,7 +1672,7 @@ def assemble(request):
         if _is_drain_only(request):
             raise control.JobPaused(control_path=control.control_file(out))
         control.check_pause(out)
-        media.join(clip_paths(request), candidate, cleanup_stale=True)
+        media.join(clip_paths(request), candidate, cleanup_stale=True, stale_prefix=".assembled-")
         if media.duration(candidate) <= 0:
             raise InputError("segment_media", path=str(candidate))
         pending["generated"] = True
@@ -1819,24 +1835,33 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg, idx_str)
                 if staged_bad:
                     raise InputError('segment_changed', number=number)
-                if staged_rec.get('terminal_failed') and not pending_superseded(previous, existing_seg, staged_rec, out=out, number=number):
+                if not pending_superseded(previous, existing_seg, staged_rec, out=out, number=number):
                     fjob = film.Job(out)
                     cur_rec = dict(fjob.state['segs'].get(idx_str) or {})
-                    cur_rec.pop('attempt_blocked', None)
-                    cur_rec.pop('billing_complete', None)
-                    cur_rec.update(terminal_failed=True, task=staged_rec.get('task'),
-                                   error=staged_rec.get('error') or existing_seg.get('error'), file=None, cny=None)
-                    if staged_rec.get('provider'):
-                        cur_rec['provider'] = staged_rec['provider']
-                    else:
-                        cur_rec.pop('provider', None)
-                    if staged_rec.get('comfyui_url'):
-                        cur_rec['comfyui_url'] = staged_rec['comfyui_url']
-                    else:
-                        cur_rec.pop('comfyui_url', None)
-                    cur_rec.pop('live_progress', None)
-                    fjob.state['segs'][idx_str] = cur_rec
-                    fjob.save()
+                    updated_live = False
+                    if staged_rec.get('terminal_failed'):
+                        updated_live = True
+                        cur_rec.pop('attempt_blocked', None)
+                        cur_rec.pop('billing_complete', None)
+                        cur_rec.update(terminal_failed=True, task=staged_rec.get('task'),
+                                       error=staged_rec.get('error') or existing_seg.get('error'), file=None, cny=None)
+                        if staged_rec.get('provider'):
+                            cur_rec['provider'] = staged_rec['provider']
+                        else:
+                            cur_rec.pop('provider', None)
+                        if staged_rec.get('comfyui_url'):
+                            cur_rec['comfyui_url'] = staged_rec['comfyui_url']
+                        else:
+                            cur_rec.pop('comfyui_url', None)
+                        cur_rec.pop('live_progress', None)
+                    elif not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
+                        updated_live = True
+                        for field in _CLIPLESS_STALE_FIELDS:
+                            cur_rec.pop(field, None)
+                        cur_rec.pop('error', None)
+                    if updated_live:
+                        fjob.state['segs'][idx_str] = cur_rec
+                        fjob.save(durable=True)
             unlink_segment_edit = True
             if not defer_unlink:
                 control.safe_unlink_child(out / 'inputs', 'segment-edit.json')
@@ -2036,10 +2061,7 @@ def _execute_rewrite_targets(request):
                             rec.pop('comfyui_url', None)
                         rec.pop('live_progress', None)
                     elif not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
-                        for stale_key in ('task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress',
-                                          'terminal_failed', 'submission_unknown', 'submitted',
-                                          'phase', 'seed', 'file', 'cny', 'billing_complete', 'coins', 'run_s', 'wall_s',
-                                          'error_code', 'attempt_blocked'):
+                        for stale_key in _CLIPLESS_STALE_FIELDS:
                             rec.pop(stale_key, None)
             rec['zh'] = zh_text
             rec['h3'] = h3_text

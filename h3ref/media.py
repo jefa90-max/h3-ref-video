@@ -1,9 +1,10 @@
 """ffmpeg helpers: picture shrinking, last frames, sample frames, joining clips."""
-import shutil
+import os
 import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import control
@@ -80,29 +81,86 @@ def has_audio(path: Path) -> bool:
     return bool(out)
 
 
-def join(paths: list[Path], out: Path, *, cleanup_stale: bool = False):
+_JOIN_MARKER = ".h3ref-join-tmp"
+_JOIN_SIGNATURE = b"h3ref-media-join-v1\n"
+_JOIN_FILES = frozenset((_JOIN_MARKER, "joined.mp4"))
+
+
+def _remove_join_staging(entry: Path) -> None:
+    """Remove a marked staging directory containing only files created by join."""
+    try:
+        info = entry.lstat()
+        reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        if not stat.S_ISDIR(info.st_mode) or reparse or control._has_symlink_ancestor(entry):
+            return
+        with ExitStack() as opened:
+            parent_fd = entry_fd = None
+            location = entry
+            if (control._supports_posix_dir_fd_ops() and os.listdir in os.supports_fd
+                    and os.rmdir in os.supports_dir_fd):
+                parent_fd = control._open_safe_dir_fd(entry.parent)
+                opened.callback(os.close, parent_fd)
+                entry_fd = control._open_traversal_fd(entry.name, dir_fd=parent_fd, readable=True)
+                opened.callback(os.close, entry_fd)
+                location = entry.name
+                if not os.path.samestat(info, os.fstat(entry_fd)):
+                    return
+                names = os.listdir(entry_fd)
+                marker = _JOIN_MARKER
+            else:
+                names = os.listdir(entry)
+                marker = entry / _JOIN_MARKER
+            if _JOIN_MARKER not in names or not _JOIN_FILES.issuperset(names):
+                return
+            children = {}
+            for name in names:
+                child = name if entry_fd is not None else entry / name
+                child_info = os.lstat(child, dir_fd=entry_fd)
+                reparse = getattr(child_info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                if not stat.S_ISREG(child_info.st_mode) or reparse:
+                    return
+                children[name] = child_info
+            if entry_fd is None:
+                marker_fd, marker_info = control.open_safe_regular_file(entry, _JOIN_MARKER)
+            else:
+                marker_fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=entry_fd)
+                marker_info = None
+            with os.fdopen(marker_fd, "rb") as signature:
+                marker_info = marker_info if marker_info is not None else os.fstat(signature.fileno())
+                if (not stat.S_ISREG(marker_info.st_mode)
+                        or not os.path.samestat(marker_info, children[_JOIN_MARKER])
+                        or signature.read(len(_JOIN_SIGNATURE) + 1) != _JOIN_SIGNATURE):
+                    return
+            if not os.path.samestat(info, os.lstat(location, dir_fd=parent_fd)):
+                return
+            for name in sorted(names, key=lambda name: name == _JOIN_MARKER):
+                child = name if entry_fd is not None else entry / name
+                if not os.path.samestat(children[name], os.lstat(child, dir_fd=entry_fd)):
+                    return
+                if entry_fd is None:
+                    control.safe_unlink_child(entry, name)
+                else:
+                    os.unlink(child, dir_fd=entry_fd)
+            if ((parent_fd is not None or not control._has_symlink_ancestor(entry))
+                    and os.path.samestat(info, os.lstat(location, dir_fd=parent_fd))):
+                os.rmdir(location, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print("[WARN]", message("film_assembly_cleanup_failed", path=entry, detail=exc), file=sys.stderr)
+
+
+def join(paths: list[Path], out: Path, *, cleanup_stale: bool = False, stale_prefix: str | None = None):
     """Clips one after another at the first clip's size, 24 fps, stereo 48 kHz (silence for a clip without sound)."""
     control.safe_child_exists(out.parent, out.name)
     control.safe_child_exists(out.parent, f".{out.name}.tmp.mp4")
     for path in paths:
         control.safe_child_exists(path.parent, path.name)
-    if cleanup_stale:
-        try:
-            for entry in out.parent.iterdir():
-                if not entry.name.startswith(f".{out.name}."):
-                    continue
-                try:
-                    info = entry.lstat()
-                    is_reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-                    if stat.S_ISDIR(info.st_mode) and not is_reparse and not control._has_symlink_ancestor(entry):
-                        shutil.rmtree(entry)
-                except OSError as exc:
-                    print("[WARN]", message("film_assembly_cleanup_failed", path=entry, detail=exc), file=sys.stderr)
-        except OSError as exc:
-            print("[WARN]", message("film_assembly_cleanup_failed", path=out.parent, detail=exc), file=sys.stderr)
     wh = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
-                         str(paths[0])], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip().split(",")
+                         str(paths[0])], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip().split(",")
     w, h = int(wh[0]), int(wh[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(message("media_invalid_video_dimensions", width=w, height=h, path=paths[0]))
     args, chains = [], []
     for p in paths:
         args += ["-i", str(p)]
@@ -113,8 +171,22 @@ def join(paths: list[Path], out: Path, *, cleanup_stale: bool = False):
         else:
             chains.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{duration(p):.3f}[a{k}]")
     chains.append("".join(f"[v{k}][a{k}]" for k in range(len(paths))) + f"concat=n={len(paths)}:v=1:a=1[v][a]")
-    with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp_dir:
-        tmp = Path(tmp_dir) / "joined.mp4"
+    prefix = f".{out.name}.h3join."
+    if cleanup_stale:
+        try:
+            for entry in out.parent.iterdir():
+                if (entry.name.startswith(prefix) if stale_prefix is None
+                    else entry.name.startswith(stale_prefix) and ".mp4.h3join." in entry.name):
+                    _remove_join_staging(entry)
+        except OSError as exc:
+            print("[WARN]", message("film_assembly_cleanup_failed", path=out.parent, detail=exc), file=sys.stderr)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=out.parent))
+    try:
+        with (tmp_dir / _JOIN_MARKER).open("xb") as marker:
+            marker.write(_JOIN_SIGNATURE)
+        tmp = tmp_dir / "joined.mp4"
         ff(*args, "-filter_complex", ";".join(chains), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "18", "-preset", "fast",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp))
         control.publish_staged_regular_file(tmp, out)
+    finally:
+        _remove_join_staging(tmp_dir)

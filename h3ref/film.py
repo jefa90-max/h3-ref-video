@@ -445,8 +445,14 @@ def _published_frame(path: Path) -> bool:
 
     try:
         fd, _ = control.open_safe_regular_file(path.parent, path.name)
-        with os.fdopen(fd, "rb") as source, Image.open(source, formats=["PNG"]) as image:
-            image.verify()
+        with os.fdopen(fd, "rb") as source:
+            with Image.open(source, formats=["PNG"]) as image:
+                image.verify()
+            source.seek(0)
+            with Image.open(source, formats=["PNG"]) as image:
+                if image.width <= 0 or image.height <= 0:
+                    return False
+                image.load()
     except (OSError, SyntaxError, ValueError, EOFError, struct.error, zlib.error, Image.DecompressionBombError):
         return False
     return True
@@ -1660,7 +1666,7 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
     return preexisting_segment_blocker(job, unaffected)
 
 
-def invalidate_segments(job: Job, mode: str, redo: list[int] | None) -> list[int]:
+def invalidate_segments(job: Job, mode: str, redo: list[int] | None, *, defer_all_on_skip: bool = False) -> list[int]:
     """Apply --redo and return the segment numbers preserved for paid task recovery."""
     clips = job.dir / "clips"
     if control._has_symlink_ancestor(clips) or (clips.exists() and not clips.is_dir()):
@@ -1672,9 +1678,12 @@ def invalidate_segments(job: Job, mode: str, redo: list[int] | None) -> list[int
         if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{number}.mp4"):
             skipped.append(number)
             continue
+        invalidated.append((k, rec, number))
+    if skipped and defer_all_on_skip:
+        return sorted(skipped)
+    for _, _, number in invalidated:
         for filename in (f"seg{number}.mp4", f"seg{number}-last.jpg"):
             control.safe_child_exists(clips, filename)
-        invalidated.append((k, rec, number))
     job.state["segs"].update((key, record) for key, record, _ in invalidated)
     job.save(durable=bool(invalidated))
     for _, _, number in invalidated:
@@ -1825,7 +1834,7 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
         and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None
         and not (pause_check is not None and pause_check())
     ):
-        skipped_redo = invalidate_segments(job, mode, redo)
+        skipped_redo = invalidate_segments(job, mode, redo, defer_all_on_skip=True)
         if skipped_redo:
             job.log("[WARN]", message("film_redo_deferred", segments=", ".join(map(str, skipped_redo))))
             no_assemble = True
@@ -1840,7 +1849,8 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
     if drain_only or skipped_redo:
         frame_kw["drain_only"] = True
     try:
-        failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
+        failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks or bool(skipped_redo),
+                                optimize_storyboard=optimize, **frame_kw)
     except control.JobPaused:
         if any(_has_inflight_task(job, s) for s in segs):
             stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
