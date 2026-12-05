@@ -52,11 +52,11 @@ def _has_node_warning(text: str) -> bool:
 class LogAlertTracker:
     """Plain-text log classifier with Python traceback continuation inheritance."""
 
-    def __init__(self, *, warn: int = 0, error: int = 0, seq: int | None = None):
+    def __init__(self, *, warn: int = 0, error: int = 0, seq: int | None = None, in_traceback: bool = False):
         self._warn = int(warn)
         self._error = int(error)
         self._seq = int(warn + error) if seq is None else int(seq)
-        self._in_traceback = False
+        self.in_traceback = in_traceback
 
     @property
     def seq(self) -> int:
@@ -70,17 +70,17 @@ class LogAlertTracker:
         raw = line.rstrip("\r\n")
         stripped = raw.strip()
         if stripped == "Traceback (most recent call last):":
-            self._in_traceback = True
+            self.in_traceback = True
             self._error += 1
             self._seq += 1
             return "error"
-        if self._in_traceback:
+        if self.in_traceback:
             if not stripped:
-                self._in_traceback = False
+                self.in_traceback = False
                 return "info"
             if raw.startswith((" ", "\t")) or stripped.startswith('File "'):
                 return "error"
-            self._in_traceback = False
+            self.in_traceback = False
             return "error"
         if not stripped or stripped.startswith("JOB_PAUSED:"):
             return "info"
@@ -257,6 +257,8 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing non-regular lock file: {lock_path}")
+        if st.st_nlink != 1:
+            raise OSError(f"Refusing hardlinked lock file: {lock_path}")
     except BaseException:
         try:
             os.close(fd)
@@ -270,6 +272,9 @@ def write_posix_worker_lock_meta(fd: int, payload: dict) -> None:
     """Store ownership metadata while holding the worker flock."""
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         if os.write(fd, raw) != len(raw):
@@ -282,7 +287,9 @@ def write_posix_worker_lock_meta(fd: int, payload: dict) -> None:
 
 def clear_posix_worker_lock_meta(fd: int) -> None:
     try:
-        os.ftruncate(fd, 0)
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            os.ftruncate(fd, 0)
     except OSError:
         pass
 
@@ -353,7 +360,9 @@ def safe_read_json(
     return parsed, False
 
 
-def safe_read_text_bounded(path: Path | str, *, max_bytes: int = 2 * 1024 * 1024) -> str:
+def safe_read_text_bounded(
+    path: Path | str, *, max_bytes: int = 2 * 1024 * 1024, redactions: tuple[bytes, ...] = (),
+) -> str:
     """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
     target = path if isinstance(path, Path) else Path(path)
     if is_reparse_or_symlink(target):
@@ -372,8 +381,23 @@ def safe_read_text_bounded(path: Path | str, *, max_bytes: int = 2 * 1024 * 1024
             st = os.fstat(handle.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return ""
-            raw_bytes = handle.read(max_bytes)
-        return raw_bytes.decode("utf-8", errors="replace")
+            overlap = max(map(len, redactions), default=0)
+            if overlap > max_bytes:
+                return ""
+            raw_bytes = handle.read(max_bytes + overlap)
+        if not redactions:
+            return raw_bytes.decode("utf-8", errors="replace")
+        pieces = bytearray()
+        cursor = 0
+        for match in re.finditer(b"|".join(map(re.escape, redactions)), raw_bytes):
+            if match.start() >= max_bytes:
+                break
+            pieces.extend(raw_bytes[cursor:match.start()])
+            pieces.extend(b"[REDACTED]")
+            cursor = match.end()
+        pieces.extend(raw_bytes[cursor:max_bytes])
+        bounded = pieces[:max_bytes].decode("utf-8", errors="replace")
+        return bounded.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
     except OSError:
         return ""
     finally:
@@ -404,7 +428,19 @@ def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
     return resolved
 
 
-def _open_safe_dir_fd(directory: Path | str) -> int:
+def _open_traversal_fd(part: str, *, dir_fd: int | None = None, readable: bool = False) -> int:
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    search = 0 if readable else getattr(os, "O_SEARCH", 0)
+    try:
+        return os.open(part, flags | search | os.O_RDONLY, dir_fd=dir_fd)
+    except OSError as exc:
+        path_only = 0 if readable else getattr(os, "O_PATH", 0)
+        if exc.errno != errno.EACCES or not path_only:
+            raise
+        return os.open(part, flags | path_only, dir_fd=dir_fd)
+
+
+def _open_safe_dir_fd(directory: Path | str, *, readable: bool = False) -> int:
     """Traverse every path component of directory with O_DIRECTORY|O_NOFOLLOW and return its dir_fd."""
     raw_dir = os.fspath(directory)
     if "\x00" in raw_dir or ".." in Path(raw_dir).parts:
@@ -413,12 +449,11 @@ def _open_safe_dir_fd(directory: Path | str) -> int:
     parts = norm.parts
     if not parts:
         raise PermissionError("unsafe directory path")
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    dfd = _open_traversal_fd(parts[0], readable=readable and len(parts) == 1)
     try:
-        for part in parts[1:]:
+        for index, part in enumerate(parts[1:], start=1):
             try:
-                nxt = os.open(part, dir_flags, dir_fd=dfd)
+                nxt = _open_traversal_fd(part, dir_fd=dfd, readable=readable and index == len(parts) - 1)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise PermissionError(f"unsafe symlinked path component: {part}") from exc
@@ -509,7 +544,7 @@ def safe_unlink_child(parent_dir: Path | str, name: str) -> None:
 def safe_list_children(directory: Path | str) -> list[str]:
     """List names in a directory opened without following links."""
     if _supports_posix_dir_fd_ops() and os.listdir in os.supports_fd:
-        dfd = _open_safe_dir_fd(directory)
+        dfd = _open_safe_dir_fd(directory, readable=True)
         try:
             return os.listdir(dfd)
         finally:
@@ -557,7 +592,7 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    if _supports_posix_dir_fd_ops():
+    if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
         parent_dfd = _open_safe_dir_fd(parent_str)
         fd = -1
         created_tmp = False
@@ -580,7 +615,7 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
                     raise OSError(f"Refusing symlink or reparse write target: {target_str}")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, base_name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+            _replace_at(tmp_name, base_name, parent_dfd)
             created_tmp = False
         except BaseException:
             if fd >= 0:
@@ -653,19 +688,26 @@ def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
 
 
 _DIR_FD_SUPPORTS = getattr(os, "supports_dir_fd", set())
-_POSIX_DIR_FD_CAPABLE = bool(
+_POSIX_TRAVERSAL_CAPABLE = bool(
     os.open in _DIR_FD_SUPPORTS
     and os.lstat in _DIR_FD_SUPPORTS
     and os.unlink in _DIR_FD_SUPPORTS
-    and (os.replace in _DIR_FD_SUPPORTS or os.rename in _DIR_FD_SUPPORTS)
     and os.mkdir in _DIR_FD_SUPPORTS
     and hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
 )
+_POSIX_DIR_FD_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.replace in _DIR_FD_SUPPORTS
+_POSIX_RENAME_AT_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.rename in _DIR_FD_SUPPORTS
+
+
+def _replace_at(source: str, destination: str, dfd: int) -> None:
+    # CPython can register renameat only under os.rename. POSIX rename replaces a regular destination atomically.
+    replace = os.replace if _POSIX_DIR_FD_CAPABLE else os.rename
+    replace(source, destination, src_dir_fd=dfd, dst_dir_fd=dfd)
 
 
 def _supports_posix_dir_fd_ops() -> bool:
-    return os.name != "nt" and _POSIX_DIR_FD_CAPABLE
+    return os.name != "nt" and _POSIX_TRAVERSAL_CAPABLE
 
 
 def _open_safe_inputs_dir_fd(out_dir: Path | str, *, create_inputs: bool = False) -> int:
@@ -680,12 +722,11 @@ def _open_safe_inputs_dir_fd(out_dir: Path | str, *, create_inputs: bool = False
     parts = norm.parts
     if not parts:
         raise PermissionError("unsafe output_dir")
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    dfd = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    dfd = _open_traversal_fd(parts[0])
     try:
         for part in (*parts[1:], "inputs"):
             try:
-                nxt = os.open(part, dir_flags, dir_fd=dfd)
+                nxt = _open_traversal_fd(part, dir_fd=dfd)
             except FileNotFoundError:
                 if not create_inputs:
                     raise
@@ -694,7 +735,7 @@ def _open_safe_inputs_dir_fd(out_dir: Path | str, *, create_inputs: bool = False
                 except FileExistsError:
                     pass
                 try:
-                    nxt = os.open(part, dir_flags, dir_fd=dfd)
+                    nxt = _open_traversal_fd(part, dir_fd=dfd)
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                         raise PermissionError(f"unsafe symlinked path component: {part}") from exc
@@ -822,7 +863,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    if _supports_posix_dir_fd_ops():
+    if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
         root = Path(job_dir)
         if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
             raise OSError(f"Refusing symlinked job directory: {root}")
@@ -850,7 +891,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
                     raise OSError(f"Refusing symlinked control file: {ctrl_path}")
             except FileNotFoundError:
                 pass
-            os.replace(tmp_name, "control.json", src_dir_fd=inputs_dfd, dst_dir_fd=inputs_dfd)
+            _replace_at(tmp_name, "control.json", inputs_dfd)
             created_tmp = False
         except BaseException:
             if fd >= 0:

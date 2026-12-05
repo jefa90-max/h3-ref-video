@@ -452,6 +452,10 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
             job.log('frame', key, f'¥{cny:.3f}')
         except control.JobPaused:
             return
+        except config.MissingConfiguration as exc:
+            if not drain_only:
+                raise
+            failure(key, exc)
         except Exception as exc:
             failure(key, exc)
 
@@ -764,6 +768,10 @@ def gen_segment(
     except (comfy.DispatchAbortedError, control.JobPaused):
         raise
     except (Exception, SystemExit) as exc:
+        if isinstance(exc, config.MissingConfiguration) and _is_drain_only():
+            job.put('segs', str(seg['idx']), error=str(exc))
+            job.log('failed', f"seg{seg['idx'] + 1}", str(exc))
+            raise control.JobPaused(control_path=control.control_file(control_dir or job.dir)) from exc
         rec = job.state['segs'].get(str(seg['idx']), {})
         if not rec.get('terminal_failed'):
             job.put('segs', str(seg['idx']), error=message('segment_generation_failed', number=seg['idx'] + 1,
@@ -981,6 +989,11 @@ def _generate_segment(
         backend = comfy if provider_name == "comfyui" else rh
         if provider_name == "comfyui" and not endpoint_url:
             endpoint_url = str(rec.get("comfyui_url") or "").strip() or (_safe_video_settings()["comfyui_url"] or None)
+        if provider_name == "comfyui" and _is_drain_only():
+            if not endpoint_url:
+                raise config.MissingConfiguration("ComfyUI: missing COMFYUI_URL")
+            if config.comfy_requires_api_key(endpoint_url) and not config.comfy_key():
+                raise config.MissingConfiguration("ComfyUI: missing COMFYUI_API_KEY")
         ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
         extra_provider = {"provider": provider_name, **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {})}
         job.put("segs", str(i), phase="poll")
@@ -1032,7 +1045,7 @@ def _generate_segment(
                 node_pool.mark_unhealthy(endpoint_url, str(err or "prompt lost")[:120])
                 if leased_endpoint == endpoint_url:
                     leased_endpoint = None
-            job.put("segs", str(i), terminal_failed=True, error=err, **extra_provider)
+            job.put("segs", str(i), terminal_failed=True, submission_unknown=False, error=err, **extra_provider)
             if err:
                 job.log("failed", f"seg{i + 1}", str(err))
             raise RuntimeError(_terminal_failed_message(i + 1, job.file, err))

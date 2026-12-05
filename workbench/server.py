@@ -23,7 +23,7 @@ from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import (
     array, has_alternate_drain_work, invalid, needed_video_providers,
-    resumable_comfyui_state, text, verify_image,
+    resumable_comfyui_state, text, verify_image, video_provider_missing_keys,
 )
 from .jobs import (
     ARTIFACT_TYPES,
@@ -253,7 +253,7 @@ def create_app(storage=None, env_path=None):
         video_providers = needed_video_providers(job_request, job_env)
         if "comfyui" not in video_providers:
             return
-        allow_partial_drain = has_alternate_drain_work(job_request, video_providers)
+        allow_partial_drain = has_alternate_drain_work(job_request, video_providers, job_env)
         lang = job_request.get("lang") or language()
         env_with_lang = {**job_env, "H3_LANG": lang}
         with use_lang(lang):
@@ -305,6 +305,8 @@ def create_app(storage=None, env_path=None):
                 probe_env = {**env_with_lang, "COMFYUI_URL": config.format_endpoint_urls(probe_urls)}
             else:
                 probe_env = env_with_lang
+            if allow_partial_drain and video_provider_missing_keys("comfyui", probe_env):
+                return
             probe = colab_runtime.probe_comfyui(probe_env)
             if probe["online"]:
                 if not _can_probe_comfy():

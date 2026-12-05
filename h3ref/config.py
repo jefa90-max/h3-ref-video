@@ -81,10 +81,14 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default.strip()
 
 
+class MissingConfiguration(SystemExit):
+    """A required environment setting is absent."""
+
+
 def need(name: str, what: str) -> str:
     v = env(name)
     if not v:
-        raise SystemExit(f"缺少 {name}（{what}）：写进仓库根目录的 .env，或者 export {name}=…；格式见 .env.example")
+        raise MissingConfiguration(f"缺少 {name}（{what}）：写进仓库根目录的 .env，或者 export {name}=…；格式见 .env.example")
     return v
 
 

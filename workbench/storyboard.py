@@ -358,10 +358,11 @@ def review_status(request, descriptions):
 
 def save_frame_failure(request, pending, error, moderation_error):
     out = Path(request["output_dir"])
-    pending.update(error=error, task_failed=True, moderation_error=moderation_error)
+    recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
+    pending.update(error=error, task_failed=True, moderation_error=moderation_error, **recovered)
     write_json(out / "inputs" / "frame-edit.json", pending)
     film.Job(out).put("frames", pending["key"], error=error, task=pending.get("task"),
-                      task_failed=True, moderation_error=moderation_error, failed_prompt=pending["prompt"])
+                      task_failed=True, moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
 
 
 def regenerate(request):
@@ -422,6 +423,7 @@ def regenerate(request):
             try:
                 record(error=None)
                 if pending.get("task"):
+                    record(submission_unknown=False, submission_attempt=None)
                     status = frames.poll(pending["task"])
                     if status["state"] == "failed":
                         if status.get("moderation_failed") or frames.is_moderation_error(status.get("error")):
@@ -470,6 +472,8 @@ def regenerate(request):
     updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
                "cny": total_cny, "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
+    recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
+    updated.update(recovered)
     if "character_reference_paths" in pending:
         updated["character_reference_paths"] = pending["character_reference_paths"]
     if request["demo"]:
@@ -482,7 +486,7 @@ def regenerate(request):
     else:
         job = film.Job(out)
         job.put("frames", pending["key"], **updated)
-    record(applied=True)
+    record(applied=True, **recovered)
     print(message("frame_done", request["lang"], frame=pending["key"]), flush=True)
 
 

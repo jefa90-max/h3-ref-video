@@ -85,9 +85,13 @@ def staged_clip_ready(pending, staged):
 def _staged_edit_requires_recovery(pending, staged):
     return bool(
         pending.get('publishing') or pending.get('generated')
-        or staged.get('submission_unknown') or task_unresolved(staged)
-        or staged.get('file') or staged.get('cny') is not None
+        or (staged.get('submission_unknown') and not staged.get('task'))
+        or task_unresolved(staged) or _staged_clip_uncommitted(staged)
     )
+
+
+def _staged_clip_uncommitted(staged):
+    return bool(not staged.get('terminal_failed') and (staged.get('file') or staged.get('cny') is not None))
 
 
 def pending_edit_locked(request, context):
@@ -95,6 +99,9 @@ def pending_edit_locked(request, context):
     if not pending or pending.get('applied'):
         return False
     # Load staged data even if the edit no longer matches the live segment.
+    if not _valid_segment_number(pending.get('number')):
+        context['state_unreadable'] = True
+        return False
     attempt_record(request, context, pending.get('number'))
     return _staged_edit_requires_recovery(pending, context.get('staged') or {})
 
@@ -1021,6 +1028,9 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         version = file_version(path, out, context) if path else None
         pair = prompt_pair(record, out, number, context)
         pending, staged = attempt_record(request, context, number)
+        raw_pending = context['pending']
+        if raw_pending.get('number') == number and pending_edit_locked(request, context):
+            pending, staged = raw_pending, context.get('staged') or {}
         rw_pending = pending_rewrite_for_segment(context, number)
         raw_unapplied = record.get('unapplied_edit')
         if raw_unapplied is not None and not isinstance(raw_unapplied, dict):
@@ -1031,7 +1041,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         attempted = staged if pending else record
         unknown = bool(attempted.get('submission_unknown') and not attempted.get('task'))
         task_pending = task_unresolved(attempted)
-        publishing = bool(staged_clip_ready(pending, staged))
+        publishing = bool(pending and (staged_clip_ready(pending, staged) or _staged_clip_uncommitted(staged)))
         live_pending = bool(pending and (publishing or task_pending or unknown))
         rw_active = bool(rw_pending and not live_pending)
         error = (rw_pending.get('error') if rw_active else None) or pending.get('error') or rw_pending.get('error') or attempted.get('error') or unapplied.get('error')
@@ -1212,24 +1222,14 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
     selected_segment(request, number)
     out = Path(request['output_dir'])
     context = read_context(request)
-    _require_readable_context(request, context, number=number)
+    _ensure_no_locked_segments(request, context, target_number=number)
     previous = context['records'].get(str(number - 1), {})
-    other = context['pending']
-    other_num = other.get('number') if isinstance(other, dict) else None
-    if other and not other.get('applied') and other_num != number:
-        if not _valid_segment_number(other_num):
-            raise InputError('segment_changed', number=number)
-        other_pending, other_record = attempt_record(request, context, other_num)
-        _require_readable_context(request, context, number=other_num)
-        if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
-            raise InputError('segment_locked', number=other_num)
+    _require_unlocked_pending_edit(request, context)
     pending, staged = attempt_record(request, context, number)
     _require_readable_context(request, context, number=number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
-    if staged_clip_ready(pending, staged):
-        raise InputError('segment_publishing', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
     pair = prompt_pair(previous, out, number, context)
@@ -1501,18 +1501,18 @@ def _require_readable_context(request, context, *, number=None):
 
 
 def require_committed_publication(request):
-    context = read_context(request)
+    _require_unlocked_pending_edit(request, read_context(request))
+
+
+def _require_unlocked_pending_edit(request, context, *, publishing_error=True):
+    locked = pending_edit_locked(request, context)
     _require_readable_context(request, context)
-    pending = context['pending']
-    if pending and not pending.get('applied'):
-        pnum = pending.get('number')
-        if pending.get('publishing') or pending.get('generated'):
-            raise InputError('segment_publishing', number=pnum if _valid_segment_number(pnum) else (request.get('segment') or 1))
-        if _valid_segment_number(pnum):
-            pend_seg, staged_rec = attempt_record(request, context, pnum)
-            _require_readable_context(request, context, number=pnum)
-            if staged_clip_ready(pend_seg, staged_rec):
-                raise InputError('segment_publishing', number=pnum)
+    if locked:
+        pending = context['pending']
+        staged = context.get('staged') or {}
+        if publishing_error and (staged_clip_ready(pending, staged) or _staged_clip_uncommitted(staged)):
+            raise InputError('segment_publishing', number=pending['number'])
+        raise InputError('segment_locked', number=pending['number'])
 
 
 def prepare_assembly(request, version):
@@ -1587,12 +1587,7 @@ def _ensure_no_locked_segments(request, context, *, target_number=None):
     other = context['pending']
     other_num = other.get('number') if isinstance(other, dict) else None
     if other and not other.get('applied') and (target_number is None or other_num != target_number):
-        if not _valid_segment_number(other_num):
-            raise InputError('segment_changed', number=target_number or 1)
-        other_pending, other_record = attempt_record(request, context, other_num)
-        _require_readable_context(request, context, number=other_num)
-        if other.get('publishing') or other.get('generated') or staged_clip_ready(other_pending, other_record) or task_unresolved(other_record) or (other_record.get('submission_unknown') and not other_record.get('task')):
-            raise InputError('segment_locked', number=other_num)
+        _require_unlocked_pending_edit(request, context, publishing_error=False)
 
 
 def _prompt_rewrite_json_max_bytes() -> int:
@@ -1665,14 +1660,13 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     out = Path(request['output_dir'])
     context = read_context(request)
     _ensure_no_locked_segments(request, context, target_number=number)
+    _require_unlocked_pending_edit(request, context)
     previous = context['records'].get(str(number - 1), {})
     pending, staged = attempt_record(request, context, number)
     _require_readable_context(request, context, number=number)
     attempted = staged if pending else previous
     if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
         raise InputError('segment_locked', number=number)
-    if staged_clip_ready(pending, staged):
-        raise InputError('segment_publishing', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
     pair = prompt_pair(previous, out, number, context)
@@ -1770,8 +1764,6 @@ def prepare_rewrite_prompts(request, scope='missing'):
         attempted = staged if pending else rec
         if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
             raise InputError('segment_locked', number=number)
-        if staged_clip_ready(pending, staged):
-            raise InputError('segment_publishing', number=number)
     raw_pending = context['pending']
     pending_source_override = {}
     if raw_pending and not raw_pending.get('applied') and isinstance(raw_pending.get('number'), int):
@@ -1916,6 +1908,8 @@ def _execute_rewrite_targets(request):
                 rec['clip_prompts'] = {'zh': prev_pair['source'], 'h3': prev_pair['h3']}
             existing_seg_edit = read_json(out / 'inputs' / 'segment-edit.json', {})
             unlink_seg_edit = bool(existing_seg_edit and not existing_seg_edit.get('applied') and existing_seg_edit.get('number') == number)
+            if unlink_seg_edit:
+                require_committed_publication(request)
             if unlink_seg_edit and not has_clip:
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg_edit, index)
                 if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec):

@@ -1134,36 +1134,34 @@ def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
                 staged_rec = {}
             else:
                 staged_rec = raw_staged_rec or {}
-            active_rec = (raw_segs or {}).get(str(number - 1)) if isinstance((raw_segs or {}).get(str(number - 1)), dict) else {}
-            if not segments.pending_superseded(active_rec, seg_edit, staged_rec):
-                if seg_edit.get("publishing") or seg_edit.get("generated"):
-                    blocking.append({
-                        "kind": "segment_edit", "key_or_number": number,
-                        "provider": staged_rec.get("provider") or "runninghub",
-                        "state": "publishing" if seg_edit.get("publishing") else "generated",
-                        "task_id": str(staged_rec["task"]) if staged_rec.get("task") else None,
-                        "file": "inputs/segment-edit.json",
-                    })
-                elif staged_rec.get("submission_unknown") and not staged_rec.get("task"):
-                    blocking.append({
-                        "kind": "segment_edit", "key_or_number": number,
-                        "provider": staged_rec.get("provider") or "runninghub",
-                        "state": "submission_unknown", "task_id": None, "file": staged_rel,
-                    })
-                elif segments.task_unresolved(staged_rec):
-                    blocking.append({
-                        "kind": "segment_edit", "key_or_number": number,
-                        "provider": staged_rec.get("provider") or "runninghub",
-                        "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
-                    })
-                elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or staged_rec.get("cny") is not None):
-                    blocking.append({
-                        "kind": "segment_edit", "key_or_number": number,
-                        "provider": staged_rec.get("provider") or "runninghub",
-                        "state": "generated",
-                        "task_id": str(staged_rec["task"]) if staged_rec.get("task") else None,
-                        "file": staged_rel,
-                    })
+            if seg_edit.get("publishing") or seg_edit.get("generated"):
+                blocking.append({
+                    "kind": "segment_edit", "key_or_number": number,
+                    "provider": staged_rec.get("provider") or "runninghub",
+                    "state": "publishing" if seg_edit.get("publishing") else "generated",
+                    "task_id": str(staged_rec["task"]) if staged_rec.get("task") else None,
+                    "file": "inputs/segment-edit.json",
+                })
+            elif staged_rec.get("submission_unknown") and not staged_rec.get("task"):
+                blocking.append({
+                    "kind": "segment_edit", "key_or_number": number,
+                    "provider": staged_rec.get("provider") or "runninghub",
+                    "state": "submission_unknown", "task_id": None, "file": staged_rel,
+                })
+            elif segments.task_unresolved(staged_rec):
+                blocking.append({
+                    "kind": "segment_edit", "key_or_number": number,
+                    "provider": staged_rec.get("provider") or "runninghub",
+                    "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
+                })
+            elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or staged_rec.get("cny") is not None):
+                blocking.append({
+                    "kind": "segment_edit", "key_or_number": number,
+                    "provider": staged_rec.get("provider") or "runninghub",
+                    "state": "generated",
+                    "task_id": str(staged_rec["task"]) if staged_rec.get("task") else None,
+                    "file": staged_rel,
+                })
 
     return blocking, unreadable
 
@@ -1347,7 +1345,9 @@ class Jobs:
                     record.update(status="interrupted", error=message("interrupted", record.get("lang", "en")))
                 dirty = True
             elif record.get("cleanup_failed"):
+                prev_log_offset = record.get("log_alert_offset")
                 self._replay_log_alerts_from_disk(record["id"], record)
+                dirty = record.get("log_alert_offset") != prev_log_offset
                 out_dir = record.get("output_dir")
                 if os.name != "nt":
                     pid = record.get("pid")
@@ -1410,7 +1410,16 @@ class Jobs:
             self.records[record["id"]] = record
             self._record_generation[record["id"]] = 1
         for jid, op_id, pid, pid_id, out_dir, rs in pending_orphan_stops:
-            self._spawn_orphan_stop_recovery(jid, op_id, pid, pid_id, out_dir, rs)
+            try:
+                self._spawn_orphan_stop_recovery(jid, op_id, pid, pid_id, out_dir, rs)
+            except RuntimeError:
+                self._run_states.pop(jid, None)
+                rec = self.records[jid]
+                rec.update(status="interrupted", error=message("interrupted", rec.get("lang", "en")))
+                try:
+                    self.save(rec)
+                except OSError:
+                    pass
         atexit.register(self.close)
 
     def _wait_submission_unknown_grace(self, identifier, out_dir, kind, is_alive, *, record=None) -> None:
@@ -1450,7 +1459,7 @@ class Jobs:
             )
 
     def _spawn_orphan_stop_recovery(self, identifier, expected_op, pid, pid_identity, out_dir, run_state):
-        """Complete a pre-restart /stop for a verified live orphan worker without dropping it to interrupted."""
+        """Complete a stop request for an orphan worker after verifying process ownership."""
         def _recover():
             err_text = None
             cleanup_failed = False
@@ -1575,24 +1584,44 @@ class Jobs:
             return
         try:
             file_size = os.fstat(fd).st_size
-            if file_size <= 0:
-                return
-            start_pos = max(0, file_size - max_bytes)
-            raw = self._fd_read_at(fd, start_pos, file_size - start_pos)
-            if start_pos > 0:
-                nl = raw.find(b"\n")
-                raw = raw[nl + 1:] if nl != -1 else b""
-            if not raw:
-                return
-            tracker = control.LogAlertTracker()
-            tracker.feed_text(raw.decode("utf-8", errors="replace"))
+            saved_offset = record.get("log_alert_offset")
+            incremental = type(saved_offset) is int and 0 <= saved_offset <= file_size
+            tracker = control.LogAlertTracker(in_traceback=incremental and record.get("log_alert_in_traceback") is True)
+            if incremental:
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    stream.seek(saved_offset)
+                    position = saved_offset
+                    discard_tail = False
+                    while position < file_size:
+                        raw = stream.readline(min(65536, file_size - position))
+                        if not raw:
+                            break
+                        position += len(raw)
+                        if not discard_tail:
+                            tracker.feed_text(raw.decode("utf-8", errors="replace"))
+                        discard_tail = not raw.endswith(b"\n")
+                    file_size = position
+            else:
+                start_pos = max(0, file_size - max_bytes)
+                raw = self._fd_read_at(fd, start_pos, file_size - start_pos)
+                if start_pos > 0 and self._fd_read_at(fd, start_pos - 1, 1) != b"\n":
+                    nl = raw.find(b"\n")
+                    raw = raw[nl + 1:] if nl != -1 else b""
+                tracker.feed_text(raw.decode("utf-8", errors="replace"))
             prev_counts = record.get("log_alert_counts") if isinstance(record.get("log_alert_counts"), dict) else {}
             prev_warn = int(prev_counts.get("warn") or 0)
             prev_err = int(prev_counts.get("error") or 0)
             prev_seq = int(record.get("log_alert_seq") or 0)
-            new_warn = max(prev_warn, tracker.counts["warn"])
-            new_err = max(prev_err, tracker.counts["error"])
-            new_seq = max(prev_seq, tracker.seq, new_warn + new_err)
+            if incremental:
+                new_warn = prev_warn + tracker.counts["warn"]
+                new_err = prev_err + tracker.counts["error"]
+                new_seq = prev_seq + tracker.seq
+            else:
+                new_warn = max(prev_warn, tracker.counts["warn"])
+                new_err = max(prev_err, tracker.counts["error"])
+                new_seq = max(prev_seq, tracker.seq, new_warn + new_err)
+            record["log_alert_offset"] = file_size
+            record["log_alert_in_traceback"] = tracker.in_traceback
             if new_seq != prev_seq or new_warn != prev_warn or new_err != prev_err:
                 record["log_alert_seq"] = new_seq
                 record["log_alert_counts"] = {"warn": new_warn, "error": new_err}
@@ -1612,6 +1641,7 @@ class Jobs:
                 warn=int(counts.get("warn") or 0),
                 error=int(counts.get("error") or 0),
                 seq=int((record or {}).get("log_alert_seq") or 0),
+                in_traceback=(record or {}).get("log_alert_in_traceback") is True,
             )
             self._log_trackers[identifier] = tracker
         return tracker
@@ -1678,18 +1708,23 @@ class Jobs:
             if live_rec is None:
                 return
             rec = record if (record is not None and record is live_rec) else live_rec
+            log_offset = None
             try:
                 fd = self._open_safe_log_fd(identifier, for_append=True)
                 if fd is not None:
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(redacted.encode("utf-8"))
                         handle.flush()
+                        log_offset = handle.tell()
             except (OSError, InputError):
                 pass
             tracker = self._log_tracker_for(identifier, rec)
             tracker.feed_text(redacted)
             rec["log_alert_seq"] = tracker.seq
             rec["log_alert_counts"] = tracker.counts
+            if log_offset is not None:
+                rec["log_alert_offset"] = log_offset
+                rec["log_alert_in_traceback"] = tracker.in_traceback
             self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
             if rec.get("status") in SETTLED_STATUSES:
                 self.invalidate_summary_cache(identifier)
@@ -1767,6 +1802,7 @@ class Jobs:
             chunks: list[str] = []
             cursor = start_offset
             budget = int(limit)
+            max_line_scan = max(budget + 1, 256 * 1024)
 
             # Realign mid-line incoming cursor to redact enclosing line safely without duplicating prefix text.
             if cursor > 0:
@@ -1791,14 +1827,14 @@ class Jobs:
                     if line_start is None and scan_pos == 0:
                         line_start = 0
                     if line_start is None:
-                        line_end, tail_len, _ = self._scan_line_end(fd, cursor, file_size)
+                        line_end, tail_len, _ = self._scan_line_end(fd, cursor, file_size, max_line_scan)
                         reported_len = max_back + tail_len
                         chunks.append(f"[line truncated: {reported_len} bytes]\n")
                         cursor = line_end
                         budget = 0
                     else:
                         # Scan forward from true line_start to find the end of this enclosing line.
-                        line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size)
+                        line_end, line_len, reached_nl = self._scan_line_end(fd, line_start, file_size, max_line_scan)
                         if not reached_nl and status in ACTIVE_STATUSES and line_end == file_size and line_len <= limit:
                             _remember_cursor(start_offset)
                             return {
@@ -1837,8 +1873,7 @@ class Jobs:
                 else:
                     if cursor + len(raw) < file_size:
                         if cursor == start_offset:
-                            # Single logical line exceeds limit: consume entire line to guarantee forward progress.
-                            line_end, line_len, _ = self._scan_line_end(fd, cursor, file_size)
+                            line_end, line_len, _ = self._scan_line_end(fd, cursor, file_size, max_line_scan)
                             chunks.append(f"[line truncated: {line_len} bytes]\n")
                             cursor = line_end
                     else:
@@ -1886,10 +1921,11 @@ class Jobs:
         return os.read(fd, size)
 
     @classmethod
-    def _scan_line_end(cls, fd: int, line_start: int, file_size: int) -> tuple[int, int, bool]:
+    def _scan_line_end(cls, fd: int, line_start: int, file_size: int, max_bytes: int) -> tuple[int, int, bool]:
         pos = line_start
-        while pos < file_size:
-            buf = cls._fd_read_at(fd, pos, min(65536, file_size - pos))
+        scan_end = min(file_size, line_start + max_bytes)
+        while pos < scan_end:
+            buf = cls._fd_read_at(fd, pos, min(65536, scan_end - pos))
             if not buf:
                 break
             idx = buf.find(b"\n")
@@ -1897,7 +1933,7 @@ class Jobs:
                 end = pos + idx + 1
                 return end, end - line_start, True
             pos += len(buf)
-        return file_size, file_size - line_start, False
+        return pos, pos - line_start, False
 
     def artifacts(self, record, context=None):
         out = Path(record["output_dir"])
@@ -2161,7 +2197,10 @@ class Jobs:
         if (
             has_inflight_frame
             and (has_unknown_frame or result.get("can_resume_video") is False)
-            and not (op == "frame" and (active_frame.get("submission_unknown") or active_frame.get("downloaded")))
+            and not (
+                op == "frame"
+                and ((active_frame.get("submission_unknown") and not active_frame.get("task")) or active_frame.get("downloaded"))
+            )
             and not result.get("state_unreadable")
             and record["status"] in SETTLED_STATUSES
         ):
@@ -2210,6 +2249,11 @@ class Jobs:
                     self.invalidate_summary_cache(identifier)
             record = dict(live_rec)
             result = {k: v for k, v in record.items() if k not in ("pid", "lang", "state_seeded")}
+            result["can_stop"] = record["status"] in ACTIVE_STATUSES or (
+                record["status"] == "interrupted"
+                and not record.get("stop_requested")
+                and self._record_owns_live_process(record, mutate_stale=False, _held_lock_dir=_held_lock_dir)[0]
+            )
             if not full:
                 return result
         from . import segments
@@ -2250,7 +2294,9 @@ class Jobs:
             result["logs"] = None
         report = next((a for a in artifacts if a["name"] == "report.md"), None)
         safe_report = segments.is_safe_output_artifact_path(out, "report.md") if report else None
-        result["report"] = self.redact(control.safe_read_text_bounded(safe_report)) if safe_report else ""
+        with self.lock:
+            report_redactions = tuple(sorted((value.encode() for value in self.secrets), key=len, reverse=True))
+        result["report"] = control.safe_read_text_bounded(safe_report, redactions=report_redactions) if safe_report else ""
         result["artifacts"] = artifacts
         frames_done = sum(a["name"].startswith("frames/") for a in artifacts)
         clips_done = sum(a["name"].startswith("clips/") and a["kind"] == "video" for a in artifacts)
@@ -2679,7 +2725,7 @@ class Jobs:
                     result["can_resume_video"] = False
                 result["can_continue"] = False
                 result["review_needed"] = False
-            if result["can_continue"] and record["status"] != "succeeded":
+            if result["can_continue"]:
                 has_locked_frame_edit = bool(
                     active_frame
                     and (
@@ -3403,16 +3449,11 @@ class Jobs:
                 if not description or not (Path(description["path"]).is_file() or has_frame_failure):
                     raise InputError("not_found", value=key)
                 seg_context = segments.read_context({"output_dir": str(out)})
-                if seg_context.get("state_unreadable"):
+                seg_locked = segments.pending_edit_locked(request, seg_context)
+                if seg_context.get("state_unreadable") or seg_context.get("staged_bad"):
                     raise InputError("frame_operation")
-                seg_pending = seg_context["pending"]
-                if seg_pending and not seg_pending.get("applied"):
-                    pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
-                    if (seg_pending.get("publishing") or seg_pending.get("generated")
-                            or segments.staged_clip_ready(pend_seg, pending_staged)
-                            or segments.task_unresolved(pending_staged)
-                            or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
-                        raise InputError("segment_locked", number=seg_pending.get("number"))
+                if seg_locked:
+                    raise InputError("segment_locked", number=seg_context["pending"]["number"])
                 affected = ({description["segment"]} if request["frames"] == "shot"
                             else {s["idx"] + 1 for s in planned_segments if s["idx"] + 1 >= description["segment"]})
                 for seg_num in sorted(affected):
@@ -4118,6 +4159,7 @@ class Jobs:
             if record["status"] == "stopped" and operation_id is not None and record.get("operation_id") == operation_id:
                 fallback_rec = dict(record)
                 return 200, self._safe_control_snapshot(identifier, fallback_rec)
+            orphan = False
             if (
                 record["status"] == "interrupted"
                 and record.get("stop_requested")
@@ -4143,42 +4185,42 @@ class Jobs:
                 snap = self._safe_control_snapshot(identifier, dict(record))
                 snap["poll_url"] = f"/api/jobs/{identifier}"
                 return 202, snap
-            if record["status"] not in ACTIVE_STATUSES:
+            if record["status"] == "interrupted":
+                orphan, _ = self._record_owns_live_process(record, mutate_stale=True)
+            if not orphan and record["status"] not in ACTIVE_STATUSES:
                 raise JobControlStateError("job_not_active", status=record["status"])
             run_state = self._run_states.get(identifier)
-            expected_op = record.get("operation_id") or ""
+            previous_op = record.get("operation_id")
+            expected_op = previous_op or (uuid.uuid4().hex if orphan else "")
             prev_status = record["status"]
             if prev_status != "stopping":
                 record["status"] = "stopping"
+                if orphan:
+                    record["operation_id"] = expected_op
                 try:
                     self.save(record)
                 except OSError as exc:
                     record["status"] = prev_status
+                    if orphan and previous_op is None:
+                        record.pop("operation_id", None)
                     raise ControlWriteError(str(exc)) from exc
-                try:
-                    control.write_control_file(
-                        record["output_dir"],
-                        {"action": "stop", "requested_at": time.time(), "operation_id": expected_op},
-                    )
-                except OSError as exc:
-                    # Best-effort control.json on /stop: warn and continue terminating local process tree.
-                    self.append_job_log(
-                        identifier,
-                        f"[WARN] Failed to write stop control file ({type(exc).__name__}: {exc}); continuing local termination.\n",
-                        record=record,
-                    )
                 self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                 self.invalidate_summary_cache(identifier)
             child = self.children.get(identifier)
-            should_spawn = bool(child is not None and run_state is not None and not run_state.stop_started)
+            if orphan:
+                run_state = self._run_states[identifier] = RunState(expected_op)
+            should_spawn = orphan or bool(child is not None and run_state is not None and not run_state.stop_started)
             if should_spawn:
                 run_state.stop_started = True
+            elif prev_status != "stopping":
+                self._write_stop_control(identifier, record, expected_op)
 
         if should_spawn:
-            stop_out_dir = record.get("output_dir")
-            stop_kind = record.get("kind", "film")
-
             def _bg_stop():
+                # Wait until the request has published the stop control file.
+                with self.lock:
+                    stop_out_dir = record.get("output_dir")
+                    stop_kind = record.get("kind", "film")
                 try:
                     # Bounded backend grace when a remote submit is mid-flight (submission_unknown on disk)
                     # so an in-flight provider response can persist its task_id before SIGTERM,
@@ -4235,7 +4277,38 @@ class Jobs:
                                 has_submission_unknown=has_sub_unknown,
                             )
                             run_state.event.set()
-            threading.Thread(target=_bg_stop, daemon=True).start()
+            with self.lock:
+                try:
+                    if orphan:
+                        self._spawn_orphan_stop_recovery(
+                            identifier, expected_op, record.get("pid"), record.get("pid_identity"), record.get("output_dir"), run_state,
+                        )
+                    else:
+                        threading.Thread(target=_bg_stop, daemon=True).start()
+                except BaseException:
+                    run_state.stop_started = False
+                    if orphan and self._run_states.get(identifier) is run_state:
+                        self._run_states.pop(identifier)
+                    cur = self.records.get(identifier)
+                    if (
+                        prev_status != "stopping"
+                        and cur is record
+                        and (cur.get("operation_id") or "") == expected_op
+                        and cur["status"] == "stopping"
+                    ):
+                        cur["status"] = prev_status
+                        if orphan and previous_op is None:
+                            cur.pop("operation_id", None)
+                        try:
+                            self.save(cur)
+                        except OSError:
+                            pass
+                        self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+                        self.invalidate_summary_cache(identifier)
+                    raise
+                if (prev_status != "stopping" and self.records.get(identifier) is record
+                        and (record.get("operation_id") or "") == expected_op and record["status"] == "stopping"):
+                    self._write_stop_control(identifier, record, expected_op)
 
         if run_state is not None and wait_seconds > 0:
             run_state.event.wait(timeout=float(wait_seconds))
@@ -4302,6 +4375,19 @@ class Jobs:
             return 500, payload
         return 200, payload
 
+    def _write_stop_control(self, identifier, record, operation_id):
+        try:
+            control.write_control_file(
+                record["output_dir"],
+                {"action": "stop", "requested_at": time.time(), "operation_id": operation_id},
+            )
+        except OSError as exc:
+            self.append_job_log(
+                identifier,
+                f"[WARN] Failed to write stop control file ({type(exc).__name__}: {exc}); continuing local termination.\n",
+                record=record,
+            )
+
     def delete(self, identifier, *, force=False, acknowledge_unsettled=False):
         if not isinstance(identifier, str) or not JOB_ID_RE.fullmatch(identifier):
             raise InputError("invalid", field="id", value=str(identifier)[:64], reason="choice")
@@ -4342,7 +4428,7 @@ class Jobs:
                     try:
                         os.stat(out_dir)
                     except OSError as exc:
-                        is_perm_err = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                        is_perm_err = exc.errno in (errno.EACCES, errno.EROFS)
                     if not is_perm_err or not archived_succeeded:
                         raise JobControlStateError("job_delete_active")
                     if record.get("demo") and not allow_archived_force:
@@ -4357,7 +4443,7 @@ class Jobs:
                         try:
                             os.stat(inputs_dir)
                         except OSError as exc:
-                            is_inputs_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                            is_inputs_perm = exc.errno in (errno.EACCES, errno.EROFS)
                         if not (is_inputs_perm and allow_archived_force):
                             raise JobControlStateError("job_delete_active")
                     elif inputs_state == "dir":
@@ -4385,13 +4471,17 @@ class Jobs:
                         except BlockingIOError as exc:
                             raise JobControlStateError("job_delete_active") from exc
                         except OSError as exc:
-                            is_readonly_or_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EROFS)
+                            is_readonly_or_perm = exc.errno in (errno.EACCES, errno.EROFS)
                             still_absent = False
                             if lock_confirmed_absent and is_readonly_or_perm:
                                 try:
-                                    os.lstat(lock_path)
-                                except (FileNotFoundError, NotADirectoryError):
-                                    still_absent = True
+                                    dfd = control._open_safe_inputs_dir_fd(out_dir)
+                                    try:
+                                        os.lstat("worker.lock", dir_fd=dfd)
+                                    except FileNotFoundError:
+                                        still_absent = True
+                                    finally:
+                                        os.close(dfd)
                                 except OSError:
                                     still_absent = False
                             if not (
@@ -4602,7 +4692,7 @@ class Jobs:
                             or fe_cur.get("applied")
                             or (
                                 not fe_cur.get("downloaded")
-                                and not fe_cur.get("submission_unknown")
+                                and not (fe_cur.get("submission_unknown") and not fe_cur.get("task"))
                                 and (
                                     not fe_cur.get("task")
                                     or fe_cur.get("task_failed")

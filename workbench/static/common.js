@@ -55,13 +55,18 @@ async function request(url, options = {}) {
   let body = null;
   let rawText = "";
   let parseFailed = false;
+  const noContent = response.status === 204 || response.status === 205;
   if (typeof response.text === "function") {
     rawText = await response.text();
     if (rawText.trim()) {
       try { body = JSON.parse(rawText); } catch { body = null; parseFailed = true; }
+    } else if (response.ok && !noContent) {
+      parseFailed = true;
     }
   } else if (typeof response.json === "function") {
-    try { body = await response.json(); } catch { body = null; parseFailed = true; }
+    if (!noContent) {
+      try { body = await response.json(); } catch { body = null; parseFailed = true; }
+    }
   }
   if (!response.ok || parseFailed) {
     if ((state.config?.VIDEO_PROVIDER || "runninghub") === "comfyui" && !String(url).startsWith("/api/runtime/")) {

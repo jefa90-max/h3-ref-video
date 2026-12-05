@@ -225,6 +225,9 @@ def _max_slot_logs(environ=None) -> int:
     return max(MIN_SLOT_LOGS, min(MAX_SLOT_LOGS_CEILING, parsed))
 
 
+_OUTPUT_TRUNCATED = "\n...[output truncated]...\n"
+
+
 class _BoundedTextCollector:
     """Retain up to max_bytes split evenly between head and rolling tail."""
 
@@ -292,7 +295,7 @@ class _BoundedTextCollector:
             pinned_err_str = "".join(
                 m for m in self._pinned_errors if m not in tail_str and m not in head_str
             )
-            return head_str + "\n...[output truncated]...\n" + pinned_err_str + pinned_str + tail_str
+            return head_str + _OUTPUT_TRUNCATED + pinned_err_str + pinned_str + tail_str
 
 
 def secondary_session_name(primary_session: str) -> str:
@@ -1213,6 +1216,7 @@ class ColabRuntimeManager:
                 pass
         collector = _BoundedTextCollector(MAX_COLLECTED_BYTES)
         cli_crashed = threading.Event()
+        reader_incomplete = threading.Event()
 
         def reader():
             saw_rich_box_end = False
@@ -1249,6 +1253,7 @@ class ColabRuntimeManager:
                             discarding = False
                         continue
                     if not ends_nl and len(chunk) >= MAX_READER_LINE_BYTES:
+                        reader_incomplete.set()
                         overlap = readline_fn(_REDACT_OVERLAP_BYTES)
                         overlap_ends_nl = bool(overlap) and overlap.endswith("\n")
                         safe_head = self._redact_truncated_head(
@@ -1262,7 +1267,7 @@ class ColabRuntimeManager:
                     else:
                         _handle_line(chunk)
             except Exception:
-                pass
+                reader_incomplete.set()
 
         t = threading.Thread(target=reader, daemon=True)
         t.start()
@@ -1308,7 +1313,10 @@ class ColabRuntimeManager:
                     proc.stdout.close()
                 except OSError:
                     pass
-        return rc, collector.text()
+        output = collector.text()
+        if sub_args == ["sessions"] and (reader_incomplete.is_set() or t.is_alive()) and _OUTPUT_TRUNCATED not in output:
+            output += _OUTPUT_TRUNCATED
+        return rc, output
 
     def _query_sessions(
         self,
@@ -1335,6 +1343,10 @@ class ColabRuntimeManager:
             )
         else:
             rc, out = self._run_command(colab_bin, auth_mode, ["sessions"], environ=environ, timeout=45.0, record_slot=False)
+        if _OUTPUT_TRUNCATED in out:
+            with self._lock:
+                self._sessions_cache = None
+            return {"named": [], "orphans": [], "ok": False, "auth_required": False}
         if rc != 0:
             auth_required = auth_mode != "adc" and _is_cli_auth_required_output(out)
             res = {"named": [], "orphans": [], "ok": False, "auth_required": auth_required}

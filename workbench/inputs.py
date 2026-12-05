@@ -465,12 +465,13 @@ def resumable_comfyui_state(job, env):
     return list(dict.fromkeys(saved_urls)), needs_pool
 
 
-def has_alternate_drain_work(job, video_providers):
+def has_alternate_drain_work(job, video_providers, env):
     if not job.get("drain_only"):
         return False
-    if any(provider != "comfyui" for provider in video_providers):
+    if any(provider != "comfyui" and not video_provider_missing_keys(provider, env) for provider in video_providers):
         return True
-    if job.get("kind") != "film" or job.get("operation", "pipeline") != "pipeline" or not job.get("output_dir"):
+    if (not env.get("APIMART_API_KEY", "").strip() or job.get("kind") != "film"
+            or job.get("operation", "pipeline") != "pipeline" or not job.get("output_dir")):
         return False
     from h3ref.i18n import use_lang
     from .jobs import unsettled_tasks
@@ -540,14 +541,15 @@ def preflight(job, env):
             )
             for segment in segments:
                 pics = film.refs(job["film"], segment, job["frames"])
-                for p in pics:
-                    if p["kind"] == "frame":
-                        fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
-                        fcached = safe_frames.get(fkey) or {}
-                        if drain_only:
-                            needs_frames |= frames.task_pending(fcached)
-                        else:
-                            needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
+                if operation != "frame":
+                    for p in pics:
+                        if p["kind"] == "frame":
+                            fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
+                            fcached = safe_frames.get(fkey) or {}
+                            if drain_only:
+                                needs_frames |= frames.task_pending(fcached)
+                            else:
+                                needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
                 if not drain_only and operation != "frame" and job.get("optimize_storyboard", True):
                     for picture in pics:
                         if picture["kind"] != "frame":
@@ -580,12 +582,10 @@ def preflight(job, env):
                 needs_frames = True
         # film.stage_check catches missing vision configuration and records it,
         # so the UI must not turn that optional check into a blocking key requirement.
-    allow_partial_drain = "comfyui" in video_providers and has_alternate_drain_work(job, video_providers)
+    video_ready = False
     for provider in video_providers:
         check_env = env
         if provider == "comfyui":
-            if allow_partial_drain:
-                continue
             saved_urls, needs_pool = resumable_comfyui_state(job, env)
             if saved_urls:
                 if not needs_pool:
@@ -598,8 +598,10 @@ def preflight(job, env):
                     try:
                         parsed_urls = config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL")
                     except ValueError:
-                        invalid("COMFYUI_URL", "[URL]", "choice")
-                    merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls]))
+                        if not drain_only:
+                            invalid("COMFYUI_URL", "[URL]", "choice")
+                        parsed_urls = []
+                    merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls])) if parsed_urls else []
                     check_env = (
                         config.drain_video_env(env, comfyui_urls=merged_urls)
                         if drain_only
@@ -609,7 +611,9 @@ def preflight(job, env):
                     check_env = config.drain_video_env(env)
             elif drain_only:
                 check_env = config.drain_video_env(env)
-        required.extend(video_provider_missing_keys(provider, check_env))
+        missing = video_provider_missing_keys(provider, check_env)
+        video_ready |= not missing
+        required.extend(missing)
     if needs_rewrite or needs_composition:
         names = config.llm_settings(env)["key_names"]
         if not any(env.get(name, "").strip() for name in names):
@@ -618,7 +622,8 @@ def preflight(job, env):
         required.append("APIMART_API_KEY")
     if needs_vision and not (env.get("VISION_API_KEY", "").strip() or env.get("APIMART_API_KEY", "").strip()):
         required.append("VISION_API_KEY / APIMART_API_KEY")
-    if required:
+    frames_ready = needs_frames and bool(env.get("APIMART_API_KEY", "").strip())
+    if required and not (drain_only and (video_ready or frames_ready)):
         raise InputError("keys", names=", ".join(dict.fromkeys(required)))
     if operation == "pipeline" and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         raise InputError("ffmpeg")
