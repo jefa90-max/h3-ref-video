@@ -558,6 +558,7 @@ test("PR 1 legacy-UI adapter handles stopped stage, errorless submission_unknown
     setTimeout: () => 1,
     clearTimeout: () => {},
     fetch: async (url) => {
+      if (url === "/api/no-content") return { ok: true, status: 204, text: async () => "" };
       if (url === "/api/empty-ok") return { ok: true, status: 200, text: async () => "" };
       if (url === "/api/detail-only") return {
         ok: false, status: 400,
@@ -575,9 +576,13 @@ test("PR 1 legacy-UI adapter handles stopped stage, errorless submission_unknown
   state.messages = enMessages;
   context.post = async (url, payload) => { posted.push({ url, payload }); return { ...state.selectedJob, status: "queued" }; };
 
-  // 1. common.js handles empty 200 without SyntaxError and falls back to body.detail when body.error is absent.
-  const emptyRes = await context.request("/api/empty-ok");
-  assert.deepEqual(JSON.parse(JSON.stringify(emptyRes)), {});
+  // 1. common.js allows empty 204 No Content, rejects empty HTTP 200 without SyntaxError, and falls back to body.detail.
+  const noContentRes = await context.request("/api/no-content");
+  assert.deepEqual(JSON.parse(JSON.stringify(noContentRes)), {});
+  await assert.rejects(
+    () => context.request("/api/empty-ok"),
+    (err) => !(err instanceof SyntaxError) && err.status === 200
+  );
   await assert.rejects(
     () => context.request("/api/detail-only"),
     (err) => err.status === 400 && err.message === "RFC9457 detail only" && err.code === "job_not_active" && err.fix === "Refresh"
@@ -1189,5 +1194,91 @@ test("unlock controls stay locked during pausing/stopping and enable for paused/
     box.events.change();
     assert.equal(btn.disabled, false, `Checking confirmation must enable unlock button when ${settledStatus}`);
   }
+});
+
+test("common.js rejects empty HTTP 200 responses so polling retries and segment drafts survive proxy glitches", async () => {
+  const enMessages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const nodes = [];
+  const byId = new Map();
+  function element(tag, className = "", textContent = "") {
+    const node = {
+      tagName: String(tag).toUpperCase(), className, textContent, value: "",
+      hidden: false, disabled: false, dataset: {}, children: [], events: {}, style: {},
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute(k, v) { this[k] = v; },
+      removeAttribute(k) { delete this[k]; },
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      addEventListener(name, fn) { this.events[name] = fn; },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      scrollIntoView() {},
+    };
+    nodes.push(node);
+    return node;
+  }
+  function select(id) {
+    if (!byId.has(id)) {
+      const node = element("div");
+      node.id = id;
+      if (id === "results-page") node.dataset.jobId = "j-empty-poll";
+      byId.set(id, node);
+    }
+    return byId.get(id);
+  }
+  let scheduledPolls = 0;
+  let emptyBody = "";
+  const context = vm.createContext({
+    URL,
+    localStorage: { getItem: () => "en", setItem() {} },
+    window: { location: { href: "http://127.0.0.1:7860/jobs/j-empty-poll" } },
+    document: {
+      documentElement: { lang: "en" },
+      title: "",
+      getElementById: select,
+      createElement: element,
+      addEventListener() {},
+      querySelectorAll: (selector) => nodes.filter((n) => n.className.split(" ").includes(selector.slice(1))),
+    },
+    setTimeout: () => { scheduledPolls += 1; return scheduledPolls; },
+    clearTimeout: () => {},
+    fetch: async (url) => {
+      if (url === "/api/jobs/j-empty-poll") return { ok: true, status: 200, text: async () => emptyBody };
+      if (url === "/api/no-content-205") return { ok: true, status: 205, text: async () => "" };
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+    renderResultTabs() {},
+    initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+  });
+  for (const script of ["common.js", "frame-references.js", "video-segments.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  context.loadLanguage = () => new Promise(() => {});
+  vm.runInContext(fs.readFileSync(path.join(staticDirectory, "results.js"), "utf8"), context);
+  const state = vm.runInContext("state", context);
+  state.messages = enMessages;
+  state.selectedJob = { id: "j-empty-poll", kind: "film", status: "running", segments: [] };
+  state.segmentJobId = "j-empty-poll";
+  state.segmentDrafts.set(1, { prompt: "unsaved segment draft", format: "source" });
+  scheduledPolls = 0;
+
+  for (const bodyText of ["", "   \n\t "]) {
+    emptyBody = bodyText;
+    await assert.rejects(
+      () => context.request("/api/jobs/j-empty-poll"),
+      (err) => !(err instanceof SyntaxError) && err.status === 200
+    );
+  }
+  emptyBody = "";
+  await context.refreshJob();
+  assert.equal(state.selectedJob.id, "j-empty-poll");
+  assert.equal(state.selectedJob.status, "running");
+  assert.equal(state.segmentJobId, "j-empty-poll");
+  assert.equal(state.segmentDrafts.get(1)?.prompt, "unsaved segment draft");
+  assert.equal(state.pollError, true);
+  assert.equal(scheduledPolls, 1);
+
+  const resetRes = await context.request("/api/no-content-205");
+  assert.deepEqual(JSON.parse(JSON.stringify(resetRes)), {});
 });
 

@@ -1,4 +1,5 @@
 """Tests for Stage 1A/1B/1C cooperative pause/stop engine, management APIs, and downgrade safety."""
+import errno
 import io
 import json
 import os
@@ -6942,7 +6943,7 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             orig_open = jobs_mod.control.open_safe_posix_worker_lock
             def _perm_denied(d, create=False):
                 if Path(d) == arch_out:
-                    raise PermissionError("EACCES on archived mount")
+                    raise PermissionError(errno.EACCES, "access denied on archived mount")
                 return orig_open(d, create=create)
 
             with mock.patch.object(jobs_mod.control, "open_safe_posix_worker_lock", side_effect=_perm_denied):
@@ -11969,8 +11970,8 @@ class ShipStep7FinalAuditGapsTest(unittest.TestCase):
 
             # 2. Failure during atomic replace unlinks the unique sibling .tmp file and preserves original content.
             replace_patch = (
-                mock.patch.object(control.os, "replace", side_effect=OSError("EXDEV"))
-                if control._supports_posix_dir_fd_ops()
+                mock.patch.object(control, "_replace_at", side_effect=OSError("EXDEV"))
+                if control._supports_posix_dir_fd_ops() and (control._POSIX_DIR_FD_CAPABLE or control._POSIX_RENAME_AT_CAPABLE)
                 else mock.patch.object(control.config, "atomic_replace", side_effect=OSError("EXDEV"))
             )
             with replace_patch:
