@@ -32,7 +32,7 @@ SETTLED_STATUSES = ("succeeded", "failed", "interrupted", "paused", "stopped")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SUMMARY_CACHE_TTL_SEC = 10.0
 _INTERNAL_REQUEST_KEYS = (
-    "redo", "reset_applied", "resume_frame_tasks", "drain_only", "drain_no_assemble",
+    "redo", "reset_applied", "reset_skipped_segments", "resume_frame_tasks", "drain_only", "drain_no_assemble",
     "_restore_operation", "_reconciled_segs", "_segment_preparation",
 )
 
@@ -3783,6 +3783,7 @@ class Jobs:
             elif not snapshot["review"]["complete"]:
                 raise InputError("review_required")
             request.update(operation="pipeline", redo=review_state(out).get("dirty_segments", []), reset_applied=False)
+            request.pop("reset_skipped_segments", None)
             request.pop("drain_only", None)
             request.pop("drain_no_assemble", None)
             request.pop("_restore_operation", None)
@@ -3817,11 +3818,13 @@ class Jobs:
                         review = review_state(out)
                         review["confirmed_version"] = snapshot["review"]["version"]
                         write_json(out / "inputs" / "review.json", review)
+                    unlink_inputs = ()
                     if seg_pending and not seg_pending.get("applied"):
                         in_affected = seg_pending.get("number") in affected
-                        segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected)
+                        if segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected, defer_unlink=True):
+                            unlink_inputs = ("segment-edit.json",)
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
-                    return self.restart(record, request, launch_env)
+                    return self.restart(record, request, launch_env, unlink_inputs=unlink_inputs)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:
@@ -3963,7 +3966,7 @@ class Jobs:
                         shutil.rmtree(staged_dir, ignore_errors=True)
             raise
 
-    def restart(self, record, request, env):
+    def restart(self, record, request, env, *, unlink_inputs: tuple[str, ...] = ()):
         pinned, req_bad = _validate_and_pin_request(request, record, check_operation=False)
         if req_bad or pinned is None:
             raise InputError("job_prefill_corrupt", detail="request.json does not match job record")
@@ -3976,6 +3979,9 @@ class Jobs:
         safe_req = control.safe_inputs_child(out_dir, "request.json")
         if safe_req is None:
             raise OSError("Unsafe request.json path")
+        prior_req_existed, prior_req_bytes = control.safe_read_child_bytes(
+            out_dir / "inputs", "request.json", max_bytes=control.SAFE_JSON_MAX_BYTES,
+        )
         safe_rev = None
         review_doc = None
         prior_rev_existed = False
@@ -4022,15 +4028,22 @@ class Jobs:
         # writes lands in ACTIVE_STATUSES ('queued') and heals cleanly on startup.
         self.save(candidate)
         seed_state_attempted = False
+        request_write_attempted = False
         try:
             if record["kind"] == "film":
                 write_json(safe_rev, review_doc)
             if not record.get("demo") and not prior_st_existed:
                 seed_state_attempted = True
                 write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
+            request_write_attempted = True
             write_json(safe_req, request)
+            # Startup may restore the old operation until its new request is durable.
+            for name in unlink_inputs:
+                control.safe_unlink_child(out_dir / "inputs", name)
         except BaseException:
             rollback_files = []
+            if request_write_attempted:
+                rollback_files.append((out_dir / "inputs", "request.json", prior_req_bytes if prior_req_existed else None))
             if record["kind"] == "film":
                 rollback_files.append((out_dir / "inputs", "review.json", prior_rev_bytes if prior_rev_existed else None))
             if seed_state_attempted:
@@ -4104,7 +4117,7 @@ class Jobs:
                 if locked_card:
                     raise InputError("segment_locked", number=locked_card["number"])
             request.update(operation=operation)
-            for key in ("redo", "reset_applied", "segment_revision", "rewrite_scope", "drain_only", "drain_no_assemble", "_restore_operation", "_reconciled_segs", "_segment_preparation"):
+            for key in ("redo", "reset_applied", "reset_skipped_segments", "segment_revision", "rewrite_scope", "drain_only", "drain_no_assemble", "_restore_operation", "_reconciled_segs", "_segment_preparation"):
                 request.pop(key, None)
             if operation == "segment":
                 request["segment"] = number
@@ -4897,7 +4910,7 @@ class Jobs:
                 request.pop("drain_no_assemble", None)
             if remaining_pipeline:
                 request['operation'] = 'pipeline'
-                for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied'):
+                for key in ('segment', 'segment_revision', 'rewrite_scope', 'redo', 'reset_applied', 'reset_skipped_segments'):
                     request.pop(key, None)
             elif remaining_frames and not (
                 intent == "retrieve_only"
@@ -4973,6 +4986,7 @@ class Jobs:
                 request["operation"] = "frames"
                 request.pop("redo", None)
                 request.pop("reset_applied", None)
+                request.pop("reset_skipped_segments", None)
             if request["kind"] == "one" and snapshot.get("can_resume_video") is False and not retrieve_safe:
                 raise InputError("resume")
             resolved_op = request.get("operation", "pipeline")
@@ -5059,9 +5073,11 @@ class Jobs:
                     ("frame-edit.json", "segment-edit.json", "prompt-rewrite.json"),
                     include_state=True,
                 ):
+                    unlink_inputs = []
                     if remaining_pipeline:
                         from . import segments
-                        segments.reconcile_pending_segment(out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments)
+                        if segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True):
+                            unlink_inputs.append("segment-edit.json")
                         segments.reconcile_pending_prompt_rewrite(out_dir, request, archive_single_except=0, clear_all=True, drain_siblings=has_inflight_segments)
                     if unblock_pipeline:
                         from h3ref import film
@@ -5104,8 +5120,8 @@ class Jobs:
                                         error=pending_frame.get("error") or message("frame_submission_unlocked", request["lang"]),
                                         task=None, task_failed=False, moderation_error=None,
                                     )
-                        control.safe_unlink_child(out_dir / "inputs", "frame-edit.json")
-                    return self.restart(record, request, launch_env)
+                        unlink_inputs.append("frame-edit.json")
+                    return self.restart(record, request, launch_env, unlink_inputs=tuple(unlink_inputs))
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:

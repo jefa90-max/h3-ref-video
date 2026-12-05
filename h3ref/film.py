@@ -1561,15 +1561,19 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
     return preexisting_segment_blocker(job, unaffected)
 
 
-def invalidate_segments(job: Job, mode: str, redo: list[int] | None):
-    """The --redo invalidation rule, shared with the workbench's reviewed-frame continuation."""
+def invalidate_segments(job: Job, mode: str, redo: list[int] | None) -> list[int]:
+    """Apply --redo and return the segment numbers preserved for paid task recovery."""
+    skipped = []
     for k, rec in invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir).items():
-        if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{int(k) + 1}.mp4"):
+        number = int(k) + 1
+        if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{number}.mp4"):
+            skipped.append(number)
             continue
         job.state["segs"][k] = rec
-        (job.dir / "clips" / f"seg{int(k) + 1}.mp4").unlink(missing_ok=True)
-        (job.dir / "clips" / f"seg{int(k) + 1}-last.jpg").unlink(missing_ok=True)
+        (job.dir / "clips" / f"seg{number}.mp4").unlink(missing_ok=True)
+        (job.dir / "clips" / f"seg{number}-last.jpg").unlink(missing_ok=True)
     job.save()
+    return sorted(skipped)
 
 
 _IN_WORKBENCH_RUNNER = threading.local()
@@ -1765,6 +1769,8 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
             gen_kw["should_pause"] = pause_check
         stage_generate(job, film, segs, pics, mode, **gen_kw)
     control.check_pause(job.dir, should_pause=pause_check)
+    if no_assemble:
+        raise control.JobPaused(control_path=control.control_file(job.dir))
     final = job.dir / "film.mp4"
     job.log("assemble", message("film_assembly_start", count=len(segs)))
     media.join([Path(job.state["segs"][str(s["idx"])]["file"]) for s in segs], final)

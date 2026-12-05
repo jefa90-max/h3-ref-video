@@ -360,20 +360,19 @@ def pending_superseded(active, pending, staged, *, out, number):
     has_snapshot = not prev or set(prev.keys()) != {'revision'}
     reconciled_terminal = bool(staged.get('terminal_failed') and active.get('terminal_failed') and active.get('task') == staged.get('task'))
     active_task = active.get('task')
-    if active_task is not None and not reconciled_terminal:
-        if ((has_snapshot and active_task != prev.get('task')) or
-                (not has_snapshot and task_unresolved(active, out_dir=out, clip_path=f'clips/seg{number}.mp4'))):
-            return True
+    active_unknown = bool(active.get('submission_unknown') and not active_task)
+    if (
+        (active_unknown or task_unresolved(active, out_dir=out, clip_path=f'clips/seg{number}.mp4'))
+        and not _staged_edit_requires_recovery(pending, staged, out=out)
+    ):
+        return True
+    if active_task is not None and has_snapshot and active_task != prev.get('task') and not reconciled_terminal:
+        return True
     if active_task is None and 'task' in prev and prev.get('task') is not None and not reconciled_terminal:
         return True
     if has_snapshot and bool(active.get('file')) != bool(prev.get('file')) and not (reconciled_terminal and not active.get('file')):
         return True
     if has_snapshot and bool(active.get('terminal_failed')) != bool(prev.get('terminal_failed')) and not reconciled_terminal:
-        return True
-    active_unknown = bool(active.get('submission_unknown') and not active_task)
-    prev_unknown = bool(prev.get('submission_unknown') and not prev.get('task'))
-    staged_unknown = bool(staged.get('submission_unknown') and not staged.get('task'))
-    if active_unknown and not prev_unknown and not staged_unknown:
         return True
     expected_zh = (
         staged['zh'] if 'zh' in staged
@@ -539,7 +538,7 @@ def _sync_reconciled_prompt_files(out: Path, prior_segs: dict, next_records: dic
             _write_text_atomic(out / 'prompts' / f'seg{seg_num}.h3.txt', new_rec['h3'])
 
 
-def reconcile_pending_segment(out, *, keep_pending=False, supersede=False, drain_siblings=False):
+def reconcile_pending_segment(out, *, keep_pending=False, supersede=False, drain_siblings=False, defer_unlink: bool = False) -> bool:
     out = Path(out)
     next_records, changed, should_unlink = preview_reconciled_segments(
         out, keep_pending=keep_pending, supersede=supersede, drain_siblings=drain_siblings,
@@ -550,8 +549,9 @@ def reconcile_pending_segment(out, *, keep_pending=False, supersede=False, drain
         job.state['segs'] = next_records
         job.save()
         _sync_reconciled_prompt_files(out, prior_segs, next_records)
-    if should_unlink:
-        (out / 'inputs' / 'segment-edit.json').unlink(missing_ok=True)
+    if should_unlink and not defer_unlink:
+        control.safe_unlink_child(out / 'inputs', 'segment-edit.json')
+    return should_unlink
 
 
 def _rewrite_baseline(record: dict) -> dict:

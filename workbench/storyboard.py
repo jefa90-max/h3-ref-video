@@ -320,7 +320,12 @@ def review_state(out, *, strict: bool = False):
     if request.get("operation") == "pipeline" and request.get("reset_applied"):
         raw_redo = request.get("redo")
         applied = {x for x in raw_redo if isinstance(x, int) and not isinstance(x, bool)} if isinstance(raw_redo, list) else set()
-        saved["dirty_segments"] = [number for number in saved.get("dirty_segments", []) if number not in applied]
+        skipped = request.get("reset_skipped_segments")
+        dirty = [number for number in saved["dirty_segments"] if number not in applied]
+        if isinstance(skipped, list):
+            # A chained reset may skip a downstream clip that was not itself edited.
+            dirty = sorted(set(dirty).union(number for number in skipped if isinstance(number, int) and not isinstance(number, bool)))
+        saved["dirty_segments"] = dirty
     return saved
 
 
@@ -530,7 +535,11 @@ def run(request):
                 film.unaffected_segment_blocker(fjob, request["frames"], request.get("redo", []), planned_count=planned_count) is None
                 and not control.should_pause(out)
             ):
-                film.invalidate_segments(fjob, request["frames"], request.get("redo", []))
+                skipped = film.invalidate_segments(fjob, request["frames"], request.get("redo", []))
+                if skipped:
+                    request["reset_skipped_segments"] = skipped
+                else:
+                    request.pop("reset_skipped_segments", None)
                 request["reset_applied"] = True
                 write_json(out / "inputs" / "request.json", request)
         film._IN_WORKBENCH_RUNNER.active = True
@@ -542,8 +551,10 @@ def run(request):
                 opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):
                     run_redo = list(request.get("redo") or [])
-                if drain_no_assemble or review_state(out, strict=True).get("dirty_segments"):
-                    opt_kw["no_assemble"] = True
+            if (drain_only and drain_no_assemble) or (
+                (drain_only or request.get("reset_skipped_segments")) and review_state(out, strict=True)["dirty_segments"]
+            ):
+                opt_kw["no_assemble"] = True
             film.run(out, out / "inputs" / "film.json", request["frames"], run_redo, **opt_kw)
         finally:
             film._IN_WORKBENCH_RUNNER.active = False

@@ -1,8 +1,9 @@
 """ffmpeg helpers: picture shrinking, last frames, sample frames, joining clips."""
 import subprocess
+import tempfile
 from pathlib import Path
 
-from . import config
+from . import control
 
 
 def ff(*args):
@@ -30,27 +31,31 @@ def shrink(src: Path, out: Path, longest: int = 1024) -> Path:
 
 
 def last_frame(video: Path, out: Path) -> Path:
+    video = Path(video)
+    control.safe_child_exists(video.parent, video.name)
     out = Path(out)
+    if control._has_symlink_ancestor(out.parent):
+        raise OSError(f"Refusing unsafe output directory: {out.parent}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.name}.tmp.jpg")
+    out_exists = control.safe_child_exists(out.parent, out.name)
+    control.safe_child_exists(out.parent, f".{out.name}.tmp.jpg")
     before_stat = None
-    if out.is_file():
+    if out_exists:
         st = out.stat()
         before_stat = (st.st_mtime_ns, st.st_size)
-    try:
+    with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp_dir:
+        tmp = Path(tmp_dir) / "frame.jpg"
         for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
             tmp.unlink(missing_ok=True)
             ff("-sseof", offset, "-i", str(video), "-frames:v", "1", "-update", "1", "-q:v", "2", str(tmp))
-            if tmp.is_file() and tmp.stat().st_size > 0:
-                config.atomic_replace(tmp, out)
+            if control.has_nonempty_regular_file(tmp.parent, tmp.name):
+                control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
                 return out
-            if out.is_file() and out.stat().st_size > 0:
+            if control.has_nonempty_regular_file(out.parent, out.name):
                 st = out.stat()
                 if before_stat is None or (st.st_mtime_ns, st.st_size) != before_stat:
                     return out
-        raise RuntimeError(f"last_frame failed to extract a frame from {video}")
-    finally:
-        tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"last_frame failed to extract a frame from {video}")
 
 
 def sample_frames(video: Path, out_dir: Path, n: int = 8, width: int = 480) -> list[Path]:
@@ -73,6 +78,10 @@ def has_audio(path: Path) -> bool:
 
 def join(paths: list[Path], out: Path):
     """Clips one after another at the first clip's size, 24 fps, stereo 48 kHz (silence for a clip without sound)."""
+    control.safe_child_exists(out.parent, out.name)
+    control.safe_child_exists(out.parent, f".{out.name}.tmp.mp4")
+    for path in paths:
+        control.safe_child_exists(path.parent, path.name)
     wh = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
                          str(paths[0])], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip().split(",")
     w, h = int(wh[0]), int(wh[1])
@@ -86,10 +95,8 @@ def join(paths: list[Path], out: Path):
         else:
             chains.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{duration(p):.3f}[a{k}]")
     chains.append("".join(f"[v{k}][a{k}]" for k in range(len(paths))) + f"concat=n={len(paths)}:v=1:a=1[v][a]")
-    tmp = out.with_name(f".{out.name}.tmp.mp4")
-    try:
+    with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp_dir:
+        tmp = Path(tmp_dir) / "joined.mp4"
         ff(*args, "-filter_complex", ";".join(chains), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "18", "-preset", "fast",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp))
-        config.atomic_replace(tmp, out)
-    finally:
-        tmp.unlink(missing_ok=True)
+        control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
