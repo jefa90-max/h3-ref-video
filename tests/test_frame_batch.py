@@ -908,7 +908,7 @@ class BatchTaskRecovery(unittest.TestCase):
                  patch.object(frames, "poll", return_value={"state": "done", "url": "https://cdn.example/f.png", "cny": 0.1}) as cli_poll, \
                  patch.object(frames.http, "download", side_effect=lambda u, p: Image.new("RGB", (8, 8), "red").save(p)), \
                  patch.object(film, "stage_prompts"), patch.object(film, "stage_generate"), \
-                 patch.object(film.media, "join", side_effect=lambda ps, p: p.write_bytes(b"mp4")), \
+                 patch.object(film.media, "join", side_effect=lambda ps, p, **kwargs: p.write_bytes(b"mp4")), \
                  patch.object(film.media, "duration", return_value=5):
                 job.put("segs", "0", file=str(cli_dir / "clips/seg1.mp4"), cny=1)
                 (cli_dir / "clips").mkdir()
@@ -1005,7 +1005,7 @@ class BatchTaskRecovery(unittest.TestCase):
                  patch.object(frames, "poll", return_value={"state": "done", "url": "https://cdn.example/f.png", "cny": 0.1}) as cli_poll, \
                  patch.object(frames.http, "download", side_effect=lambda u, p: Image.new("RGB", (8, 8), "red").save(p)), \
                  patch.object(film, "stage_prompts"), patch.object(film, "stage_generate"), \
-                 patch.object(film.media, "join", side_effect=lambda ps, p: p.write_bytes(b"mp4")), \
+                 patch.object(film.media, "join", side_effect=lambda ps, p, **kwargs: p.write_bytes(b"mp4")), \
                  patch.object(film.media, "duration", return_value=5):
                 cli_mod.main()
             cli_poll.assert_called_once_with("cli-flag-inflight")

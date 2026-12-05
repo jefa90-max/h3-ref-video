@@ -536,7 +536,7 @@ class ManualH3RewriteTest(unittest.TestCase):
         with patch("workbench.demo.shutil.which", return_value="/fake/ffmpeg"), \
              patch("workbench.demo.subprocess.run", side_effect=lambda argv, **kw: Path(argv[-1]).write_bytes(b"DEMO-MP4")), \
              patch.object(media, "last_frame", side_effect=lambda src, dst: Path(dst).write_bytes(b"DEMO-TAIL")), \
-             patch.object(media, "join", side_effect=lambda clips, dst: Path(dst).write_bytes(b"DEMO-FILM")):
+             patch.object(media, "join", side_effect=lambda clips, dst, **kwargs: Path(dst).write_bytes(b"DEMO-FILM")):
             demo.run(demo_req)
         demo_seg0 = film.Job(demo_out).state["segs"]["0"]
         self.assertNotIn("manual_rewrite", demo_seg0)

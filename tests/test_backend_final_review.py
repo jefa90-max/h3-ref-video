@@ -643,15 +643,17 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
              mock.patch.object(film, "_picture_paths", return_value=[]), \
              mock.patch.object(film, "stage_prompts", side_effect=prepare_prompts), \
              mock.patch.object(film, "stage_check"), mock.patch.object(film, "report"), \
-             mock.patch.object(film.media, "join"), mock.patch.object(film.media, "last_frame"), \
+             mock.patch.object(film.media, "join") as join, mock.patch.object(film.media, "last_frame"), \
              mock.patch.object(rh, "upload", return_value="image"), mock.patch.object(rh, "graph"), \
              mock.patch.object(rh, "submit_with_retry", return_value="new-task") as submit, \
              mock.patch.object(rh, "poll", return_value={"state": "done", "url": "clip", "cny": 2}) as poll, \
              mock.patch.object(film.http, "download", side_effect=download), \
              mock.patch.dict(os.environ, {"VIDEO_PROVIDER": "runninghub"}):
-            film.run(self.out, self.out / "inputs" / "film.json", mode="first", redo=[1])
-        self.assertEqual(submit.call_count, len(film.plan(self.script["shots"])) - 1)
-        poll.assert_any_call("paid-seg2")
+            with self.assertRaises(control.JobPaused):
+                film.run(self.out, self.out / "inputs" / "film.json", mode="first", redo=[1])
+        submit.assert_not_called()
+        join.assert_not_called()
+        poll.assert_called_once_with("paid-seg2")
         self.assertEqual(film.Job(self.out).state["segs"]["1"]["task"], "paid-seg2")
 
     def test_incomplete_paid_staged_media_remains_retrievable_and_recovers(self):

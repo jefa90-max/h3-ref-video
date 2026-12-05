@@ -2299,7 +2299,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             seg_req = {
-                "kind": "film", "demo": False, "operation": "segment", "segment": 1,
+                "kind": "film", "demo": False, "operation": "segment", "segment": 1, "segment_revision": "rev1",
                 "film": {"shots": [{"id": "s1", "start": 0, "end": 10, "prompt": "Shot 1"}]},
                 "frames": {}, "output_dir": str(seg_dir), "lang": "en",
             }

@@ -429,7 +429,7 @@ class SegmentPrompts(unittest.TestCase):
             response=self.client.post('/api/jobs/job-1/assemble',json={'version':snapshot['assembly']['version']},headers=self.headers)
         self.assertEqual(response.status_code,200,response.json)
         request=json.loads((self.out/'inputs/request.json').read_text())
-        def join(paths,out):
+        def join(paths,out,**kwargs):
             self.assertEqual([p.read_bytes() for p in paths],[others[1],b'NEW CLIP',others[3]])
             out.write_bytes(b'ASSEMBLED NEW FILM')
         with patch.object(media,'join',side_effect=join),patch.object(media,'duration',return_value=24),patch.object(rh,'submit_with_retry',side_effect=AssertionError('assemble paid')),patch.object(rewrite,'rewrite',side_effect=AssertionError('assemble rewrote')):
@@ -470,7 +470,7 @@ class SegmentPrompts(unittest.TestCase):
                 self.assertEqual(response.status_code,200,response.json)
                 request=json.loads((case.out/'inputs/request.json').read_text());self.assertEqual(request['operation'],'pipeline')
                 submitted=[];polled=[]
-                with patch.object(rh,'upload',return_value='ref'),patch.object(rh,'submit_with_retry',side_effect=lambda graph,**kw:submitted.append(graph) or 'new-third'),patch.object(rh,'poll',side_effect=lambda task:polled.append(task) or dict(state='done',url='offline://clip',cny=1)),patch.object(film.http,'download',side_effect=lambda url,path:path.write_bytes(b'recovered video')),patch.object(media,'last_frame',side_effect=lambda clip,path:path.write_bytes(b'recovered tail')),patch.object(media,'join',side_effect=lambda paths,path:path.write_bytes(b'film')),patch.object(media,'duration',return_value=24),patch.object(rewrite,'rewrite',side_effect=AssertionError('rewrote saved pipeline')):
+                with patch.object(rh,'upload',return_value='ref'),patch.object(rh,'submit_with_retry',side_effect=lambda graph,**kw:submitted.append(graph) or 'new-third'),patch.object(rh,'poll',side_effect=lambda task:polled.append(task) or dict(state='done',url='offline://clip',cny=1)),patch.object(film.http,'download',side_effect=lambda url,path:path.write_bytes(b'recovered video')),patch.object(media,'last_frame',side_effect=lambda clip,path:path.write_bytes(b'recovered tail')),patch.object(media,'join',side_effect=lambda paths,path,**kwargs:path.write_bytes(b'film')),patch.object(media,'duration',return_value=24),patch.object(rewrite,'rewrite',side_effect=AssertionError('rewrote saved pipeline')):
                     storyboard.run(request)
                 self.assertEqual(len(submitted),1)
                 self.assertEqual(sorted(polled),['accepted-second','new-third'])
@@ -679,7 +679,7 @@ class SegmentPrompts(unittest.TestCase):
         request=json.loads((self.out/'inputs/request.json').read_text())
         self.assertEqual(request['operation'],'pipeline')
         submitted=[];polled=[]
-        with patch.object(rh,'upload',return_value='ref'),patch.object(rh,'submit_with_retry',side_effect=lambda graph,**kw:submitted.append(graph) or 'new-fifth'),patch.object(rh,'poll',side_effect=lambda task:polled.append(task) or dict(state='done',url='offline://clip',cny=1)),patch.object(film.http,'download',side_effect=lambda url,path:path.write_bytes(b'recovered video')),patch.object(media,'last_frame',side_effect=lambda clip,path:path.write_bytes(b'recovered tail')),patch.object(media,'join',side_effect=lambda paths,path:path.write_bytes(b'film')),patch.object(media,'duration',return_value=40),patch.object(rewrite,'rewrite',side_effect=AssertionError('rewrote saved pipeline')):
+        with patch.object(rh,'upload',return_value='ref'),patch.object(rh,'submit_with_retry',side_effect=lambda graph,**kw:submitted.append(graph) or 'new-fifth'),patch.object(rh,'poll',side_effect=lambda task:polled.append(task) or dict(state='done',url='offline://clip',cny=1)),patch.object(film.http,'download',side_effect=lambda url,path:path.write_bytes(b'recovered video')),patch.object(media,'last_frame',side_effect=lambda clip,path:path.write_bytes(b'recovered tail')),patch.object(media,'join',side_effect=lambda paths,path,**kwargs:path.write_bytes(b'film')),patch.object(media,'duration',return_value=40),patch.object(rewrite,'rewrite',side_effect=AssertionError('rewrote saved pipeline')):
             storyboard.run(request)
         self.assertEqual(len(submitted),1,'only the never-submitted fifth segment may create a task')
         self.assertEqual(sorted(polled),['accepted-fourth','new-fifth'])
@@ -1451,7 +1451,7 @@ class SegmentPrompts(unittest.TestCase):
              patch.object(rh, 'poll', return_value={'state': 'done', 'url': 'offline://s1', 'cny': 1.0}), \
              patch.object(film.http, 'download', side_effect=lambda u, p: p.write_bytes(b'NEW S1')), \
              patch.object(media, 'last_frame', side_effect=lambda c, p: p.write_bytes(b'TAIL1')), \
-             patch.object(media, 'join', side_effect=lambda ps, p: p.write_bytes(b'FINAL')), \
+             patch.object(media, 'join', side_effect=lambda ps, p, **kwargs: p.write_bytes(b'FINAL')), \
              patch.object(media, 'duration', return_value=16):
             storyboard.run(json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8')))
         rw_mock.assert_called_once()

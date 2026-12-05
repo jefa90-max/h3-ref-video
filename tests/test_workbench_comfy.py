@@ -104,6 +104,7 @@ class WorkbenchComfyTest(unittest.TestCase):
                     "demo": False,
                     "operation": "segment",
                     "segment": 1,
+                    "segment_revision": "rev1",
                     "frames": "none",
                     "output_dir": str(seg_out),
                     "lang": "zh-CN",

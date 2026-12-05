@@ -55,7 +55,7 @@ class SegmentRecovery(unittest.TestCase):
         def interrupted_copy(source, target, *, length):
             target.write(source.read(4))
             raise OSError('disk interrupted')
-        with patch.object(media, 'join', side_effect=lambda paths, output: output.write_bytes(b'NEW FILM')), patch.object(media, 'duration', return_value=5):
+        with patch.object(media, 'join', side_effect=lambda paths, output, **kwargs: output.write_bytes(b'NEW FILM')), patch.object(media, 'duration', return_value=5):
             with patch.object(control.shutil, 'copyfileobj', side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, 'disk interrupted'):
                     segments.assemble(self.request)
@@ -164,7 +164,7 @@ class SegmentRecovery(unittest.TestCase):
             res = client.post('/api/jobs/job-a/resume', json={}, headers=headers)
         self.assertEqual(res.status_code, 200, res.json)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'JOINED RESUME')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'JOINED RESUME')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(req)
         self.assertEqual(self.final.read_bytes(), b'JOINED RESUME')
@@ -183,7 +183,7 @@ class SegmentRecovery(unittest.TestCase):
         new_pending = json.loads((self.out / 'inputs/assembly-edit.json').read_text())
         self.assertNotEqual(new_pending['revision'], old_rev)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'JOINED REASSEMBLE')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'JOINED REASSEMBLE')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(req)
         self.assertEqual(self.final.read_bytes(), b'JOINED REASSEMBLE')
@@ -193,7 +193,7 @@ class SegmentRecovery(unittest.TestCase):
         client, jobs, headers = self._app_with_job(status='interrupted', operation='assemble')
         segments.prepare_assembly(self.request, segments.assembly_status(self.request)['version'])
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'CANDIDATE FILM')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'CANDIDATE FILM')), \
              patch.object(media, 'duration', return_value=5), \
              patch.object(control.shutil, 'copyfileobj', side_effect=OSError('backup interrupted')):
             with self.assertRaises(OSError):
@@ -223,7 +223,7 @@ class SegmentRecovery(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.json)
         new_rev = json.loads(pending_path.read_text())['revision']
         self.assertNotEqual(new_rev, old_rev)
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'FRESH CANDIDATE')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'FRESH CANDIDATE')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8')))
         self.assertEqual(self.final.read_bytes(), b'FRESH CANDIDATE')
@@ -249,7 +249,7 @@ class SegmentRecovery(unittest.TestCase):
         with patch('workbench.jobs.preflight'), patch.object(jobs, 'launch'):
             res = client.post('/api/jobs/job-a/assemble', json={'version': snap['assembly']['version']}, headers=headers)
         self.assertEqual(res.status_code, 200, res.json)
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'REASSEMBLED UPDATED')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'REASSEMBLED UPDATED')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8')))
         self.assertEqual(self.final.read_bytes(), b'REASSEMBLED UPDATED')
