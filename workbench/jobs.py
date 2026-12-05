@@ -609,6 +609,24 @@ def _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id=None)
     return False
 
 
+def _expected_orphan_lock_op(record):
+    # A synthetic stop operation ID tracks the request without keying the worker lock.
+    if record.get("orphan_lock_unkeyed"):
+        return None
+    return record.get("operation_id") or None
+
+
+def _restore_orphan_stop_operation(record, previous_op, prev_unkeyed):
+    if previous_op is None:
+        record.pop("operation_id", None)
+    else:
+        record["operation_id"] = previous_op
+    if prev_unkeyed:
+        record["orphan_lock_unkeyed"] = True
+    else:
+        record.pop("orphan_lock_unkeyed", None)
+
+
 def _has_terminable_workbench_orphan(record) -> bool:
     pid = record.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
@@ -620,7 +638,7 @@ def _has_terminable_workbench_orphan(record) -> bool:
         and not process_alive(pid)
         and pid != os.getpgrp()
         and _posix_group_alive(pid)
-        and _verify_posix_lock_group_ownership(record.get("output_dir"), pid, record.get("operation_id") or None)
+        and _verify_posix_lock_group_ownership(record.get("output_dir"), pid, _expected_orphan_lock_op(record))
     )
 
 
@@ -1289,6 +1307,7 @@ class Jobs:
                     record.pop("pid", None)
                     record.pop("pid_identity", None)
                     record.pop("stop_requested", None)
+                    record.pop("orphan_lock_unkeyed", None)
                     restored_pre_restart = False
                     if prev_status == "queued" and not pid and record.get("kind") == "film" and out_dir:
                         raw_req_p = os.path.join(os.fspath(out_dir), "inputs", "request.json")
@@ -1323,9 +1342,13 @@ class Jobs:
                 elif record["status"] == "stopping":
                     if verified_stop:
                         # Resume the interrupted /stop instead of dropping it to 'interrupted'.
-                        expected_lock_op = record.get("operation_id") or None
-                        op_id = expected_lock_op or uuid.uuid4().hex
-                        record["operation_id"] = op_id
+                        previous_op = record.get("operation_id")
+                        prev_unkeyed = bool(record.get("orphan_lock_unkeyed"))
+                        expected_lock_op = _expected_orphan_lock_op(record)
+                        op_id = previous_op or uuid.uuid4().hex
+                        if not previous_op:
+                            record["operation_id"] = op_id
+                            record["orphan_lock_unkeyed"] = True
                         if out_dir:
                             try:
                                 control.write_control_file(
@@ -1337,7 +1360,9 @@ class Jobs:
                         rs = RunState(op_id)
                         rs.stop_started = True
                         self._run_states[record["id"]] = rs
-                        pending_orphan_stops.append((record["id"], op_id, pid, pid_id, out_dir, rs, expected_lock_op))
+                        pending_orphan_stops.append(
+                            (record["id"], op_id, pid, pid_id, out_dir, rs, expected_lock_op, previous_op, prev_unkeyed)
+                        )
                     else:
                         record.update(
                             status="interrupted",
@@ -1405,6 +1430,13 @@ class Jobs:
                     )
                     if lock_free:
                         self._heal_frame_failure_downgrade_if_needed(out_dir, record)
+            if (
+                record["status"] in SETTLED_STATUSES
+                and record["status"] != "interrupted"
+                and "orphan_lock_unkeyed" in record
+            ):
+                record.pop("orphan_lock_unkeyed", None)
+                dirty = True
             if dirty:
                 try:
                     write_json(path, record)
@@ -1412,7 +1444,7 @@ class Jobs:
                     pass
             self.records[record["id"]] = record
             self._record_generation[record["id"]] = 1
-        for jid, op_id, pid, pid_id, out_dir, rs, expected_lock_op in pending_orphan_stops:
+        for jid, op_id, pid, pid_id, out_dir, rs, expected_lock_op, previous_op, prev_unkeyed in pending_orphan_stops:
             try:
                 self._spawn_orphan_stop_recovery(
                     jid, op_id, pid, pid_id, out_dir, rs, expected_lock_operation_id=expected_lock_op,
@@ -1421,6 +1453,7 @@ class Jobs:
                 self._run_states.pop(jid, None)
                 rec = self.records[jid]
                 rec.update(status="interrupted", error=message("interrupted", rec.get("lang", "en")), stop_requested=True)
+                _restore_orphan_stop_operation(rec, previous_op, prev_unkeyed)
                 try:
                     self.save(rec)
                 except OSError:
@@ -1510,6 +1543,7 @@ class Jobs:
                 for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
                     cur.pop(stale_key, None)
                 cur.pop("stop_requested", None)
+                cur.pop("orphan_lock_unkeyed", None)
                 if cleanup_failed:
                     cur.update(status="failed", error=err_text, cleanup_failed=True)
                 else:
@@ -2244,6 +2278,7 @@ class Jobs:
                 owned, _ = self._record_owns_live_process(live_rec, mutate_stale=True, _held_lock_dir=_held_lock_dir)
                 if not owned:
                     live_rec.pop("stop_requested", None)
+                    live_rec.pop("orphan_lock_unkeyed", None)
                     live_rec.update(status="stopped", error=None)
                     if live_rec.get("output_dir"):
                         self._restore_drain_operation_if_needed(
@@ -2260,7 +2295,6 @@ class Jobs:
             result = {k: v for k, v in record.items() if k not in ("pid", "lang", "state_seeded")}
             result["can_stop"] = record["status"] in ACTIVE_STATUSES or (
                 record["status"] == "interrupted"
-                and not record.get("stop_requested")
                 and _has_terminable_workbench_orphan(record)
             )
             if not full:
@@ -3145,7 +3179,8 @@ class Jobs:
                         win_job.close_handle()
                     except OSError:
                         pass
-            changed = False
+            changed = "orphan_lock_unkeyed" in record
+            record.pop("orphan_lock_unkeyed", None)
             popped_pid = False
             if "pid" in record:
                 record.pop("pid", None)
@@ -3908,6 +3943,7 @@ class Jobs:
         candidate.pop("cleanup_failed", None)
         candidate.pop("cleanup_resolved", None)
         candidate.pop("stop_requested", None)
+        candidate.pop("orphan_lock_unkeyed", None)
         for stale_key in (
             "progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny",
             "restart_prev_operation", "restart_prev_status", "restart_prev_error",
@@ -4168,10 +4204,13 @@ class Jobs:
             if record["status"] == "stopped" and operation_id is not None and record.get("operation_id") == operation_id:
                 fallback_rec = dict(record)
                 return 200, self._safe_control_snapshot(identifier, fallback_rec)
-            if record["status"] == "interrupted" and record.get("stop_requested"):
+            interrupted = record["status"] == "interrupted"
+            pending_stop = interrupted and record.get("stop_requested")
+            if pending_stop:
                 owned, _ = self._record_owns_live_process(record, mutate_stale=True)
                 if not owned:
                     record.pop("stop_requested", None)
+                    record.pop("orphan_lock_unkeyed", None)
                     record.update(status="stopped", error=None)
                     if record.get("output_dir"):
                         self._restore_drain_operation_if_needed(
@@ -4185,32 +4224,32 @@ class Jobs:
                     self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                     self.invalidate_summary_cache(identifier)
                     return 200, self._safe_control_snapshot(identifier, dict(record))
+            orphan = interrupted and _has_terminable_workbench_orphan(record)
+            if pending_stop and not orphan:
                 snap = self._safe_control_snapshot(identifier, dict(record))
                 if snap["status"] == "stopped":
                     return 200, snap
                 snap["poll_url"] = f"/api/jobs/{identifier}"
                 return 202, snap
-            orphan = (
-                record["status"] == "interrupted"
-                and not record.get("stop_requested")
-                and _has_terminable_workbench_orphan(record)
-            )
             if not orphan and record["status"] not in ACTIVE_STATUSES:
                 raise JobControlStateError("job_not_active", status=record["status"])
             run_state = self._run_states.get(identifier)
             previous_op = record.get("operation_id")
+            prev_unkeyed = bool(record.get("orphan_lock_unkeyed"))
+            expected_lock_op = _expected_orphan_lock_op(record) if orphan else None
             expected_op = previous_op or (uuid.uuid4().hex if orphan else "")
             prev_status = record["status"]
             if prev_status != "stopping":
                 record["status"] = "stopping"
-                if orphan:
+                if orphan and not previous_op:
                     record["operation_id"] = expected_op
+                    record["orphan_lock_unkeyed"] = True
                 try:
                     self.save(record)
                 except OSError as exc:
                     record["status"] = prev_status
-                    if orphan and previous_op is None:
-                        record.pop("operation_id", None)
+                    if orphan:
+                        _restore_orphan_stop_operation(record, previous_op, prev_unkeyed)
                     raise ControlWriteError(str(exc)) from exc
                 self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                 self.invalidate_summary_cache(identifier)
@@ -4257,6 +4296,7 @@ class Jobs:
                             run_state.cleanup_error = err_text
                             for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
                                 cur.pop(stale_key, None)
+                            cur.pop("orphan_lock_unkeyed", None)
                             cur.update(status="failed", error=err_text, cleanup_failed=True)
                             self._persist_settled_summary_fields(cur, require_state_file=True)
                             try:
@@ -4290,7 +4330,7 @@ class Jobs:
                     if orphan:
                         self._spawn_orphan_stop_recovery(
                             identifier, expected_op, record.get("pid"), record.get("pid_identity"), record.get("output_dir"), run_state,
-                            expected_lock_operation_id=previous_op or None,
+                            expected_lock_operation_id=expected_lock_op,
                         )
                     else:
                         threading.Thread(target=_bg_stop, daemon=True).start()
@@ -4306,8 +4346,8 @@ class Jobs:
                         and cur["status"] == "stopping"
                     ):
                         cur["status"] = prev_status
-                        if orphan and previous_op is None:
-                            cur.pop("operation_id", None)
+                        if orphan:
+                            _restore_orphan_stop_operation(cur, previous_op, prev_unkeyed)
                         try:
                             self.save(cur)
                         except OSError:
@@ -5127,6 +5167,7 @@ class Jobs:
         with self.lock:
             op_id = record.get("operation_id") or uuid.uuid4().hex
             record["operation_id"] = op_id
+            record.pop("orphan_lock_unkeyed", None)
             run_state = RunState(op_id)
             worker_lock_handle = self._pending_worker_locks.pop(record["id"], None)
             try:
@@ -5205,6 +5246,7 @@ class Jobs:
             record.pop("pid", None)
             record.pop("pid_identity", None)
             record.pop("stop_requested", None)
+        record.pop("orphan_lock_unkeyed", None)
         record.pop("restart_prev_operation", None)
         record.pop("restart_prev_status", None)
         record.pop("restart_prev_error", None)
@@ -5359,6 +5401,7 @@ class Jobs:
             if run_state is None:
                 op_id = record.get("operation_id") or uuid.uuid4().hex
                 record["operation_id"] = op_id
+                record.pop("orphan_lock_unkeyed", None)
                 run_state = RunState(op_id)
                 self._run_states[identifier] = run_state
         child = None
