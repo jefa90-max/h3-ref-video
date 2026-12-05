@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from h3ref import film, media, rh
+from h3ref import control, film, media, rh
 from workbench import segments
 from workbench.jobs import write_json
 
@@ -34,16 +34,13 @@ class SegmentRecovery(unittest.TestCase):
 
     def test_interrupted_clip_backup_cannot_replace_the_only_complete_old_clip(self):
         self.prepare_clip()
-        copy_file = segments.shutil.copy2
-        def interrupted_copy(source, target, *args, **kwargs):
-            if Path(source) == self.clip:
-                Path(target).write_bytes(b'ORIG')
-                raise OSError('disk interrupted')
-            return copy_file(source, target, *args, **kwargs)
+        def interrupted_copy(source, target, *, length):
+            target.write(source.read(4))
+            raise OSError('disk interrupted')
         def render(output, *args):
             output.write_bytes(b'NEW CLIP')
         with patch('workbench.demo.render_clip', side_effect=render), patch.object(media, 'last_frame', side_effect=lambda source, output: output.write_bytes(b'NEW TAIL')), patch.object(media, 'duration', return_value=5):
-            with patch.object(segments.shutil, 'copy2', side_effect=interrupted_copy):
+            with patch.object(control.shutil, 'copyfileobj', side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, 'disk interrupted'):
                     segments.regenerate(self.request)
             self.assertEqual(self.clip.read_bytes(), b'ORIGINAL COMPLETE CLIP')
@@ -55,14 +52,11 @@ class SegmentRecovery(unittest.TestCase):
     def test_interrupted_film_backup_cannot_replace_the_only_complete_old_film(self):
         self.request['operation'] = 'assemble'
         segments.prepare_assembly(self.request, segments.assembly_status(self.request)['version'])
-        copy_file = segments.shutil.copy2
-        def interrupted_copy(source, target, *args, **kwargs):
-            if Path(source) == self.final:
-                Path(target).write_bytes(b'ORIG')
-                raise OSError('disk interrupted')
-            return copy_file(source, target, *args, **kwargs)
+        def interrupted_copy(source, target, *, length):
+            target.write(source.read(4))
+            raise OSError('disk interrupted')
         with patch.object(media, 'join', side_effect=lambda paths, output: output.write_bytes(b'NEW FILM')), patch.object(media, 'duration', return_value=5):
-            with patch.object(segments.shutil, 'copy2', side_effect=interrupted_copy):
+            with patch.object(control.shutil, 'copyfileobj', side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, 'disk interrupted'):
                     segments.assemble(self.request)
             self.assertEqual(self.final.read_bytes(), b'ORIGINAL COMPLETE FILM')
@@ -198,15 +192,10 @@ class SegmentRecovery(unittest.TestCase):
     def test_interrupted_generated_assembly_resumes_via_http_without_rejoining(self):
         client, jobs, headers = self._app_with_job(status='interrupted', operation='assemble')
         segments.prepare_assembly(self.request, segments.assembly_status(self.request)['version'])
-        copy_file = segments.shutil.copy2
-        def interrupt_backup(src, dst, *a, **kw):
-            if Path(src) == self.final:
-                raise OSError('backup interrupted')
-            return copy_file(src, dst, *a, **kw)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
         with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'CANDIDATE FILM')), \
              patch.object(media, 'duration', return_value=5), \
-             patch.object(segments.shutil, 'copy2', side_effect=interrupt_backup):
+             patch.object(control.shutil, 'copyfileobj', side_effect=OSError('backup interrupted')):
             with self.assertRaises(OSError):
                 segments.assemble(req)
         self.assertTrue(json.loads((self.out / 'inputs/assembly-edit.json').read_text())['generated'])

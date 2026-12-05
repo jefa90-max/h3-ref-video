@@ -2983,6 +2983,10 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             (out_s / "inputs" / "segment-revpaid" / "state.json").write_text(json.dumps({
                 "segs": {"0": {"file": str(out_s / "inputs" / "segment-revpaid" / "clips" / "seg1.mp4"), "cny": 1.5}},
             }), encoding="utf-8")
+            staged_clips = out_s / "inputs" / "segment-revpaid" / "clips"
+            staged_clips.mkdir()
+            (staged_clips / "seg1.mp4").write_bytes(b"clip")
+            (staged_clips / "seg1-last.jpg").write_bytes(b"tail")
             (out_s / "state.json").write_text(json.dumps({
                 "frames": {}, "segs": {"1": {"task": "rh-sib-2", "provider": "runninghub"}},
             }), encoding="utf-8")
@@ -5102,12 +5106,12 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
             recs, _, _ = segments.preview_reconciled_segments(out)
             self.assertNotIn("LEAKED-PROMPT", json.dumps(recs))
             self.assertNotIn("leaked-task-999", json.dumps(recs))
-            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), out / "inputs" / "segment-edit.json")
+            self.assertEqual(film._workbench_activity_locked(out), out / "inputs" / "segment-edit.json")
             (out / "inputs" / "segment-edit.json").write_text(
                 json.dumps({"number": True, "revision": "rev1", "applied": False}),
                 encoding="utf-8",
             )
-            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), out / "inputs" / "segment-edit.json")
+            self.assertEqual(film._workbench_activity_locked(out), out / "inputs" / "segment-edit.json")
 
             # 2. Symlinked staged state.json and symlinked staged dir must be rejected by attempt_record and unsettled_tasks (no leak in DELETE 400).
             (out / "inputs" / "segment-edit.json").write_text(
@@ -5651,7 +5655,7 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
                 segments.prepare_rewrite_segment(req, 1, prompt="rw", prompt_format="source", prompt_version=cards[0]["prompt_version"])
             with self.assertRaises(InputError):
                 segments.prepare_rewrite_prompts(req, scope="all")
-            self.assertIsNotNone(film._workbench_activity_locked(out, skip_worker_lock=True))
+            self.assertIsNotNone(film._workbench_activity_locked(out))
 
             # edit_frame and continue_film must also reject while paid staged clip is unpublished.
             r_ef = client.post("/api/jobs/stglk1/frames/s1-1", json={"prompt": "edited"}, headers=headers)
@@ -6256,7 +6260,7 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
             with mock.patch("h3ref.control.os.lstat", side_effect=FileNotFoundError):
                 self.assertFalse(control.is_reparse_or_symlink(Path("C:/tmp/missing")))
 
-    # Value: protects=h3ref/film.py _posix_worker_lock_path/hold_posix_worker_lock and workbench/jobs.py worker_locked/Jobs.run against symlinked inputs/worker.lock and FIFOs; fails_when=dangling symlink creates external file, symlinked inputs bypasses worker_locked, or FIFO blocks lock probe; why_new=no existing test covers film.py worker.lock symlink/FIFO safety or symlinked inputs dir in worker_locked/Jobs.run; seam=none; no_claim=Windows locking semantics (POSIX-only)
+    # The CLI lock and workbench must refuse non-regular lock paths without blocking.
     @unittest.skipIf(os.name == "nt", "POSIX only")
     def test_posix_worker_lock_blocks_symlinks_parent_symlinks_and_fifos(self):
         from h3ref import film
@@ -6270,7 +6274,6 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
             victim = root / "external_victim.lock"
             os.symlink(victim, job1 / "inputs" / "worker.lock")
             with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
-                self.assertEqual(film._posix_worker_lock_path(job1), job1 / "inputs" / "worker.lock")
                 with self.assertRaises(RuntimeError):
                     with film.hold_posix_worker_lock(job1):
                         pass
@@ -6284,7 +6287,6 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
             os.symlink(ext_dir, job2 / "inputs")
             self.assertTrue(jobs_mod.worker_locked(str(job2)))
             with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
-                self.assertEqual(film._posix_worker_lock_path(job2), job2 / "inputs" / "worker.lock")
                 with self.assertRaises(RuntimeError):
                     with film.hold_posix_worker_lock(job2):
                         pass
@@ -6303,31 +6305,26 @@ class ShipReviewPass1SecurityAndCrashRegressionsTest(unittest.TestCase):
             self.assertEqual(rec["status"], "failed")
             self.assertFalse((ext_dir / "worker.lock").exists())
 
-            # 3. FIFO at inputs/worker.lock fails closed without hanging in _posix_worker_lock_path().
+            # 3. Exercise the live lock boundary in a child that can be killed on timeout.
             job3 = root / "job3"
             (job3 / "inputs").mkdir(parents=True)
             fifo = job3 / "inputs" / "worker.lock"
             os.mkfifo(fifo)
-            done = threading.Event()
-            result = {}
+            probe = """
+import sys
+from pathlib import Path
+from h3ref import film
 
-            def _probe():
-                with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "0"}, clear=False):
-                    result["val"] = film._posix_worker_lock_path(job3)
-                done.set()
-
-            th = threading.Thread(target=_probe, daemon=True)
-            th.start()
-            finished = done.wait(timeout=2.0)
-            if not finished:
-                # Unblock pre-fix hanging reader before failing the assertion.
-                try:
-                    wfd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
-                    os.close(wfd)
-                except OSError:
-                    pass
-            self.assertTrue(finished, "_posix_worker_lock_path hung on FIFO")
-            self.assertEqual(result.get("val"), fifo)
+try:
+    with film.hold_posix_worker_lock(Path(sys.argv[1])):
+        raise AssertionError('worker lock accepted a FIFO')
+except RuntimeError:
+    print('FIFO rejected')
+"""
+            result = subprocess.run([sys.executable, "-c", probe, str(job3)], timeout=2,
+                                    capture_output=True, text=True, env={**os.environ, "H3_WORKBENCH_WORKER": "0"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "FIFO rejected")
 
     # Value: protects=workbench/jobs.py _safe_read_json_dict and _finalize_run_locked against invalid UTF-8, oversized JSON, FIFOs, and stranded /stop waiters; fails_when=invalid UTF-8 raises unhandled UnicodeDecodeError crashing GET/DELETE/finalize or skipping run_state.event.set(); why_new=existing corrupt-state tests only use invalid ASCII JSON and never invalid UTF-8 bytes or non-regular files; seam=none; no_claim=filesystem hardware I/O hangs
     def test_safe_read_json_dict_and_finalize_survive_invalid_utf8_and_oversized_state(self):
@@ -6692,7 +6689,7 @@ class ShipReviewPass2SecurityAndSafetyRegressionsTest(unittest.TestCase):
             def _run_checks():
                 data, bad = storyboard.read_json_safe(fifo, {})
                 outcomes["storyboard"] = (data, bad)
-                outcomes["film_locked"] = film._workbench_activity_locked(out, skip_worker_lock=True)
+                outcomes["film_locked"] = film._workbench_activity_locked(out)
                 r_get = client.get("/api/jobs/fseg1", headers=headers)
                 outcomes["get_status"] = r_get.status_code
                 outcomes["state_unreadable"] = r_get.get_json().get("state_unreadable")
@@ -6719,7 +6716,7 @@ class ShipReviewPass2SecurityAndSafetyRegressionsTest(unittest.TestCase):
             fifo.unlink()
             os.symlink(outside, fifo)
             self.assertEqual(storyboard.read_json_safe(fifo, {}), ({}, True))
-            self.assertEqual(film._workbench_activity_locked(out, skip_worker_lock=True), fifo)
+            self.assertEqual(film._workbench_activity_locked(out), fifo)
 
     # Value: protects=workbench/server.py open_job_folder Windows multi-hop UNC reparse blocking and local verbatim drive junction (\\?\C:\...) allowlist; fails_when=chained hop1->hop2->\\attacker\share reaches exists(), or legitimate local junction returning \\?\C:\... is falsely rejected with 400; why_new=Pass 1 ancestor check only inspected 1 hop and matched \\?\C:\ with startswith('\\'); seam=none; no_claim=real Win32 os.startfile invocation
     def test_open_folder_windows_multihop_unc_blocked_and_local_verbatim_junction_allowed(self):
@@ -16764,6 +16761,11 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                         self._stage_segment(out, 2, {"submission_unknown": True, "task": None})
                     else:
                         self._stage_segment(out, 2, {}, **{edit_state: True})
+                        if edit_state == "generated":
+                            staged_clips = out / "inputs" / "segment-prelanding" / "clips"
+                            staged_clips.mkdir()
+                            (staged_clips / "seg2.mp4").write_bytes(b"clip")
+                            (staged_clips / "seg2-last.jpg").write_bytes(b"tail")
                     snapshot = self.jobs.snapshot(identifier)
                     self.assertTrue(snapshot["can_resume_frames"], snapshot)
                     self.assertEqual(snapshot["recovery_action"], "retrieve_only")

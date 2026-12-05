@@ -8,7 +8,7 @@ from unittest.mock import ANY, patch
 
 from PIL import Image
 
-from h3ref import config, film, frames
+from h3ref import config, control, film, frames
 from workbench.i18n import InputError
 from workbench.inputs import preflight, validate
 from workbench.jobs import command
@@ -176,11 +176,11 @@ class ReviewState(unittest.TestCase):
                        "previous": {"cny": 0.2}, "task": None}
             (out / "inputs" / "frame-edit.json").write_text(json.dumps(pending))
 
-            def interrupted_copy(source, destination):
-                Path(destination).write_bytes(original[:10])
+            def interrupted_copy(source, destination, *, length):
+                destination.write(source.read(10))
                 raise OSError("backup interrupted")
 
-            with patch.object(storyboard.shutil, "copy2", side_effect=interrupted_copy):
+            with patch.object(control.shutil, "copyfileobj", side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, "backup interrupted"):
                     storyboard.regenerate(request)
             self.assertEqual(target.read_bytes(), original)
@@ -252,8 +252,10 @@ class ReviewState(unittest.TestCase):
                 job = film.Job(Path(temp))
                 (job.dir / "clips").mkdir()
                 for index in range(3):
-                    job.put("segs", str(index), task=f"task-{index}", h3="original", zh="script", subtitles={"checked": True})
-                    (job.dir / "clips" / f"seg{index + 1}.mp4").touch()
+                    clip = job.dir / "clips" / f"seg{index + 1}.mp4"
+                    clip.write_bytes(b"complete clip")
+                    job.put("segs", str(index), task=f"task-{index}", file=str(clip), cny=1,
+                            h3="original", zh="script", subtitles={"checked": True})
                 film.invalidate_segments(job, mode, [2])
                 for index in range(3):
                     self.assertEqual("task" not in job.state["segs"][str(index)], str(index) in expected)
@@ -264,7 +266,10 @@ class ReviewState(unittest.TestCase):
             out = Path(temp)
             (out / "inputs").mkdir()
             job = film.Job(out)
-            job.put("segs", "0", task="old-task", h3=ENGLISH_H3, zh="original")
+            clip = out / "clips" / "seg1.mp4"
+            clip.parent.mkdir()
+            clip.write_bytes(b"complete clip")
+            job.put("segs", "0", task="old-task", file=str(clip), cny=1, h3=ENGLISH_H3, zh="original")
             request = {"kind": "film", "demo": False, "operation": "pipeline", "output_dir": str(out),
                        "frames": "shot", "redo": [1]}
 

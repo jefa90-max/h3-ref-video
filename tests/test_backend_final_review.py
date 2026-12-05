@@ -13,9 +13,10 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from h3ref import colab_runtime, comfy, control, film, frames, rh
+from h3ref import colab_runtime, comfy, control, film, frames, rewrite, rh
 from tests.test_job_pause_stop import _sample_film
 from workbench import demo, inputs, jobs, segments, storyboard
+from workbench.i18n import message
 from workbench.server import create_app
 
 
@@ -240,7 +241,8 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         def check_disk_and_save(record):
             if record["status"] == "queued":
                 self.assertEqual(json.loads(request_path.read_text())["operation"], "frame")
-                self.assertTrue(draft.is_file(), "a crash here would lose the frame edit")
+                self.assertFalse(draft.exists())
+                self.assertEqual(json.loads((self.out / "state.json").read_text())["frames"]["s1-1"]["failed_prompt"], "p")
             real_save(record)
 
         with mock.patch.object(self.runner, "save", side_effect=check_disk_and_save), \
@@ -248,6 +250,61 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
             self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
         self.assertEqual(json.loads(request_path.read_text())["operation"], "pipeline")
         self.assertFalse(draft.exists())
+
+    def test_resume_discards_failed_draft_before_launch_and_snapshot(self):
+        self.register_job(operation="frame")
+        original = {"prompt": "Original frame"}
+        self.write_json("state.json", {"frames": {"s1-1": original}, "segs": {"1": {"task": "paid"}}})
+        frame_path = self.out / "frames" / "s1-1.png"
+        frame_path.parent.mkdir()
+        frame_path.write_bytes((self.root / "board.png").read_bytes())
+        draft = self.write_json("inputs/frame-edit.json", {
+            "key": "s1-1", "prompt": "Discarded frame", "error": "Draft failed", "previous": original,
+        })
+        with mock.patch.object(self.runner, "launch", side_effect=lambda *_: self.assertFalse(draft.exists())) as launch, \
+             mock.patch("shutil.which", return_value="/bin/tool"):
+            result = self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test-api-key"}, intent="retrieve_only")
+        launch.assert_called_once()
+        first_frame = next(frame for frame in result["storyboard"] if frame["key"] == "s1-1")
+        self.assertEqual(first_frame["prompt"], "Original frame")
+        self.assertIsNone(first_frame["error"])
+
+    def test_resume_rolls_back_when_removing_frame_edit_fails(self):
+        _, record = self.register_job(operation="frame")
+        draft = self.write_json("inputs/frame-edit.json", {
+            "key": "s1-1", "prompt": "Discarded frame", "task": "frame-failed", "task_failed": True,
+        })
+        state = self.write_json("state.json", {"frames": {}, "segs": {"1": {"task": "paid"}}})
+        original_draft, original_state = draft.read_bytes(), state.read_bytes()
+        real_unlink = control.safe_unlink_child
+
+        def fail_draft_unlink(parent, name):
+            if name == draft.name:
+                raise PermissionError("frame edit is in use")
+            real_unlink(parent, name)
+
+        with mock.patch.object(control, "safe_unlink_child", side_effect=fail_draft_unlink), \
+             mock.patch.object(self.runner, "launch") as launch, mock.patch("shutil.which", return_value="/bin/tool"):
+            with self.assertRaisesRegex(PermissionError, "frame edit is in use"):
+                self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test-api-key"}, intent="retrieve_only")
+        launch.assert_not_called()
+        self.assertEqual(draft.read_bytes(), original_draft)
+        self.assertEqual(state.read_bytes(), original_state)
+        self.assertEqual((record["operation"], record["status"], record["operation_id"]), ("frame", "paused", "operation"))
+
+    def test_public_rewrite_checks_pause_before_retrying_invalid_response(self):
+        pause = threading.Event()
+
+        def invalid_response(*args, **kwargs):
+            self.assertEqual(kwargs["should_pause"], pause.is_set)
+            pause.set()
+            return {"choices": [{"message": {"content": "invalid prompt"}}]}
+
+        with mock.patch.object(rewrite.config, "llm_key", return_value="test-api-key"), \
+             mock.patch.object(rewrite.http, "request", side_effect=invalid_response) as request:
+            with self.assertRaises(control.JobPaused):
+                rewrite.rewrite("Walk.", 1, 6, "9:16", rewriter_override="llm", should_pause=pause.is_set)
+        request.assert_called_once()
 
     def test_request_budget_counts_only_records_that_can_be_written(self):
         request = {"kind": "film", "film": self.script, "frames": "shot"}
@@ -278,6 +335,305 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
              mock.patch("shutil.which", return_value="/bin/tool"):
             self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
         self.assertTrue(launch.call_args.args[1]["drain_only"])
+
+    def test_paid_clip_blocks_http_mutations_even_with_an_unsubmitted_edit(self):
+        request, _ = self.register_job(status="succeeded")
+        frames_dir = self.out / "frames"
+        frames_dir.mkdir()
+        board = self.root / "board.png"
+        for description in storyboard.plan(request, check_images=False)[3]:
+            Path(description["path"]).write_bytes(board.read_bytes())
+        self.write_json("inputs/review.json", {"confirmed_version": self.runner.snapshot("job")["review"]["version"]})
+        clip = self.out / "clips" / "seg1.mp4"
+        clip.parent.mkdir()
+        live = {"task": "paid", "file": str(clip), "cny": 2, "revision": "previous", "zh": "Walk.", "h3": "Walk."}
+        self.write_json("state.json", {"frames": {}, "segs": {"0": live}})
+        client = self.workbench_client()
+        http_runner = client.application.extensions["jobs"]
+        pending_path = self.out / "inputs" / "segment-edit.json"
+        for artifact_type in ("missing", "empty", "symlink"):
+            clip.unlink(missing_ok=True)
+            if artifact_type == "empty":
+                clip.touch()
+            elif artifact_type == "symlink":
+                try:
+                    clip.symlink_to(board)
+                except OSError:
+                    continue
+            for has_draft in (False, True):
+                pending_path.unlink(missing_ok=True)
+                if has_draft:
+                    self.write_json("inputs/segment-edit.json", {"number": 1, "revision": "draft", "previous": live, "prompt": "Draft"})
+                    self.write_json("inputs/segment-draft/state.json", {"frames": {}, "segs": {}})
+                with self.subTest(artifact=artifact_type, draft=has_draft, view=True):
+                    card = segments.view(request, [], editable=True)[0]
+                    self.assertTrue(card["task_pending"])
+                    self.assertFalse(card["can_regenerate"])
+                    self.assertFalse(card["can_rewrite"])
+                for route, payload, expect_code in (
+                    ("segments/1/regenerate", {"version": None}, True),
+                    ("segments/1/rewrite", {}, True),
+                    ("segments/rewrite", {"scope": "all"}, True),
+                    ("frames/s1-1", {"prompt": "Change frame"}, False),
+                ):
+                    with self.subTest(artifact=artifact_type, draft=has_draft, route=route), \
+                         mock.patch.object(http_runner, "launch") as launch:
+                        response = client.post(f"/api/jobs/job/{route}", json=payload, headers=WORKBENCH_HEADERS)
+                        self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
+                        body = response.get_json()
+                        if expect_code:
+                            self.assertEqual(body.get("code"), "segment_locked", response.get_data(as_text=True))
+                        else:
+                            self.assertEqual(body.get("error"), message("segment_locked", "zh-CN", number=1), response.get_data(as_text=True))
+                        launch.assert_not_called()
+
+    def test_redo_preserves_paid_failed_local_artifact_for_planning_and_blockers(self):
+        request, _ = self.register_job(frame_mode="first")
+        request["redo"] = [1]
+        clip = self.out / "clips" / "seg2.mp4"
+        clip.parent.mkdir()
+        paid = {"task": "paid", "file": str(clip), "cny": 2, "subtitles": {},
+                "provider": "comfyui", "comfyui_url": "http://127.0.0.1:8188"}
+        for artifact_type in ("missing", "empty", "symlink"):
+            clip.unlink(missing_ok=True)
+            if artifact_type == "empty":
+                clip.touch()
+            elif artifact_type == "symlink":
+                try:
+                    clip.symlink_to(self.root / "board.png")
+                except OSError:
+                    continue
+            with self.subTest(artifact=artifact_type):
+                self.write_json("state.json", {"frames": {}, "segs": {"1": paid}})
+                job = film.Job(self.out)
+                self.assertIsNone(film.unaffected_segment_blocker(job, "first", [1]))
+                job.state["segs"]["1"]["attempt_blocked"] = True
+                self.assertEqual(film.unaffected_segment_blocker(job, "first", [1]), {"idx": 1})
+                job.state["segs"]["1"].pop("attempt_blocked")
+                film.invalidate_segments(job, "first", [1])
+                self.assertEqual(job.state["segs"]["1"], paid)
+                self.assertEqual(film.invalidated_segment_records(job.state["segs"], "first", [1], job_dir=self.out), {"1": paid})
+                self.assertIn("comfyui", inputs.needed_video_providers(request, {"VIDEO_PROVIDER": "runninghub"}))
+
+    def test_cli_redo_recovers_paid_later_segment_without_resubmitting_it(self):
+        self.register_job(frame_mode="first")
+        paid = {"task": "paid-seg2", "file": "clips/seg2.mp4", "cny": 2, "subtitles": {}, "provider": "runninghub"}
+        self.write_json("state.json", {"frames": {}, "segs": {"1": paid}})
+
+        def prepare_prompts(job, *_args, **_kwargs):
+            for segment in film.plan(self.script["shots"]):
+                job.put("segs", str(segment["idx"]), h3="Walk.")
+
+        def download(_url, path):
+            path.write_bytes(b"clip")
+            return path
+
+        with mock.patch.object(film, "_preflight_candidate", return_value=(None, False)), \
+             mock.patch.object(film, "stage_frames", return_value=[]), \
+             mock.patch.object(film, "picture_paths", return_value=[]), \
+             mock.patch.object(film, "_picture_paths", return_value=[]), \
+             mock.patch.object(film, "stage_prompts", side_effect=prepare_prompts), \
+             mock.patch.object(film, "stage_check"), mock.patch.object(film, "report"), \
+             mock.patch.object(film.media, "join"), mock.patch.object(film.media, "last_frame"), \
+             mock.patch.object(rh, "upload", return_value="image"), mock.patch.object(rh, "graph"), \
+             mock.patch.object(rh, "submit_with_retry", return_value="new-task") as submit, \
+             mock.patch.object(rh, "poll", return_value={"state": "done", "url": "clip", "cny": 2}) as poll, \
+             mock.patch.object(film.http, "download", side_effect=download), \
+             mock.patch.dict(os.environ, {"VIDEO_PROVIDER": "runninghub"}):
+            film.run(self.out, self.out / "inputs" / "film.json", mode="first", redo=[1])
+        self.assertEqual(submit.call_count, len(film.plan(self.script["shots"])) - 1)
+        poll.assert_any_call("paid-seg2")
+        self.assertEqual(film.Job(self.out).state["segs"]["1"]["task"], "paid-seg2")
+
+    def test_incomplete_paid_staged_media_remains_retrievable_and_recovers(self):
+        request, _ = self.register_job(frame_mode="none")
+        request.update(operation="segment", segment=1, segment_revision="a" * 32)
+        paid = {"task": "paid", "file": "clips/seg1.mp4", "cny": 2, "provider": "runninghub"}
+        staged_dir = self.out / "inputs" / f"segment-{request['segment_revision']}"
+        for clip_content, tail_content, linked in ((b"", None, False), (b"clip", None, False),
+                                                   (b"clip", b"", False), (b"", None, True)):
+            with self.subTest(clip=clip_content, tail=tail_content, linked=linked):
+                path = self.staged_segment(paid)
+                pending = {**json.loads(path.read_text()), "version": None, "generated": False}
+                storyboard.write_json(path, pending)
+                clip = staged_dir / "clips" / "seg1.mp4"
+                tail = clip.with_name("seg1-last.jpg")
+                clip.parent.mkdir(exist_ok=True)
+                clip.unlink(missing_ok=True)
+                tail.unlink(missing_ok=True)
+                if linked:
+                    reference = self.root / "reference.txt"
+                    reference.write_bytes(b"original")
+                    self.symlink_or_skip(clip, reference)
+                    self.symlink_or_skip(tail, reference)
+                else:
+                    clip.write_bytes(clip_content)
+                if tail_content is not None:
+                    tail.write_bytes(tail_content)
+                for name in ("seg1.mp4", "seg1-last.jpg"):
+                    (self.out / "clips" / name).unlink(missing_ok=True)
+                context = segments.read_context(request)
+                self.assertTrue(segments.pending_edit_locked(request, context))
+                self.assertTrue(segments.edit_retrievable(request, context))
+                tasks, unreadable = jobs.unsettled_tasks(self.out, "film")
+                self.assertFalse(unreadable)
+                self.assertEqual([task["state"] for task in tasks], ["task_pending"])
+                self.assertFalse(segments.staged_clip_ready(pending, paid, out_dir=self.out))
+
+                with mock.patch.object(film, "gen_segment", wraps=film.gen_segment) as generate, \
+                     mock.patch.object(rh, "submit_with_retry") as submit, \
+                     mock.patch.object(rh, "poll", return_value={"state": "done", "url": "clip", "cny": 2}) as poll, \
+                     mock.patch.object(film.http, "download", side_effect=lambda _, target: target.write_bytes(b"recovered clip")), \
+                     mock.patch.object(film, "stage_check"), mock.patch.object(film.media, "duration", return_value=6), \
+                     mock.patch.object(film.media, "last_frame", side_effect=lambda _, target: target.write_bytes(b"tail")):
+                    segments._regenerate(request)
+                generate.assert_called_once()
+                submit.assert_not_called()
+                if clip_content:
+                    poll.assert_not_called()
+                else:
+                    poll.assert_called_once_with("paid")
+                self.assertEqual((self.out / "clips" / clip.name).read_bytes(), clip_content or b"recovered clip")
+                self.assertEqual((self.out / "clips" / tail.name).read_bytes(), b"tail")
+                if linked:
+                    self.assertEqual(reference.read_bytes(), b"original")
+
+    def test_missing_staged_clip_requires_saved_provider_credentials_and_runtime(self):
+        request, _ = self.register_job(frame_mode="none")
+        request.update(operation="segment", segment=1, segment_revision="a" * 32, drain_only=True)
+        comfy_url = "http://127.0.0.1:8188"
+        for provider in ("runninghub", "comfyui"):
+            with self.subTest(provider=provider):
+                paid = {"task": "paid", "file": "clips/seg1.mp4", "cny": 2, "provider": provider}
+                if provider == "comfyui":
+                    paid["comfyui_url"] = comfy_url
+                self.staged_segment(paid)
+                self.assertEqual(inputs.needed_video_providers(request, {}), [provider])
+                self.assertEqual(inputs.resumable_comfyui_state(request, {}), ([comfy_url] if provider == "comfyui" else [], False))
+                with mock.patch("shutil.which", return_value="/bin/tool"):
+                    if provider == "runninghub":
+                        with self.assertRaises(jobs.InputError) as raised:
+                            segments.preflight(request, {})
+                        self.assertEqual(raised.exception.key, "keys")
+                    else:
+                        with mock.patch.object(inputs, "resumable_comfyui_state", wraps=inputs.resumable_comfyui_state) as saved_runtime:
+                            segments.preflight(request, {})
+                        saved_runtime.assert_called_once_with(request, {})
+                        runtime = self.workbench_client().application.extensions["jobs"].before_video_launch
+                        with mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False}) as probe:
+                            with self.assertRaises(jobs.InputError) as offline:
+                                runtime(request, {})
+                        self.assertEqual(offline.exception.key, "comfy_offline")
+                        self.assertEqual(probe.call_args.args[0]["COMFYUI_URL"], comfy_url)
+
+    def symlink_or_skip(self, path, destination, *, directory=False):
+        try:
+            path.symlink_to(destination, target_is_directory=directory)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+
+    def test_segment_publication_rejects_linked_staged_prompt_and_live_artifact_dirs(self):
+        request, _ = self.register_job(frame_mode="none")
+        request.update(operation="segment", segment=1, segment_revision="a" * 32)
+        path = self.staged_segment({"file": "clips/seg1.mp4", "cny": 2})
+        storyboard.write_json(path, {**json.loads(path.read_text()), "version": None, "generated": True})
+        staged = path.parent / f"segment-{request['segment_revision']}"
+        (staged / "clips").mkdir()
+        (staged / "clips" / "seg1.mp4").write_bytes(b"clip")
+        (staged / "clips" / "seg1-last.jpg").write_bytes(b"tail")
+        (staged / "prompts").mkdir()
+        prompt = staged / "prompts" / "seg1.h3.txt"
+        other_dir = self.root / "other"
+        other_dir.mkdir()
+        reference = other_dir / "reference.txt"
+        reference.write_text("original", encoding="utf-8")
+        self.symlink_or_skip(prompt, reference)
+        with self.assertRaises(OSError), mock.patch.object(segments, "publish_file") as publish:
+            segments._regenerate(request)
+        publish.assert_not_called()
+        self.assertFalse((self.out / "prompts" / prompt.name).exists())
+        prompt.unlink()
+        prompt.write_text("staged prompt", encoding="utf-8")
+        for folder in ("prompts", "clips"):
+            with self.subTest(folder=folder):
+                destination = self.out / folder
+                if destination.is_dir():
+                    destination.rmdir()
+                self.symlink_or_skip(destination, other_dir, directory=True)
+                with self.assertRaises(OSError):
+                    segments._regenerate(request)
+                self.assertEqual(list(other_dir.iterdir()), [reference])
+                self.assertEqual(reference.read_text(encoding="utf-8"), "original")
+                destination.unlink()
+
+    def test_prompt_atomic_write_rejects_legacy_temporary_symlinks(self):
+        prompts = self.out / "prompts"
+        prompts.mkdir()
+        reference = self.root / "reference.txt"
+        reference.write_text("original", encoding="utf-8")
+        for filename in ("seg1.zh.txt", "seg2.h3.txt"):
+            with self.subTest(filename=filename):
+                self.symlink_or_skip(prompts / f".{filename}.tmp", reference)
+                with self.assertRaises(OSError):
+                    segments._write_text_atomic(prompts / filename, "new prompt")
+                self.assertEqual(reference.read_text(encoding="utf-8"), "original")
+                self.assertFalse((prompts / filename).exists())
+
+    def test_assembly_rejects_linked_report_or_final_video(self):
+        request, _ = self.register_job(frame_mode="none")
+        request["operation"] = "assemble"
+        clips = self.out / "clips"
+        clips.mkdir()
+        for segment in film.plan(self.script["shots"]):
+            (clips / f"seg{segment['idx'] + 1}.mp4").write_bytes(b"clip")
+        version = segments.assembly_status(request)["version"]
+        self.write_json("inputs/assembly-edit.json", {"version": version, "revision": "assembly", "generated": True})
+        (self.out / "inputs" / "assembled-assembly.mp4").write_bytes(b"candidate")
+        reference = self.root / "reference.txt"
+        reference.write_text("original", encoding="utf-8")
+        for filename in ("film.mp4", "report.md"):
+            with self.subTest(filename=filename):
+                destination = self.out / filename
+                self.symlink_or_skip(destination, reference)
+                with self.assertRaises(OSError), mock.patch.object(segments, "publish_file") as publish:
+                    segments.assemble(request)
+                publish.assert_not_called()
+                self.assertFalse((self.out / "inputs" / "previous-film-assembly.mp4").exists())
+                self.assertEqual(reference.read_text(encoding="utf-8"), "original")
+                destination.unlink()
+
+    def test_storyboard_rejects_linked_frame_before_backup(self):
+        request, _ = self.register_job(operation="frame")
+        frames_dir = self.out / "frames"
+        frames_dir.mkdir()
+        original = self.root / "board.png"
+        original_bytes = original.read_bytes()
+        frame_path = frames_dir / "s1-1.png"
+        self.symlink_or_skip(frame_path, original)
+        self.write_json("inputs/frame-edit.json", {
+            "key": "s1-1", "revision": "draft", "downloaded": True, "previous": {}, "prompt": "New frame", "cny": 0,
+        })
+        (self.out / "inputs" / "frame-draft.png").write_bytes(b"new frame")
+        with self.assertRaises(OSError):
+            storyboard.regenerate(request)
+        self.assertFalse((self.out / "inputs" / "previous-frame-draft.png").exists())
+        self.assertEqual(original.read_bytes(), original_bytes)
+
+    def test_media_publication_streams_and_fsyncs_before_replace(self):
+        source = self.out / "inputs" / "candidate.mp4"
+        target = self.out / "film.mp4"
+        payload = b"video" * 300_000
+        source.write_bytes(payload)
+        target.write_bytes(b"previous")
+        for force_fallback in (False, True):
+            with self.subTest(force_fallback=force_fallback), \
+                 mock.patch.object(control, "_supports_posix_dir_fd_ops", return_value=not force_fallback and control._supports_posix_dir_fd_ops()), \
+                 mock.patch.object(Path, "read_bytes", side_effect=AssertionError("copy must stream")), \
+                 mock.patch.object(control.os, "fsync", wraps=os.fsync) as flush:
+                segments.publish_file(source, target)
+                flush.assert_called_once()
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(list(self.out.glob(".film.mp4.*.tmp")), [])
 
     def test_retrieve_worker_replaces_empty_paid_clip_using_saved_task(self):
         self.register_job(frame_mode="none")
