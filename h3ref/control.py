@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -462,7 +463,7 @@ def _open_safe_dir_fd(directory: Path | str, *, readable: bool = False) -> int:
 
 
 @contextmanager
-def _safe_child_location(parent_dir: Path | str, name: str):
+def _safe_child_location(parent_dir: Path | str, name: str, *, allow_symlink: bool = False):
     if (
         not isinstance(name, str) or not name or name in (".", "..")
         or any(mark in name for mark in ("/", "\\", "\x00"))
@@ -478,7 +479,7 @@ def _safe_child_location(parent_dir: Path | str, name: str):
         return
     parent = parent_dir if isinstance(parent_dir, Path) else Path(parent_dir)
     child = parent / name
-    if _has_symlink_ancestor(parent) or is_reparse_or_symlink(child):
+    if _has_symlink_ancestor(parent) or (not allow_symlink and is_reparse_or_symlink(child)):
         raise OSError(f"Refusing symlink or reparse child: {child}")
     yield child, None
 
@@ -562,10 +563,14 @@ def safe_child_exists(parent_dir: Path | str, name: str) -> bool:
     return True
 
 
-def safe_unlink_child(parent_dir: Path | str, name: str) -> None:
+def safe_unlink_child(parent_dir: Path | str, name: str, *, symlink_only: bool = False) -> None:
     try:
-        with _safe_child_location(parent_dir, name) as (child, dfd):
-            if not stat.S_ISREG(os.lstat(child, dir_fd=dfd).st_mode):
+        with _safe_child_location(parent_dir, name, allow_symlink=symlink_only) as (child, dfd):
+            mode = os.lstat(child, dir_fd=dfd).st_mode
+            if symlink_only:
+                if not stat.S_ISLNK(mode):
+                    return
+            elif not stat.S_ISREG(mode):
                 raise OSError(f"Refusing to unlink non-regular child: {parent_dir}/{name}")
             os.unlink(child, dir_fd=dfd)
     except FileNotFoundError:
@@ -601,6 +606,26 @@ def atomic_write_text_safe(path: Path | str, text: str) -> None:
 
 def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
     """Atomically write bytes via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
+    _atomic_write_safe(path, lambda handle: handle.write(raw_bytes))
+
+
+def atomic_copy_regular_file(source_root: Path | str, source_path: Path | str, target: Path | str) -> None:
+    """Stream a confined regular file into a new sibling of target, then replace target atomically."""
+    source_fd, source_stat = open_safe_regular_file(source_root, source_path)
+    try:
+        with os.fdopen(source_fd, "rb", closefd=False) as source:
+            def copy_to(handle):
+                shutil.copyfileobj(source, handle, length=256 * 1024)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            # Artifact URLs include mtime and size, including during backup visibility.
+            _atomic_write_safe(target, copy_to, timestamps=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+    finally:
+        os.close(source_fd)
+
+
+def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] | None = None) -> None:
     path_cls = type(path) if isinstance(path, Path) else Path
     target_str = os.fspath(path)
     if "\x00" in target_str or ".." in path_cls(target_str).parts:
@@ -630,20 +655,21 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
         try:
             try:
                 st = os.lstat(base_name, dir_fd=parent_dfd)
-                if stat.S_ISLNK(st.st_mode):
-                    raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Refusing non-regular write target: {target_str}")
             except FileNotFoundError:
                 pass
             fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_dfd)
             created_tmp = True
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
-                handle.write(raw_bytes)
-                handle.flush()
+                write(handle)
+                if timestamps is not None and os.utime in os.supports_fd:
+                    os.utime(handle.fileno(), ns=timestamps)
             try:
                 st = os.lstat(base_name, dir_fd=parent_dfd)
-                if stat.S_ISLNK(st.st_mode):
-                    raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Refusing non-regular write target: {target_str}")
             except FileNotFoundError:
                 pass
             _replace_at(tmp_name, base_name, parent_dfd)
@@ -668,13 +694,28 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
         return
     tmp_str = os.path.join(parent_str, tmp_name)
     fd = -1
+    created_tmp = False
     try:
         fd = os.open(tmp_str, flags, 0o600)
+        created_tmp = True
+        temp_stat = os.fstat(fd)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
-            handle.write(raw_bytes)
-        if is_reparse_or_symlink(path_cls(target_str)):
-            raise OSError(f"Refusing symlink or reparse write target: {target_str}")
+            write(handle)
+        if (_has_symlink_ancestor(path_cls(target_str)) or is_reparse_or_symlink(path_cls(tmp_str))
+                or not os.path.samestat(temp_stat, os.lstat(tmp_str))):
+            raise OSError(f"Unsafe path replacement: {target_str}")
+        if timestamps is not None:
+            if os.utime in os.supports_follow_symlinks:
+                os.utime(tmp_str, ns=timestamps, follow_symlinks=False)
+            else:
+                os.utime(tmp_str, ns=timestamps)
+        try:
+            st = os.lstat(target_str)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular write target: {target_str}")
+        except FileNotFoundError:
+            pass
         config.atomic_replace(path_cls(tmp_str), path_cls(target_str))
     except BaseException:
         if fd >= 0:
@@ -682,10 +723,11 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(tmp_str)
-        except OSError:
-            pass
+        if created_tmp and not _has_symlink_ancestor(path_cls(tmp_str)):
+            try:
+                os.unlink(tmp_str)
+            except OSError:
+                pass
         raise
 
 

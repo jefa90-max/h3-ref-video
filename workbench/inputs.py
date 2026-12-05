@@ -247,18 +247,18 @@ def needed_video_providers(job, env):
         else:
             seg_edit_path = control.safe_inputs_child(out, "segment-edit.json") if out else None
             pending, _ = read_json_safe(seg_edit_path, {}) if seg_edit_path is not None else ({}, bool(out))
-        if pending and (pending.get("applied") or pending.get("generated")):
+        if pending.get("applied"):
             return []
         staged, staged_bad = (
             seg_mod._read_staged_segment(out, pending, str(segment_num - 1))
             if out and pending
             else ({}, False)
         )
-        if not staged_bad and seg_mod.staged_clip_ready(pending, staged):
+        if not staged_bad and seg_mod.staged_clip_ready(pending, staged, out_dir=out):
             return []
         if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             return [staged.get("provider") or "runninghub"]
-        return [] if drain_only else [default_provider]
+        return [] if drain_only or pending.get("generated") else [default_provider]
     if operation != "pipeline":
         return []
     from .storyboard import read_json_safe
@@ -285,7 +285,7 @@ def needed_video_providers(job, env):
         records = dict(base_records)
         invalidated = set()
         if not drain_only and not job.get("reset_applied"):
-            invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
+            invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"), job_dir=out)
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
@@ -380,21 +380,21 @@ def resumable_comfyui_state(job, env):
         else:
             seg_edit_path = control.safe_inputs_child(out, "segment-edit.json") if out else None
             pending, _ = read_json_safe(seg_edit_path, {}) if seg_edit_path is not None else ({}, bool(out))
-        if pending and (pending.get("applied") or pending.get("generated")):
+        if pending.get("applied"):
             return [], False
         staged, staged_bad = (
             seg_mod._read_staged_segment(out, pending, str(segment_num - 1))
             if out and pending
             else ({}, False)
         )
-        if not staged_bad and seg_mod.staged_clip_ready(pending, staged):
+        if not staged_bad and seg_mod.staged_clip_ready(pending, staged, out_dir=out):
             return [], False
         if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             if (staged.get("provider") or "runninghub") != "comfyui":
                 return [], False
             url = _valid_saved_url(staged)
             return ([url], False) if url else ([], True)
-        return [], (False if drain_only else default_provider == "comfyui")
+        return [], (not drain_only and not pending.get("generated") and default_provider == "comfyui")
 
     if operation != "pipeline":
         return [], False
@@ -426,7 +426,7 @@ def resumable_comfyui_state(job, env):
         records = dict(base_records)
         invalidated = set()
         if not drain_only and not job.get("reset_applied"):
-            invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
+            invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"), job_dir=out)
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
@@ -534,7 +534,7 @@ def preflight(job, env):
             records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
             invalidated = set()
             if operation == "pipeline" and not drain_only and not job.get("reset_applied"):
-                invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"))
+                invalidated_map = film.invalidated_segment_records(records, job["frames"], job.get("redo"), job_dir=out)
                 invalidated = {int(idx) for idx in invalidated_map}
                 records = {**records, **invalidated_map}
             has_blocker = operation == "pipeline" and any(

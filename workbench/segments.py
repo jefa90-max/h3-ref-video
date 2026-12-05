@@ -71,22 +71,40 @@ def _read_staged_segment(out, pending, index, context=None):
     return raw_rec or {}, False
 
 
-def staged_clip_ready(pending, staged):
+def staged_clip_ready(pending, staged, *, out_dir=None):
     """Return True when an unapplied staged segment already has a publishable generated clip."""
     if not isinstance(pending, dict) or not pending or pending.get('applied'):
         return False
-    if pending.get('generated') or pending.get('publishing'):
+    if pending.get('publishing'):
         return True
-    if not isinstance(staged, dict) or staged.get('terminal_failed'):
+    if not pending.get('generated') and not (
+        isinstance(staged, dict) and not staged.get('terminal_failed')
+        and staged.get('file') and staged.get('cny') is not None
+    ):
         return False
-    return bool(staged.get('file') and staged.get('cny') is not None)
+    if out_dir is None:
+        return True
+    number = pending.get('number')
+    staged_dir = control.safe_staged_dir(out_dir, pending.get('revision'))
+    return bool(_valid_segment_number(number) and staged_dir is not None
+                and has_local_clip(staged_dir, f'clips/seg{number}.mp4')
+                and has_local_clip(staged_dir, f'clips/seg{number}-last.jpg'))
 
 
-def _staged_edit_requires_recovery(pending, staged):
+def staged_task_unresolved(staged, *, staged_dir, number):
+    return task_unresolved(staged, out_dir=staged_dir, clip_path=f'clips/seg{number}.mp4') or bool(
+        staged.get('task') and not staged.get('terminal_failed')
+        and not has_local_clip(staged_dir, f'clips/seg{number}-last.jpg')
+    )
+
+
+def _staged_edit_requires_recovery(pending, staged, *, out):
+    staged_dir = control.safe_staged_dir(out, pending.get('revision'))
     return bool(
-        pending.get('publishing') or pending.get('generated')
+        staged_dir is None or pending.get('publishing') or pending.get('generated')
         or (staged.get('submission_unknown') and not staged.get('task'))
-        or task_unresolved(staged) or _staged_clip_uncommitted(staged)
+        or staged_task_unresolved(staged, staged_dir=staged_dir, number=pending['number'])
+        or _staged_clip_uncommitted(staged)
     )
 
 
@@ -103,7 +121,7 @@ def pending_edit_locked(request, context):
         context['state_unreadable'] = True
         return False
     attempt_record(request, context, pending.get('number'))
-    return _staged_edit_requires_recovery(pending, context.get('staged') or {})
+    return _staged_edit_requires_recovery(pending, context.get('staged') or {}, out=Path(request['output_dir']))
 
 
 def clip_version(path, out):
@@ -330,7 +348,7 @@ def artifact_context(out):
     return {'pending': pending, 'publication_current': publication_current, 'file_versions': {}}
 
 
-def pending_superseded(active, pending, staged):
+def pending_superseded(active, pending, staged, *, out, number):
     if not isinstance(pending, dict) or not pending or pending.get('applied') or pending.get('publishing') or pending.get('generated'):
         return False
     active = active if isinstance(active, dict) else {}
@@ -343,7 +361,8 @@ def pending_superseded(active, pending, staged):
     reconciled_terminal = bool(staged.get('terminal_failed') and active.get('terminal_failed') and active.get('task') == staged.get('task'))
     active_task = active.get('task')
     if active_task is not None and not reconciled_terminal:
-        if (has_snapshot and active_task != prev.get('task')) or (not has_snapshot and task_unresolved(active)):
+        if ((has_snapshot and active_task != prev.get('task')) or
+                (not has_snapshot and task_unresolved(active, out_dir=out, clip_path=f'clips/seg{number}.mp4'))):
             return True
     if active_task is None and 'task' in prev and prev.get('task') is not None and not reconciled_terminal:
         return True
@@ -399,7 +418,7 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
         return base_records, False, False
     index = str(number - 1)
     staged, staged_bad = _read_staged_segment(out, pending, index)
-    if staged_bad or _staged_edit_requires_recovery(pending, staged):
+    if staged_bad or _staged_edit_requires_recovery(pending, staged, out=out):
         return base_records, False, False
     clip_name = f'clips/seg{number}.mp4'
     has_clip = has_local_clip(out, clip_name)
@@ -407,7 +426,7 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
     rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
     changed = False
     should_unlink = not keep_pending
-    if pending_superseded(rec, pending, staged):
+    if pending_superseded(rec, pending, staged, out=out, number=number):
         if supersede and (rec.pop('unapplied_edit', None) is not None or rec.pop('attempt_blocked', None) is not None):
             changed = True
             base_records[index] = rec
@@ -513,7 +532,7 @@ def _sync_reconciled_prompt_files(out: Path, prior_segs: dict, next_records: dic
         seg_num = int(idx_key) + 1
         clipless_changed = not (out / 'clips' / f'seg{seg_num}.mp4').is_file() and new_rec != old_rec
         if 'h3' in new_rec and new_rec['h3'] is None and ('h3' not in old_rec or old_rec.get('h3') is not None):
-            (out / 'prompts' / f'seg{seg_num}.h3.txt').unlink(missing_ok=True)
+            control.safe_unlink_child(out / 'prompts', f'seg{seg_num}.h3.txt')
         if 'zh' in new_rec and isinstance(new_rec['zh'], str) and ('zh' not in old_rec or new_rec['zh'] != old_rec.get('zh') or clipless_changed):
             _write_text_atomic(out / 'prompts' / f'seg{seg_num}.zh.txt', new_rec['zh'])
         if isinstance(new_rec.get('h3'), str) and new_rec['h3'] and (new_rec['h3'] != old_rec.get('h3') or clipless_changed):
@@ -994,19 +1013,20 @@ def attempt_record(request, context, number):
             context['state_unreadable'] = True
         return {}, {}
     active = context['records'].get(str(number - 1), {})
+    out = Path(request['output_dir'])
     if 'staged' not in context:
-        staged_rec, staged_bad = _read_staged_segment(Path(request['output_dir']), pending, str(number - 1), context)
+        staged_rec, staged_bad = _read_staged_segment(out, pending, str(number - 1), context)
         context['staged'] = staged_rec
         context['staged_bad'] = staged_bad
     if context.get('staged_bad'):
         return {}, {}
-    if pending_superseded(active, pending, context['staged']):
+    if pending_superseded(active, pending, context['staged'], out=out, number=number):
         return {}, {}
     return pending, context['staged']
 
 
 def has_local_clip(out, name):
-    return is_safe_artifact_name(name) and control.has_nonempty_regular_file(out, name)
+    return out is not None and is_safe_artifact_name(name) and control.has_nonempty_regular_file(out, name)
 
 
 def task_unresolved(record, *, out_dir=None, clip_path=None):
@@ -1016,11 +1036,25 @@ def task_unresolved(record, *, out_dir=None, clip_path=None):
     return not settled or (clip_path is not None and not has_local_clip(out_dir, clip_path))
 
 
+def segment_mutation_locked(out, number, live, pending, staged):
+    if ((live.get('submission_unknown') and not live.get('task'))
+            or task_unresolved(live, out_dir=out, clip_path=f'clips/seg{number}.mp4')):
+        return True
+    if not pending:
+        return False
+    staged_dir = control.safe_staged_dir(out, pending.get('revision'))
+    return bool(staged_dir is None or (staged.get('submission_unknown') and not staged.get('task'))
+                or staged_task_unresolved(staged, staged_dir=staged_dir, number=number)
+                or staged_clip_ready(pending, staged, out_dir=out))
+
+
 def edit_retrievable(request, context):
     pending, staged = attempt_record(request, context, request.get('segment'))
+    out = Path(request['output_dir'])
     return bool(
         pending and not (staged.get('submission_unknown') and not staged.get('task'))
-        and (task_unresolved(staged) or staged_clip_ready(pending, staged))
+        and (staged_task_unresolved(staged, staged_dir=control.safe_staged_dir(out, pending.get('revision')), number=pending['number'])
+             or staged_clip_ready(pending, staged, out_dir=out))
     )
 
 
@@ -1050,11 +1084,17 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         else:
             unapplied = (raw_unapplied or {}) if not pending else {}
         attempted = staged if pending else record
-        unknown = bool(attempted.get('submission_unknown') and not attempted.get('task'))
-        task_pending = task_unresolved(attempted) if pending else task_unresolved(
-            attempted, out_dir=out, clip_path=f'clips/seg{number}.mp4',
+        unknown = bool((record.get('submission_unknown') and not record.get('task'))
+                       or (staged.get('submission_unknown') and not staged.get('task')))
+        staged_task_pending = bool(pending and staged_task_unresolved(
+            staged, staged_dir=control.safe_staged_dir(out, pending.get('revision')), number=number,
+        ))
+        task_pending = staged_task_pending or task_unresolved(
+            record, out_dir=out, clip_path=f'clips/seg{number}.mp4',
         )
-        publishing = bool(pending and (staged_clip_ready(pending, staged) or _staged_clip_uncommitted(staged)))
+        publishing = bool(pending and (staged_clip_ready(pending, staged, out_dir=out)
+                                       or pending.get('generated')
+                                       or (not staged_task_pending and _staged_clip_uncommitted(staged))))
         live_pending = bool(pending and (publishing or task_pending or unknown))
         rw_active = bool(rw_pending and not live_pending)
         error = (rw_pending.get('error') if rw_active else None) or pending.get('error') or rw_pending.get('error') or attempted.get('error') or unapplied.get('error')
@@ -1140,8 +1180,8 @@ def preflight(request, env):
             number = seg['idx'] + 1
             pending_seg, staged_seg = attempt_record(request, context, number)
             _require_readable_context(request, context, number=number)
-            attempted = staged_seg if pending_seg else context['records'].get(str(seg['idx']), {})
-            if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
+            live = context['records'].get(str(seg['idx']), {})
+            if segment_mutation_locked(out, number, live, pending_seg, staged_seg):
                 raise InputError('segment_locked', number=number)
         if request['demo']:
             return
@@ -1160,8 +1200,6 @@ def preflight(request, env):
         require_committed_publication(request)
         return
     segment = selected_segment(request, request.get('segment'))
-    if request['demo']:
-        return
     out = Path(request['output_dir'])
     if '_segment_preparation' in request:
         pending = request['_segment_preparation'] or {}
@@ -1172,7 +1210,7 @@ def preflight(request, env):
         pending, pend_bad = _read_json_safe(seg_edit_path, {})
         if pend_bad:
             raise InputError('segment_changed', number=request['segment'])
-    if pending.get('applied') or pending.get('generated'):
+    if pending.get('applied') or pending.get('publishing'):
         return
     staged, staged_bad = _read_staged_segment(out, pending, str(segment['idx']))
     if staged_bad:
@@ -1186,9 +1224,12 @@ def preflight(request, env):
     raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
     raw_active = raw_segs.get(str(segment['idx'])) if isinstance(raw_segs, dict) else {}
     active_rec = raw_active if isinstance(raw_active, dict) else {}
-    if '_segment_preparation' not in request and pending_superseded(active_rec, pending, staged):
+    number = request['segment']
+    if '_segment_preparation' not in request and pending_superseded(active_rec, pending, staged, out=out, number=number):
         raise InputError('segment_changed', number=request['segment'])
-    if staged_clip_ready(pending, staged):
+    if segment_mutation_locked(out, number, active_rec, {}, {}):
+        raise InputError('segment_locked', number=number)
+    if request['demo'] or staged_clip_ready(pending, staged, out_dir=out) or (pending.get('generated') and not staged.get('task')):
         return
     if staged.get('terminal_failed'):
         raise InputError('segment_terminal', number=request['segment'])
@@ -1240,8 +1281,7 @@ def regeneration_plan(request, number, version, *, prompt=None, prompt_format=No
     _require_unlocked_pending_edit(request, context)
     pending, staged = attempt_record(request, context, number)
     _require_readable_context(request, context, number=number)
-    attempted = staged if pending else previous
-    if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
+    if segment_mutation_locked(out, number, previous, pending, staged):
         raise InputError('segment_locked', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
@@ -1370,17 +1410,14 @@ def prepare_prompt(staged, request, pending, segment):
         h3_ref_ver = pending['reference_version'] if all(p.is_file() for p in pic_paths) else None
         staged.put('segs', index, h3_reference_version=h3_ref_ver,
                    pics=[p['kind'] for p in pics_list])
-    (staged.dir / 'prompts').mkdir(exist_ok=True)
     current = staged.state['segs'][index]
     for suffix, key in (('zh', 'zh'), ('h3', 'h3')):
-        (staged.dir / 'prompts' / f'seg{number}.{suffix}.txt').write_text(current.get(key) or '', encoding='utf-8')
+        _write_text_atomic(staged.dir / 'prompts' / f'seg{number}.{suffix}.txt', current.get(key) or '')
     staged.log('segment prompt', pending['revision'], 'format', prompt_format or 'legacy', 'cache', bool(rec.get('h3')))
 
 
 def publish_file(source, target):
-    temporary = target.with_name(f".{target.name}.tmp")
-    shutil.copy2(source, temporary)
-    config.atomic_replace(temporary, target)
+    control.atomic_copy_regular_file(source.parent, source.name, target)
 
 
 def _regenerate(request):
@@ -1410,20 +1447,25 @@ def _regenerate(request):
     raw_active_segs = raw_active_state.get("segs") if isinstance(raw_active_state, dict) else {}
     raw_active_rec = raw_active_segs.get(index) if isinstance(raw_active_segs, dict) else {}
     active_rec = raw_active_rec if isinstance(raw_active_rec, dict) else {}
-    if pending_superseded(active_rec, pending, staged.state["segs"].get(index, {})):
+    if pending_superseded(active_rec, pending, staged.state["segs"].get(index, {}), out=out, number=number):
         raise InputError("segment_changed", number=number)
-    (staged.dir / "clips").mkdir(exist_ok=True)
+    control.safe_mkdir_child(out, "clips")
+    control.safe_mkdir_child(staged.dir, "clips")
     candidate = staged.dir / "clips" / target.name
     candidate_tail = candidate.with_name(tail.name)
-    if not pending.get("generated"):
-        staged_rec = staged.state["segs"].get(index, {})
-        if staged_clip_ready(pending, staged_rec) and candidate.is_file():
-            if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
-                raise InputError("segment_media", path=str(candidate))
-            pending.update(generated=True, phase="publish")
-            write_json(pending_path, pending)
-        else:
+    staged_rec = staged.state["segs"].get(index, {})
+    if staged_rec.get("task") and not staged_rec.get("terminal_failed") and not pending.get("publishing"):
+        # Discard only invalid staging links so the accepted task can recreate its media.
+        for path in (candidate, candidate_tail):
+            control.safe_unlink_child(path.parent, path.name, symlink_only=True)
+    for path in (candidate, candidate_tail, target, tail):
+        control.safe_child_exists(path.parent, path.name)
+    if not pending.get("publishing"):
+        already_generated = pending.get("generated")
+        if not staged_clip_ready(pending, staged_rec, out_dir=out):
             has_accepted_task = bool(staged_rec.get("task"))
+            if already_generated and not has_accepted_task:
+                raise InputError("segment_media", path=str(candidate))
             if not has_accepted_task:
                 if _is_drain_only(request):
                     raise control.JobPaused(control_path=control.control_file(out))
@@ -1448,28 +1490,38 @@ def _regenerate(request):
                 if not staged.state['segs'][index].get('task'):
                     staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
                 film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
+                if has_local_clip(staged.dir, f"clips/{candidate.name}") and not has_local_clip(staged.dir, f"clips/{candidate_tail.name}"):
+                    media.last_frame(candidate, candidate_tail)
                 film.stage_check(staged, request["film"], [segment])
-            if not clip_version(candidate, staged.dir) or media.duration(candidate) <= 0 or not candidate_tail.is_file():
+            already_generated = False
+        if not already_generated:
+            if (not has_local_clip(staged.dir, f"clips/{candidate.name}") or media.duration(candidate) <= 0
+                    or not has_local_clip(staged.dir, f"clips/{candidate_tail.name}")):
                 raise InputError("segment_media", path=str(candidate))
             pending.update(generated=True, phase="publish")
             write_json(pending_path, pending)
+    if (not has_local_clip(staged.dir, f"clips/{candidate.name}")
+            or not has_local_clip(staged.dir, f"clips/{candidate_tail.name}")):
+        raise InputError("segment_media", path=str(candidate))
     group = [(candidate, target), (candidate_tail, tail)]
     for suffix in ('zh', 'h3'):
         prompt = staged.dir / 'prompts' / f'seg{number}.{suffix}.txt'
-        if prompt.is_file():
+        if control.safe_child_exists(prompt.parent, prompt.name):
             group.append((prompt, out / 'prompts' / prompt.name))
+    if len(group) > 2:
+        control.safe_mkdir_child(out, 'prompts')
     if not pending.get('publishing'):
         files = {}
         for source, path in group:
             backup = staged.dir / f'previous-{path.name}'
-            if path.is_file():
+            has_previous = control.safe_child_exists(path.parent, path.name)
+            if has_previous:
                 publish_file(path, backup)
-            files[path.relative_to(out).as_posix()] = {'previous': str(backup) if path.is_file() else None, 'next': str(source)}
+            files[path.relative_to(out).as_posix()] = {'previous': str(backup) if has_previous else None, 'next': str(source)}
         write_json(staged.dir / 'previous.json', pending['previous'])
         pending.update(publishing=True, files=files)
         write_json(pending_path, pending)
     for source, path in group:
-        path.parent.mkdir(exist_ok=True)
         publish_file(source, path)
     active = film.Job(out)
     active.state["segs"][index] = {**staged.state["segs"][index], "file": str(target), "revision": pending["revision"]}
@@ -1523,7 +1575,8 @@ def _require_unlocked_pending_edit(request, context, *, publishing_error=True):
     if locked:
         pending = context['pending']
         staged = context.get('staged') or {}
-        if publishing_error and (staged_clip_ready(pending, staged) or _staged_clip_uncommitted(staged)):
+        out = Path(request['output_dir'])
+        if publishing_error and (staged_clip_ready(pending, staged, out_dir=out) or _staged_clip_uncommitted(staged)):
             raise InputError('segment_publishing', number=pending['number'])
         raise InputError('segment_locked', number=pending['number'])
 
@@ -1558,6 +1611,9 @@ def assemble(request):
     backup = control.safe_inputs_child(out, f"previous-film-{revision}.mp4")
     if candidate is None or backup is None:
         raise InputError("assembly_changed")
+    final = out / "film.mp4"
+    control.safe_child_exists(out, final.name)
+    control.safe_child_exists(out, "report.md")
     if not pending.get("generated"):
         if _is_drain_only(request):
             raise control.JobPaused(control_path=control.control_file(out))
@@ -1567,8 +1623,7 @@ def assemble(request):
             raise InputError("segment_media", path=str(candidate))
         pending["generated"] = True
         write_json(pending_path, pending)
-    final = out / "film.mp4"
-    if final.is_file() and not backup.exists():
+    if control.safe_child_exists(out, final.name) and not control.safe_child_exists(backup.parent, backup.name):
         publish_file(final, backup)
     publish_file(candidate, final)
     if request["demo"]:
@@ -1579,7 +1634,7 @@ def assemble(request):
         notes = film.preflight_report_lines(film.Job(out), request["film"])
         if notes:
             report = report.rstrip() + "\n\n" + "\n".join(notes)
-        (out / "report.md").write_text(report, encoding="utf-8")
+        control.atomic_write_text_safe(out / "report.md", report)
     else:
         film.report(film.Job(out), request["film"], film.plan(request["film"]["shots"]), request["frames"], final)
     record_assembly(request)
@@ -1589,10 +1644,9 @@ def assemble(request):
 
 
 def _write_text_atomic(path: Path, content: str):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(content, encoding="utf-8")
-    config.atomic_replace(temporary, path)
+    control.safe_mkdir_child(path.parent.parent, path.parent.name)
+    control.safe_child_exists(path.parent, f'.{path.name}.tmp')
+    control.atomic_write_text_safe(path, content)
 
 
 def _ensure_no_locked_segments(request, context, *, target_number=None):
@@ -1677,8 +1731,7 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     previous = context['records'].get(str(number - 1), {})
     pending, staged = attempt_record(request, context, number)
     _require_readable_context(request, context, number=number)
-    attempted = staged if pending else previous
-    if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
+    if segment_mutation_locked(out, number, previous, pending, staged):
         raise InputError('segment_locked', number=number)
     path = visible_file(out, f'clips/seg{number}.mp4', context)
     current = clip_version(path, out) if path else None
@@ -1728,7 +1781,7 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg, idx_str)
                 if staged_bad:
                     raise InputError('segment_changed', number=number)
-                if staged_rec.get('terminal_failed') and not pending_superseded(previous, existing_seg, staged_rec):
+                if staged_rec.get('terminal_failed') and not pending_superseded(previous, existing_seg, staged_rec, out=out, number=number):
                     fjob = film.Job(out)
                     cur_rec = dict(fjob.state['segs'].get(idx_str) or {})
                     cur_rec.pop('attempt_blocked', None)
@@ -1774,8 +1827,7 @@ def prepare_rewrite_prompts(request, scope='missing'):
         rec = context['records'].get(str(seg['idx']), {})
         pending, staged = attempt_record(request, context, number)
         _require_readable_context(request, context, number=number)
-        attempted = staged if pending else rec
-        if (attempted.get('submission_unknown') and not attempted.get('task')) or task_unresolved(attempted):
+        if segment_mutation_locked(out, number, rec, pending, staged):
             raise InputError('segment_locked', number=number)
     raw_pending = context['pending']
     pending_source_override = {}
@@ -1925,7 +1977,7 @@ def _execute_rewrite_targets(request):
                 require_committed_publication(request)
             if unlink_seg_edit and not has_clip:
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg_edit, index)
-                if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec):
+                if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec, out=out, number=number):
                     if staged_rec.get('terminal_failed'):
                         rec.update(terminal_failed=True, task=staged_rec.get('task'),
                                    error=staged_rec.get('error') or existing_seg_edit.get('error'))

@@ -3,7 +3,6 @@ import json
 import hashlib
 import math
 import os
-import shutil
 import stat
 import sys
 from pathlib import Path
@@ -397,6 +396,7 @@ def regenerate(request):
     if not description:
         raise InputError("not_found", value=pending.get("key"))
     target = Path(description["path"])
+    control.safe_child_exists(target.parent, target.name)
 
     def record(**values):
         pending.update(values)
@@ -452,16 +452,14 @@ def regenerate(request):
     review["dirty_segments"] = sorted(set(review["dirty_segments"]) | {description["segment"]})
     review.pop("confirmed_version", None)
     write_json(out / "inputs" / "review.json", review)
-    if target.exists() and temporary.exists():
-        backup_temporary = control.safe_inputs_child(out, f"previous-frame-{revision}.tmp")
-        if backup_temporary is None:
-            raise InputError("frame_operation")
-        shutil.copy2(target, backup_temporary)
-        config.atomic_replace(backup_temporary, backup)
-    if temporary.exists():
-        target.parent.mkdir(exist_ok=True)
-        config.atomic_replace(temporary, target)
-    if not target.exists():
+    if control.safe_child_exists(temporary.parent, temporary.name):
+        control.safe_mkdir_child(out, "frames")
+        if not pending.get("backup_ready") and control.safe_child_exists(target.parent, target.name):
+            control.atomic_copy_regular_file(out, Path("frames") / target.name, backup)
+            record(backup_ready=True)
+        control.atomic_copy_regular_file(out, Path("inputs") / temporary.name, target)
+        control.safe_unlink_child(temporary.parent, temporary.name)
+    if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]
     prev_cny = _finite_cost(previous.get("cny")) or 0.0

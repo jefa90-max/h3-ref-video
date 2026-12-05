@@ -1212,7 +1212,7 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
                     "provider": staged_rec.get("provider") or "runninghub",
                     "state": "submission_unknown", "task_id": None, "file": staged_rel,
                 })
-            elif segments.task_unresolved(staged_rec):
+            elif segments.staged_task_unresolved(staged_rec, staged_dir=staged_path.parent, number=number):
                 blocking.append({
                     "kind": "segment_edit", "key_or_number": number,
                     "provider": staged_rec.get("provider") or "runninghub",
@@ -2068,7 +2068,11 @@ class Jobs:
                 if p.name.startswith("."):
                     continue
                 if control.is_reparse_or_symlink(p):
-                    context["state_unreadable"] = True
+                    # An invalid clip for a known paid task is recoverable without serving the link.
+                    match = re.fullmatch(r"seg([1-9][0-9]*)\.mp4", p.name) if folder == "clips" else None
+                    live = context["records"].get(str(int(match[1]) - 1), {}) if match else {}
+                    if not segments.task_unresolved(live, out_dir=out, clip_path=f"{folder}/{p.name}"):
+                        context["state_unreadable"] = True
                     continue
                 rel_name = f"{folder}/{p.name}"
                 if segments.is_safe_output_artifact_path(out, rel_name) is not None:
@@ -2710,7 +2714,10 @@ class Jobs:
             pending_settled_dead = bool(
                 pending_seg and not pending_seg.get('applied')
                 and not pending_seg.get('publishing') and not pending_seg.get('generated')
-                and not segments.task_unresolved(pending_staged)
+                and not segments.staged_task_unresolved(
+                    pending_staged, staged_dir=control.safe_staged_dir(out, pending_seg.get('revision')),
+                    number=pending_seg.get('number'),
+                )
                 and not (pending_staged.get('submission_unknown') and not pending_staged.get('task'))
                 and not pending_staged.get('file') and pending_staged.get('cny') is None
                 and (
@@ -3554,9 +3561,9 @@ class Jobs:
                 affected = ({description["segment"]} if request["frames"] == "shot"
                             else {s["idx"] + 1 for s in planned_segments if s["idx"] + 1 >= description["segment"]})
                 for seg_num in sorted(affected):
-                    _, staged_seg = segments.attempt_record(request, seg_context, seg_num)
-                    seg_rec = staged_seg or seg_context["records"].get(str(seg_num - 1), {})
-                    if (seg_rec.get("submission_unknown") and not seg_rec.get("task")) or segments.task_unresolved(seg_rec):
+                    pending_seg, staged_seg = segments.attempt_record(request, seg_context, seg_num)
+                    seg_rec = seg_context["records"].get(str(seg_num - 1), {})
+                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg):
                         raise InputError("segment_locked", number=seg_num)
                 prompt = text(frames.without_anchor_reference(text(prompt, "prompt")), "prompt")
                 moderation_prompt = (pending_for_key.get("prompt") if pending_for_key.get("moderation_error")
@@ -3752,10 +3759,10 @@ class Jobs:
                 pend_seg, pending_staged = segments.attempt_record(request, seg_context, seg_pending.get("number"))
                 if seg_context.get("state_unreadable"):
                     raise InputError("continue_operation")
-                if (seg_pending.get("publishing") or seg_pending.get("generated")
-                        or segments.staged_clip_ready(pend_seg, pending_staged)
-                        or segments.task_unresolved(pending_staged)
-                        or (pending_staged.get("submission_unknown") and not pending_staged.get("task"))):
+                if (segments.pending_edit_locked(request, seg_context)
+                        or segments.segment_mutation_locked(
+                            out, seg_pending["number"], {}, pend_seg, pending_staged,
+                        )):
                     raise InputError("segment_locked", number=seg_pending.get("number"))
             dirty = review_state(out).get("dirty_segments", [])
             affected = set()
@@ -3764,9 +3771,9 @@ class Jobs:
                 affected = (set(dirty) if request["frames"] == "shot"
                             else {num for num in range(1, total_segs + 1) if any(num >= d for d in dirty)})
                 for seg_num in sorted(affected):
-                    _, staged_seg = segments.attempt_record(request, seg_context, seg_num)
-                    seg_rec = staged_seg or seg_context["records"].get(str(seg_num - 1), {})
-                    if (seg_rec.get("submission_unknown") and not seg_rec.get("task")) or segments.task_unresolved(seg_rec):
+                    pending_seg, staged_seg = segments.attempt_record(request, seg_context, seg_num)
+                    seg_rec = seg_context["records"].get(str(seg_num - 1), {})
+                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg):
                         raise InputError("segment_locked", number=seg_num)
             if confirmation:
                 if confirmation.get("approved") is not True:
@@ -5097,13 +5104,8 @@ class Jobs:
                                         error=pending_frame.get("error") or message("frame_submission_unlocked", request["lang"]),
                                         task=None, task_failed=False, moderation_error=None,
                                     )
-                    result = self.restart(record, request, launch_env)
-                if discard_frame_edit:
-                    try:
                         control.safe_unlink_child(out_dir / "inputs", "frame-edit.json")
-                    except OSError as exc:
-                        self.append_job_log(identifier, f"[WARN] Could not remove old frame edit: {exc}\n", record=record)
-                return result
+                    return self.restart(record, request, launch_env)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
                 if leftover is not None:

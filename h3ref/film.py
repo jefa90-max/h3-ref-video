@@ -9,7 +9,6 @@ Frame modes (--frames):
   none   no frames: characters and setting from words and pictures alone, segments chained on the last frame
 """
 import copy
-import errno
 import contextvars
 import hashlib
 import json
@@ -1525,30 +1524,33 @@ def report(job: Job, film: dict, segs: list[dict], mode: str, final: Path) -> Pa
         lines.append(f"| {s['idx'] + 1} | {_num(s['start'])}–{_num(s['end'])} | {len(r.get('pics') or [])} | ¥{float(r.get('cny') or 0):.3f} | "
                      f"{r.get('run_s') or ''} | {'烧字幕：' + sub.get('text', '') if sub.get('burned_text') else ('干净' if sub.get('checked') else '—')} |")
     p = job.dir / "report.md"
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    control.atomic_write_text_safe(p, "\n".join(lines) + "\n")
     return p
 
 
-def _segment_task_unresolved(rec: dict) -> bool:
+def _segment_task_unresolved(rec: dict, *, job_dir: Path | None = None, clip_path: str | None = None) -> bool:
+    if not isinstance(rec, dict):
+        return False
     if rec.get("submission_unknown") and not rec.get("task"):
         return True
-    if not rec.get("task") or rec.get("terminal_failed") or (rec.get("file") and rec.get("cny") is not None) or "subtitles" in rec:
+    if not rec.get("task") or rec.get("terminal_failed"):
         return False
-    return bool(rec.get("submitted") or rec.get("phase") in ("submit", "poll", "download", "tail") or ("file" in rec and not rec.get("file")))
+    return (not (rec.get("file") and rec.get("cny") is not None)
+            or (job_dir is not None and clip_path is not None and not control.has_nonempty_regular_file(job_dir, clip_path)))
 
 
-def invalidated_segment_records(records: dict, mode: str, redo: list[int] | None) -> dict:
-    return {k: (dict(rec) if _segment_task_unresolved(rec) else
+def invalidated_segment_records(records: dict, mode: str, redo: list[int] | None, *, job_dir: Path | None = None) -> dict:
+    return {k: (dict(rec) if _segment_task_unresolved(rec, job_dir=job_dir, clip_path=f"clips/seg{int(k) + 1}.mp4") else
                 {key: rec[key] for key in ("zh", "h3", "h3_source", "h3_reference_version", "prompt_override", "manual_rewrite") if key in rec})
             for k, rec in records.items()
             if any(int(k) == n - 1 or (mode != "shot" and int(k) > n - 1) for n in redo or [])}
 
 
 def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, planned_count: int | None = None) -> dict | None:
-    raw_inv = invalidated_segment_records(job.state["segs"], mode, redo)
+    raw_inv = invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir)
     actually_invalidated = {
         k for k in raw_inv
-        if not _segment_task_unresolved(job.state["segs"].get(k, {}))
+        if not _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{int(k) + 1}.mp4")
     }
     indices = (
         range(planned_count)
@@ -1561,8 +1563,8 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
 
 def invalidate_segments(job: Job, mode: str, redo: list[int] | None):
     """The --redo invalidation rule, shared with the workbench's reviewed-frame continuation."""
-    for k, rec in invalidated_segment_records(job.state["segs"], mode, redo).items():
-        if _segment_task_unresolved(job.state["segs"].get(k, {})):
+    for k, rec in invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir).items():
+        if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{int(k) + 1}.mp4"):
             continue
         job.state["segs"][k] = rec
         (job.dir / "clips" / f"seg{int(k) + 1}.mp4").unlink(missing_ok=True)
@@ -1571,33 +1573,6 @@ def invalidate_segments(job: Job, mode: str, redo: list[int] | None):
 
 
 _IN_WORKBENCH_RUNNER = threading.local()
-
-
-def _posix_worker_lock_path(job_dir: Path) -> Path | None:
-    in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
-    if not in_wb and os.name != "nt":
-        lock_path = job_dir / "inputs" / "worker.lock"
-        import fcntl
-        fd = -1
-        try:
-            fd = control.open_safe_posix_worker_lock(job_dir, create=False)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return lock_path
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if exc.errno != errno.ENOENT:
-                return lock_path
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    return None
 
 
 @contextmanager
@@ -1635,11 +1610,7 @@ def hold_posix_worker_lock(job_dir: Path):
         handle.close()
 
 
-def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False) -> Path | None:
-    if not skip_worker_lock:
-        locked = _posix_worker_lock_path(job_dir)
-        if locked is not None:
-            return locked
+def _workbench_activity_locked(job_dir: Path) -> Path | None:
     pending_path = job_dir / "inputs" / "segment-edit.json"
     safe_pending = control.safe_inputs_child(job_dir, "segment-edit.json")
     if safe_pending is None:
@@ -1668,7 +1639,7 @@ def _workbench_activity_locked(job_dir: Path, *, skip_worker_lock: bool = False)
             if staged_rec is not None and not isinstance(staged_rec, dict):
                 return pending_path
             rec_dict = staged_rec or {}
-            if _segment_task_unresolved(rec_dict):
+            if _segment_task_unresolved(rec_dict, job_dir=staged_file.parent, clip_path=f"clips/seg{number}.mp4"):
                 return pending_path
             if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or rec_dict.get("cny") is not None):
                 return pending_path
@@ -1720,7 +1691,7 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
         raise SystemExit("新任务要给 --film")
     mode = job.state.get("mode", mode)
     optimize = bool(job.state.get("optimize_storyboard", optimize_storyboard))
-    locked_artifact = _workbench_activity_locked(job.dir, skip_worker_lock=True)
+    locked_artifact = _workbench_activity_locked(job.dir)
     if locked_artifact is not None:
         raise RuntimeError(message("segment_publication_pending", path=locked_artifact))
     source = Path(job.state["film_path"])
