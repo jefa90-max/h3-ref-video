@@ -5,6 +5,8 @@
   "submission_exhausted": "RunningHub submission {attempt}/{limit} failed; stopped after {limit} attempts: {reason}. Resume this task after the issue is resolved.",
   "submission_failed": "RunningHub submission failed: {reason}",
   "submission_unknown": "The previous submission result for segment {number} is unknown. Automatic resubmission is blocked to avoid duplicate charges. Check the task in RunningHub before restoring the local task record: {path}",
+  "film_redo_deferred": "Regeneration deferred for segments {segments}. After the pending tasks settle, run --redo again.",
+  "film_assembly_cleanup_failed": "Could not clean up stale assembly files at {path}. {detail}",
   "film_assembly_start": "All {count} clips are ready. Assembling the full video…",
   "film_assembly_done": "Full video saved and ready to preview: {path}",
   "subtitle_check_help": "Always check for burned subtitles after generation",

@@ -1659,10 +1659,10 @@ def create_app(storage=None, env_path=None):
             raise InputError("film_invalid", detail="invalid request.json")
         try:
             source_name = _film_source_name(out, bool(safe_saved["demo"]))
-            script = load_film_safe(out, source_name, check_images=False, normalized_times=True)
-        except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
+            script = load_film_safe(out, source_name, check_images=False, normalized_times=True, enforce_limit=False)
+            planned = film.plan(script["shots"], enforce_limit=False)
+        except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
             raise InputError("film_invalid", detail=str(exc)) from exc
-        planned = film.plan(script["shots"])
         if not (0 <= seg_idx < len(planned)):
             raise InputError("not_found", value=f"{key}/{index}")
         segment = planned[seg_idx]

@@ -14,6 +14,7 @@ from pathlib import Path
 from h3ref import comfy, config, control, film, media
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
+from .inputs import plan_film
 from .jobs import write_json
 from .storyboard import read_json, read_json_safe as _storyboard_read_json_safe
 
@@ -479,6 +480,7 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
             apply_prompt_fields()
             if staged.get('terminal_failed'):
                 rec.pop('attempt_blocked', None)
+                rec.pop('billing_complete', None)
                 rec.update(terminal_failed=True, task=staged.get('task'),
                            error=staged.get('error') or pending.get('error'), file=None, cny=None)
                 if staged.get('provider'):
@@ -494,7 +496,7 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
             elif not staged.get('task') and not staged.get('submission_unknown'):
                 for stale_key in ('task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress',
                                   'terminal_failed', 'submission_unknown', 'submitted',
-                                  'phase', 'seed', 'file', 'cny', 'coins', 'run_s', 'wall_s',
+                                  'phase', 'seed', 'file', 'cny', 'billing_complete', 'coins', 'run_s', 'wall_s',
                                   'error_code', 'attempt_blocked'):
                     if rec.pop(stale_key, None) is not None:
                         changed = True
@@ -670,7 +672,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
             archived_numbers.add(old_num)
             changed = True
     if drain_siblings and unapplied_plan and request and request.get('film'):
-        planned = film.plan(request['film']['shots'], enforce_limit=not _is_drain_only(request))
+        planned = plan_film(request['film']['shots'], enforce_limit=not _is_drain_only(request))
         has_blocker = any(
             not (has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4") and film.video_download_recorded(records.get(str(s['idx'])) or {}))
             and (
@@ -801,7 +803,7 @@ def clip_paths(request, context=None):
     out = Path(request['output_dir'])
     context = context or read_context(request)
     return [visible_file(out, f"clips/seg{s['idx'] + 1}.mp4", context) or out / f"clips/seg{s['idx'] + 1}.mp4"
-            for s in film.plan(request['film']['shots'], enforce_limit=False)]
+            for s in plan_film(request['film']['shots'], enforce_limit=False)]
 
 
 def assembly_status(request, context=None):
@@ -968,7 +970,7 @@ def _pending_source_edit(single_rw: dict, pending: dict, unapplied: dict) -> str
 def automatic_inputs(request, number, context):
     if number not in context['automatic']:
         if 'planned' not in context:
-            context['planned'] = film.plan(request['film']['shots'], enforce_limit=False)
+            context['planned'] = plan_film(request['film']['shots'], enforce_limit=False)
         planned = context['planned']
         segment = planned[number - 1]
         raw_frames = context['state'].get('frames')
@@ -1048,11 +1050,26 @@ def segment_mutation_locked(out, number, live, pending, staged):
                 or staged_clip_ready(pending, staged, out_dir=out))
 
 
+def _pending_clip_version_matches(out, pending, number):
+    if pending.get('publishing'):
+        return True
+    target = out / 'clips' / f'seg{number}.mp4'
+    try:
+        return not control._has_symlink_ancestor(target) and clip_version(target, out) == pending.get('version')
+    except OSError:
+        return False
+
+
 def edit_retrievable(request, context):
     pending, staged = attempt_record(request, context, request.get('segment'))
     out = Path(request['output_dir'])
     return bool(
-        pending and not (staged.get('submission_unknown') and not staged.get('task'))
+        pending and pending.get('revision') == request.get('segment_revision')
+        and not (staged.get('submission_unknown') and not staged.get('task'))
+        and (pending.get('publishing') or not segment_mutation_locked(
+            out, pending['number'], context['records'].get(str(pending['number'] - 1), {}), {}, {},
+        ))
+        and _pending_clip_version_matches(out, pending, pending['number'])
         and (staged_task_unresolved(staged, staged_dir=control.safe_staged_dir(out, pending.get('revision')), number=pending['number'])
              or staged_clip_ready(pending, staged, out_dir=out))
     )
@@ -1062,7 +1079,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
     out = Path(request['output_dir'])
     context = context or read_context(request)
     if 'planned' not in context:
-        context['planned'] = film.plan(request['film']['shots'], enforce_limit=False)
+        context['planned'] = plan_film(request['film']['shots'], enforce_limit=False)
     planned = context['planned']
     urls = {a['path']: a['url'] for a in artifacts if a['kind'] == 'video'}
     cards = []
@@ -1155,7 +1172,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
 
 
 def selected_segment(request, number):
-    planned = film.plan(request["film"]["shots"], enforce_limit=not _is_drain_only(request))
+    planned = plan_film(request["film"]["shots"], enforce_limit=not _is_drain_only(request))
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(planned):
         raise InputError("segment_number", number=number, count=len(planned))
     return planned[number - 1]
@@ -1171,7 +1188,7 @@ def preflight(request, env):
             if scope not in ('missing', 'all'):
                 raise InputError('segment_value', field='scope', value=json.dumps(scope, ensure_ascii=False)[:100],
                                  expected=message('segment_expected_scope', request['lang']))
-            targets = film.plan(request['film']['shots'])
+            targets = plan_film(request['film']['shots'])
         out = Path(request['output_dir'])
         context = read_context(request)
         _require_readable_context(request, context, number=request.get('segment') if request['operation'] == 'rewrite_segment' else None)
@@ -1208,7 +1225,8 @@ def preflight(request, env):
         if seg_edit_path is None:
             raise InputError('segment_changed', number=request['segment'])
         pending, pend_bad = _read_json_safe(seg_edit_path, {})
-        if pend_bad:
+        if (pend_bad or pending.get('revision') != request.get('segment_revision')
+                or not _pending_clip_version_matches(out, pending, request['segment'])):
             raise InputError('segment_changed', number=request['segment'])
     if pending.get('applied') or pending.get('publishing'):
         return
@@ -1256,7 +1274,9 @@ def preflight(request, env):
                 else {**env, 'COMFYUI_URL': config.format_endpoint_urls(saved_urls)}
             )
         elif drain_only:
-            check_env = config.drain_video_env(env, comfyui_urls=saved_urls or None)
+            check_env = config.drain_video_env(env)
+            primary = config.video_settings(check_env)["comfyui_urls"][:1]
+            check_env = config.drain_video_env(check_env, comfyui_urls=primary)
     missing_video = video_provider_missing_keys(seg_provider, check_env)
     if missing_video:
         raise InputError('keys', names=', '.join(missing_video))
@@ -1399,7 +1419,7 @@ def prepare_prompt(staged, request, pending, segment):
                 rec.update(h3=previous['h3'], h3_source=pending['prompt'])
         staged.put('segs', index, **rec)
     drain_only = _is_drain_only(request)
-    if prompt_format == 'source' and not rec.get('h3') and not legacy and not (drain_only and rec.get('task')):
+    if prompt_format == 'source' and not rec.get('h3') and not legacy and not rec.get('task'):
         if drain_only:
             raise control.JobPaused(control_path=control.control_file(Path(request['output_dir'])))
         pictures = film.refs(request['film'], segment, request['frames'])
@@ -1446,7 +1466,7 @@ def _regenerate(request):
     number, index = pending["number"], str(segment["idx"])
     target = out / "clips" / f"seg{number}.mp4"
     tail = target.with_name(f"seg{number}-last.jpg")
-    if not pending.get("publishing") and clip_version(target, out) != pending["version"]:
+    if not pending.get("publishing") and clip_version(target, out) != pending.get("version"):
         raise InputError("segment_changed", number=number)
     staged_dir = control.safe_staged_dir(out, pending.get("revision"))
     if staged_dir is None or control.safe_staged_state_path(out, pending.get("revision")) is None:
@@ -1629,13 +1649,14 @@ def assemble(request):
     if candidate is None or backup is None:
         raise InputError("assembly_changed")
     final = out / "film.mp4"
+    planned = plan_film(request["film"]["shots"], enforce_limit=False)
     control.safe_child_exists(out, final.name)
     control.safe_child_exists(out, "report.md")
     if not pending.get("generated"):
         if _is_drain_only(request):
             raise control.JobPaused(control_path=control.control_file(out))
         control.check_pause(out)
-        media.join(clip_paths(request), candidate)
+        media.join(clip_paths(request), candidate, cleanup_stale=True)
         if media.duration(candidate) <= 0:
             raise InputError("segment_media", path=str(candidate))
         pending["generated"] = True
@@ -1644,7 +1665,6 @@ def assemble(request):
         publish_file(final, backup)
     publish_file(candidate, final)
     if request["demo"]:
-        planned = film.plan(request["film"]["shots"])
         report = message("demo_report", request["lang"], kind="film", mode=request["frames"], segments=len(planned),
                          frames=len([p for p in (out / "frames").glob("*.png") if not p.name.startswith(".")]), seconds=sum(s["seconds"] for s in planned),
                          path=out, video=message("demo_video", request["lang"]))
@@ -1653,7 +1673,7 @@ def assemble(request):
             report = report.rstrip() + "\n\n" + "\n".join(notes)
         control.atomic_write_text_safe(out / "report.md", report)
     else:
-        film.report(film.Job(out), request["film"], film.plan(request["film"]["shots"]), request["frames"], final)
+        film.report(film.Job(out), request["film"], planned, request["frames"], final)
     record_assembly(request)
     pending["applied"] = True
     write_json(pending_path, pending)
@@ -1803,6 +1823,7 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
                     fjob = film.Job(out)
                     cur_rec = dict(fjob.state['segs'].get(idx_str) or {})
                     cur_rec.pop('attempt_blocked', None)
+                    cur_rec.pop('billing_complete', None)
                     cur_rec.update(terminal_failed=True, task=staged_rec.get('task'),
                                    error=staged_rec.get('error') or existing_seg.get('error'), file=None, cny=None)
                     if staged_rec.get('provider'):
@@ -1841,7 +1862,7 @@ def prepare_rewrite_prompts(request, scope='missing', *, defer_unlink=False):
     out = Path(request['output_dir'])
     context = read_context(request)
     _ensure_no_locked_segments(request, context)
-    planned = film.plan(request['film']['shots'])
+    planned = plan_film(request['film']['shots'])
     for seg in planned:
         number = seg['idx'] + 1
         rec = context['records'].get(str(seg['idx']), {})
@@ -1940,7 +1961,7 @@ def _execute_rewrite_targets(request):
     targets = list(plan_data.get('targets') or [])
     completed = {int(x) for x in (plan_data.get('completed') or [])}
     pending_items = [item for item in targets if int(item['number']) not in completed]
-    planned = film.plan(request['film']['shots'])
+    planned = plan_film(request['film']['shots'])
     context = read_context(request)
     for item in pending_items:
         automatic_inputs(request, int(item['number']), context)
@@ -2002,8 +2023,9 @@ def _execute_rewrite_targets(request):
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg_edit, index)
                 if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec, out=out, number=number):
                     if staged_rec.get('terminal_failed'):
+                        rec.pop('billing_complete', None)
                         rec.update(terminal_failed=True, task=staged_rec.get('task'),
-                                   error=staged_rec.get('error') or existing_seg_edit.get('error'))
+                                   error=staged_rec.get('error') or existing_seg_edit.get('error'), file=None, cny=None)
                         if staged_rec.get('provider'):
                             rec['provider'] = staged_rec['provider']
                         else:
@@ -2016,7 +2038,7 @@ def _execute_rewrite_targets(request):
                     elif not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
                         for stale_key in ('task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress',
                                           'terminal_failed', 'submission_unknown', 'submitted',
-                                          'phase', 'seed', 'file', 'cny', 'coins', 'run_s', 'wall_s',
+                                          'phase', 'seed', 'file', 'cny', 'billing_complete', 'coins', 'run_s', 'wall_s',
                                           'error_code', 'attempt_blocked'):
                             rec.pop(stale_key, None)
             rec['zh'] = zh_text
@@ -2061,8 +2083,8 @@ def _execute_rewrite_targets(request):
         def guarded(item):
             if abort.is_set():
                 return
-            control.check_pause(out, should_pause=pause_check)
             try:
+                control.check_pause(out, should_pause=pause_check)
                 run_target(item)
             except BaseException:
                 abort.set()

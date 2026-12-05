@@ -12,6 +12,13 @@ from h3ref import config, control, film
 from .i18n import InputError
 
 
+def plan_film(shots, *, enforce_limit: bool = True):
+    try:
+        return film.plan(shots, enforce_limit=enforce_limit)
+    except (SystemExit, ValueError, TypeError, IndexError, KeyError, OverflowError) as exc:
+        raise InputError("film_invalid", detail=str(exc)) from exc
+
+
 def invalid(field, value, reason, **limits):
     raise InputError("invalid", field=field, value=repr(value)[:160], reason=reason, **limits)
 
@@ -155,7 +162,8 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
             source = Path(temporary) / "film.json"
             source.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
             try:
-                loaded = film.load(source, check_images=not skip_images, normalized_times=normalized_times)
+                loaded = film.load(source, check_images=not skip_images, normalized_times=normalized_times,
+                                   enforce_limit=not drain_only)
                 planned = film.plan(loaded["shots"], enforce_limit=not drain_only)
             except (SystemExit, ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise InputError("film_invalid", detail=str(exc)) from exc
@@ -279,7 +287,7 @@ def needed_video_providers(job, env):
     providers = []
     inflight_providers = []
     with use_lang(job.get("lang")):
-        segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
+        segments = plan_film(job["film"]["shots"], enforce_limit=not drain_only)
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
@@ -420,7 +428,7 @@ def resumable_comfyui_state(job, env):
     saved_urls = []
     needs_pool = False
     with use_lang(job.get("lang")):
-        segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
+        segments = plan_film(job["film"]["shots"], enforce_limit=not drain_only)
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
@@ -489,7 +497,7 @@ def has_alternate_drain_work(job, video_providers, env):
         script = job["film"]
         planned_frame_keys = {
             f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
-            for segment in film.plan(script["shots"], enforce_limit=False)
+            for segment in plan_film(script["shots"], enforce_limit=False)
             for picture in film.refs(script, segment, job["frames"])
             if picture["kind"] == "frame"
         }
@@ -531,7 +539,7 @@ def preflight(job, env):
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         with use_lang(job.get("lang")):
-            segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
+            segments = plan_film(job["film"]["shots"], enforce_limit=not drain_only)
             compositions = film.saved_compositions(safe_frames, reference_versions=film.frame_reference_versions(job["film"], segments, safe_frames))
             records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
             invalidated = set()
@@ -601,7 +609,7 @@ def preflight(job, env):
                 check_env = config.drain_video_env(env)
                 urls = list(saved_urls)
                 if needs_pool or not urls:
-                    urls.extend(config.video_settings(check_env)["comfyui_urls"])
+                    urls.extend(config.video_settings(check_env)["comfyui_urls"][:1])
                 if urls:
                     endpoint_requirements = [
                         video_provider_missing_keys(provider, config.drain_video_env(check_env, comfyui_urls=[url]))

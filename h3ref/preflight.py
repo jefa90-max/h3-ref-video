@@ -80,7 +80,7 @@ def _timestamp(raw, field, index, strict, limit):
     return None
 
 
-def _normalized_shots(shots, *, strict, normalized_times=False):
+def _normalized_shots(shots, *, strict, normalized_times=False, enforce_limit: bool = True):
     if not isinstance(shots, list):
         if strict:
             raise FilmValidationError("dialogue_shots_invalid", field="shots")
@@ -107,14 +107,16 @@ def _normalized_shots(shots, *, strict, normalized_times=False):
     if strict:
         if not normalized:
             raise FilmValidationError("film_shots_empty", field="shots")
-        limit = max_shots()
-        if len(normalized) > limit:
-            raise FilmValidationError("film_shots_limit", field="shots", actual=len(normalized), limit=limit)
+        if enforce_limit:
+            limit = max_shots()
+            if len(normalized) > limit:
+                raise FilmValidationError("film_shots_limit", field="shots", actual=len(normalized), limit=limit)
     return normalized
 
 
-def normalize_shots(shots, *, strict=False, normalized_times=False) -> list[dict]:
-    return [shot for _, shot, _ in _normalized_shots(shots, strict=strict, normalized_times=normalized_times)]
+def normalize_shots(shots, *, strict=False, normalized_times=False, enforce_limit: bool = True) -> list[dict]:
+    return [shot for _, shot, _ in _normalized_shots(shots, strict=strict, normalized_times=normalized_times,
+                                                     enforce_limit=enforce_limit)]
 
 
 def _config_error(field):

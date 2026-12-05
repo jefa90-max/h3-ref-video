@@ -10,6 +10,7 @@ from pathlib import Path
 from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
+from .inputs import plan_film
 from .jobs import write_json
 
 
@@ -52,7 +53,8 @@ def _film_source_name(out: Path, demo: bool) -> str:
     return "film.json"
 
 
-def load_film_safe(out: Path, filename: str, *, check_images: bool = True, normalized_times: bool = False) -> dict:
+def load_film_safe(out: Path, filename: str, *, check_images: bool = True, normalized_times: bool = False,
+                   enforce_limit: bool = True) -> dict:
     """Safely load inputs/<filename> without following symlinks, blocking on FIFOs, or exceeding SAFE_JSON_MAX_BYTES."""
     safe_source = control.safe_inputs_child(out, filename)
     if safe_source is None:
@@ -60,17 +62,19 @@ def load_film_safe(out: Path, filename: str, *, check_images: bool = True, norma
     raw_doc, bad = control.safe_read_json(safe_source, require_dict=True)
     if bad or raw_doc is None:
         raise OSError(f"Unreadable film file: {safe_source}")
-    return film._load_script(raw_doc, safe_source, check_images=check_images, normalized_times=normalized_times)
+    return film._load_script(raw_doc, safe_source, check_images=check_images, normalized_times=normalized_times,
+                             enforce_limit=enforce_limit)
 
 
 def plan(request, check_images=True, *, records=None, enforce_limit=False):
     out = Path(request["output_dir"])
     source_name = "demo-film.json" if request["demo"] else "film.json"
     try:
-        script = load_film_safe(out, source_name, check_images=check_images, normalized_times=True)
+        script = load_film_safe(out, source_name, check_images=check_images, normalized_times=True,
+                                enforce_limit=enforce_limit)
+        segments = film.plan(script["shots"], enforce_limit=enforce_limit)
     except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
-    segments = film.plan(script["shots"], enforce_limit=enforce_limit)
     resolve_cache: dict[str, str] = {}
     pictures = {s["idx"]: film.refs(script, s, request["frames"], resolve_cache=resolve_cache) for s in segments}
     wanted = [(s["idx"], p["shot"]) for s in segments for p in pictures[s["idx"]] if p["kind"] == "frame"]
@@ -179,7 +183,7 @@ def character_references(request, identifier):
     out = Path(request["output_dir"])
     try:
         source_name = _film_source_name(out, bool(request["demo"]))
-        script = load_film_safe(out, source_name, check_images=False, normalized_times=True)
+        script = load_film_safe(out, source_name, check_images=False, normalized_times=True, enforce_limit=False)
     except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     references = []
@@ -323,7 +327,7 @@ def review_state(out, *, strict: bool = False):
             script = request.get("film")
             if not isinstance(script, dict) or not script.get("shots"):
                 source = "demo-film.json" if request.get("demo") else "film.json"
-                script = load_film_safe(out_path, source, check_images=False, normalized_times=True)
+                script = load_film_safe(out_path, source, check_images=False, normalized_times=True, enforce_limit=False)
             total = len(film.plan(script["shots"], enforce_limit=False))
             skipped_valid = control.valid_reset_skipped_segments(request, total)
         except (KeyError, TypeError, ValueError, OverflowError, OSError, SystemExit):
@@ -361,7 +365,7 @@ def review_status(request, descriptions):
     script = request["film"]
     signature = json.dumps([script, request["frames"], versions], ensure_ascii=False, sort_keys=True)
     version = hashlib.sha256(signature.encode()).hexdigest()
-    segments = film.plan(script["shots"], enforce_limit=False)
+    segments = plan_film(script["shots"], enforce_limit=False)
     total = sum(p["kind"] == "frame" for segment in segments for p in film.refs(script, segment, request["frames"]))
     has_frames = total > 0
     ready = (not active_pending and len(descriptions) == total
@@ -462,7 +466,7 @@ def regenerate(request):
                 else:
                     record(error=str(exc))
                 raise
-        record(downloaded=True, cny=cost)
+        record(downloaded=True, cny=cost, billing_complete=cost is not None)
 
     # Persist invalidation before swapping pixels. A crash can resume this transaction
     # without paying again; the old image stays available until download succeeds.
@@ -480,13 +484,17 @@ def regenerate(request):
     if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]
-    prev_cny = _finite_cost(previous.get("cny")) or 0.0
-    pend_cny = _finite_cost(pending.get("cny")) or 0.0
-    total_cny = prev_cny + pend_cny
-    if not math.isfinite(total_cny):
-        total_cny = 0.0
+    prev_cny = frames.finite_nonnegative_number(previous.get("cny"))
+    pend_cny = frames.finite_nonnegative_number(pending.get("cny"))
+    total_cny = None
+    if (
+        pend_cny is not None and pending.get("billing_complete") is not False
+        and previous.get("billing_complete") is not False
+        and (prev_cny is not None or (previous.get("cny") is None and not previous.get("file")))
+    ):
+        total_cny = frames.finite_nonnegative_number((prev_cny or 0.0) + pend_cny)
     updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
-               "cny": total_cny, "revision": pending["revision"],
+               "cny": total_cny, "billing_complete": total_cny is not None, "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
     recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
     updated.update(recovered)
@@ -538,20 +546,26 @@ def run(request):
     else:
         # Apply the CLI's --redo rule once, before any new paid generation. Retries
         # use the saved tasks instead of resetting them again with repeated --redo.
-        if not request.get("reset_applied") and not drain_only and not control.should_pause(out):
+        paused = not drain_only and control.should_pause(out)
+        if not request.get("reset_applied") and not drain_only and not paused:
             fjob = film.Job(out)
             planned_count = None
             if (request.get("film") or {}).get("shots"):
-                planned_count = len(film.plan(request["film"]["shots"]))
+                try:
+                    planned_count = len(film.plan(request["film"]["shots"]))
+                except (SystemExit, film.FilmValidationError) as exc:
+                    raise InputError("film_invalid", detail=str(exc)) from exc
             elif (out / "inputs" / "film.json").is_file():
                 try:
-                    planned_count = len(film.plan(load_film_safe(out, "film.json", check_images=False, normalized_times=True)["shots"]))
+                    planned_count = len(film.plan(load_film_safe(out, "film.json", check_images=False,
+                                                                normalized_times=True, enforce_limit=True)["shots"]))
                 except (OSError, SystemExit, ValueError, film.FilmValidationError) as exc:
                     raise InputError("film_invalid", detail=str(exc)) from exc
-            if (
-                film.unaffected_segment_blocker(fjob, request["frames"], request.get("redo", []), planned_count=planned_count) is None
-                and not control.should_pause(out)
-            ):
+            can_reset = film.unaffected_segment_blocker(
+                fjob, request["frames"], request.get("redo", []), planned_count=planned_count,
+            ) is None
+            paused = control.should_pause(out)
+            if can_reset and not paused:
                 skipped = film.invalidate_segments(fjob, request["frames"], request.get("redo", []))
                 if skipped:
                     request["reset_skipped_segments"] = skipped
@@ -563,7 +577,9 @@ def run(request):
         try:
             opt_kw = {} if request.get("optimize_storyboard", True) else {"optimize_storyboard": False}
             run_redo = None
-            if drain_only:
+            if paused:
+                opt_kw.update(should_pause=lambda: True, no_assemble=True)
+            if drain_only or paused:
                 opt_kw["drain_only"] = True
                 opt_kw["resume_frame_tasks"] = True
                 if request.get("redo") and not request.get("reset_applied"):

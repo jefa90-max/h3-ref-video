@@ -1,9 +1,13 @@
 """ffmpeg helpers: picture shrinking, last frames, sample frames, joining clips."""
+import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from . import control
+from .i18n import message
 
 
 def ff(*args):
@@ -76,12 +80,26 @@ def has_audio(path: Path) -> bool:
     return bool(out)
 
 
-def join(paths: list[Path], out: Path):
+def join(paths: list[Path], out: Path, *, cleanup_stale: bool = False):
     """Clips one after another at the first clip's size, 24 fps, stereo 48 kHz (silence for a clip without sound)."""
     control.safe_child_exists(out.parent, out.name)
     control.safe_child_exists(out.parent, f".{out.name}.tmp.mp4")
     for path in paths:
         control.safe_child_exists(path.parent, path.name)
+    if cleanup_stale:
+        try:
+            for entry in out.parent.iterdir():
+                if not entry.name.startswith(f".{out.name}."):
+                    continue
+                try:
+                    info = entry.lstat()
+                    is_reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                    if stat.S_ISDIR(info.st_mode) and not is_reparse and not control._has_symlink_ancestor(entry):
+                        shutil.rmtree(entry)
+                except OSError as exc:
+                    print("[WARN]", message("film_assembly_cleanup_failed", path=entry, detail=exc), file=sys.stderr)
+        except OSError as exc:
+            print("[WARN]", message("film_assembly_cleanup_failed", path=out.parent, detail=exc), file=sys.stderr)
     wh = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
                          str(paths[0])], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip().split(",")
     w, h = int(wh[0]), int(wh[1])

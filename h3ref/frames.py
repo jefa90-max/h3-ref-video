@@ -317,6 +317,16 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
     return task
 
 
+def finite_nonnegative_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def poll(task: str) -> dict:
     """{state: running|done|failed, url, cny, error}; APIMart reports cost in US dollars."""
     try:
@@ -365,7 +375,7 @@ def poll(task: str) -> dict:
         try:
             usd_f = float(usd)
             cny_raw = usd_f * config.USD_CNY
-            if math.isfinite(usd_f) and math.isfinite(cny_raw):
+            if math.isfinite(usd_f) and math.isfinite(cny_raw) and usd_f >= 0 and cny_raw >= 0:
                 cny_val = round(cny_raw, 4)
         except (TypeError, ValueError, OverflowError):
             cny_val = None
@@ -384,9 +394,9 @@ def poll(task: str) -> dict:
 
 
 def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k: None, task: str | None = None,
-         *, settle=None, should_pause=None) -> float:
+         *, settle=None, should_pause=None, published: bool = False) -> float | None:
     """Draw one frame to `out`; `record(task=…)` is called with the task id before waiting, so a rerun resumes it.
-    Returns the cost in CNY."""
+    Returns the cost in CNY, or None when the provider could not confirm it."""
     if not task:
         submit_kw = {"should_pause": should_pause} if should_pause is not None else {}
         marked_unknown = False
@@ -407,14 +417,22 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
             raise
     record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
     for _ in range(MAX_POLL_ATTEMPTS):
-        st = poll(task)
+        try:
+            st = poll(task)
+        except (RuntimeError, config.MissingConfiguration):
+            if published:
+                return None
+            raise
+        cny = finite_nonnegative_number(st.get("cny"))
         if settle is not None and st["state"] in ("done", "failed"):
-            settle(st.get("cny"))
+            settle(cny)
         if st["state"] == "done":
-            http.download(st["url"], out)
-            cny = st.get("cny")
-            return float(cny) if isinstance(cny, (int, float)) and not isinstance(cny, bool) and math.isfinite(cny) else 0.0
+            if not published:
+                http.download(st["url"], out)
+            return cny
         if st["state"] == "failed":
+            if published:
+                return None
             if st.get("moderation_failed") or is_moderation_error(st.get("error")):
                 error = ContentPolicyError(st.get("error"))
                 record(task_failed=True, moderation_error=error.reason, error=str(error))
@@ -423,4 +441,6 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
             record(task_failed=True, moderation_error=None, error=error)
             raise RuntimeError(error)
         time.sleep(6)
+    if published:
+        return None
     raise RuntimeError(f"frame poll timed out for task {task}")

@@ -19,7 +19,7 @@ from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
-from h3ref import comfy, config, control, film
+from h3ref import comfy, config, control, film, frames
 from h3ref.preflight import FilmValidationError, inspect_automatic
 from .i18n import InputError, message
 from .inputs import preflight, validate
@@ -582,8 +582,13 @@ def _darwin_group_has_lock_fd(pgid: int, lock_identity: tuple[int, int]) -> bool
             # pvip.vip_vi.vi_stat in <sys/proc_info.h>.
             dev = struct.unpack_from("=I", vnode, 24)[0]
             ino = struct.unpack_from("=Q", vnode, 32)[0]
-            if (dev, ino) == lock_identity and os.getpgid(member) == pgid:
-                return True
+            if (dev, ino) != lock_identity:
+                continue
+            try:
+                if os.getpgid(member) == pgid:
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -877,6 +882,43 @@ def _safe_finite_float(value) -> tuple[float, bool]:
     if not math.isfinite(num):
         return 0.0, True
     return num, False
+
+
+def _record_billing_complete(record) -> bool:
+    if not isinstance(record, dict) or record.get("billing_complete") is False:
+        return False
+    cny = record.get("cny")
+    if cny is None:
+        return not record.get("file") or bool(record.get("terminal_failed") or record.get("task_failed"))
+    return frames.finite_nonnegative_number(cny) is not None
+
+
+def _windows_final_path(fd: int) -> Path:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    get_final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    get_final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    get_final_path.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(fd)
+    size = get_final_path(handle, None, 0, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    path_buffer = ctypes.create_unicode_buffer(size)
+    written = get_final_path(handle, path_buffer, size, 0)
+    if not written:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if written >= size:
+        raise OSError("Log path changed while resolving the Windows file handle")
+    return Path(path_buffer.value)
+
+
+def _windows_dos_path(path: Path) -> Path:
+    name = str(path)
+    if name.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + name[8:])
+    return Path(name.removeprefix("\\\\?\\"))
 
 
 def _finalize_finite_sum(total: float, digits: int) -> tuple[float, bool]:
@@ -1218,7 +1260,7 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
                     "provider": staged_rec.get("provider") or "runninghub",
                     "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
                 })
-            elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or staged_rec.get("cny") is not None):
+            elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or film.video_download_recorded(staged_rec)):
                 blocking.append({
                     "kind": "segment_edit", "key_or_number": number,
                     "provider": staged_rec.get("provider") or "runninghub",
@@ -1332,7 +1374,7 @@ class Jobs:
             dirty = False
             if record["status"] in ACTIVE_STATUSES:
                 self._replay_log_alerts_from_disk(record["id"], record)
-                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny", "billing_complete"):
                     record.pop(stale_key, None)
                 out_dir = record.get("output_dir")
                 pid = record.get("pid")
@@ -1454,7 +1496,7 @@ class Jobs:
                         record.pop("pid_identity", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
-                        for stale_key in ("progress_summary", "cost_cny"):
+                        for stale_key in ("progress_summary", "cost_cny", "billing_complete"):
                             record.pop(stale_key, None)
                         if out_dir:
                             self._restore_drain_operation_if_needed(
@@ -1471,7 +1513,7 @@ class Jobs:
                         record.pop("pid_identity", None)
                         record["cleanup_failed"] = False
                         record["cleanup_resolved"] = True
-                        for stale_key in ("progress_summary", "cost_cny"):
+                        for stale_key in ("progress_summary", "cost_cny", "billing_complete"):
                             record.pop(stale_key, None)
                         if out_dir:
                             self._restore_drain_operation_if_needed(
@@ -1603,7 +1645,7 @@ class Jobs:
                     if self._run_states.get(identifier) is run_state:
                         self._run_states.pop(identifier, None)
                     return
-                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny", "billing_complete"):
                     cur.pop(stale_key, None)
                 cur.pop("stop_requested", None)
                 cur.pop("orphan_lock_unkeyed", None)
@@ -1789,6 +1831,7 @@ class Jobs:
                 | getattr(os, "O_NONBLOCK", 0)
             )
         try:
+            windows_base = _windows_dos_path(jobs_base.resolve(strict=True)) if sys.platform == "win32" else None
             with control._safe_child_location(jobs_base, raw_path.name) as (child, dir_fd):
                 fd = os.open(child, flags, 0o666, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -1808,6 +1851,20 @@ class Jobs:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise JobLogUnsafeError()
+            if dir_fd is None:
+                try:
+                    if control._has_symlink_ancestor(raw_path) or not os.path.samestat(st, os.lstat(raw_path)):
+                        raise OSError("Log path changed after open")
+                    if windows_base is not None:
+                        opened = _windows_dos_path(_windows_final_path(fd))
+                        expected = windows_base / raw_path.name
+                        if (
+                            os.path.normcase(os.fspath(opened)) != os.path.normcase(os.fspath(expected))
+                            or control._has_symlink_ancestor(opened)
+                        ):
+                            raise OSError("Opened log does not match the expected jobs log file")
+                except OSError as exc:
+                    raise JobLogUnsafeError() from exc
         except BaseException:
             try:
                 os.close(fd)
@@ -2492,6 +2549,7 @@ class Jobs:
         )
         saved = None
         active_frame = {}
+        billing_complete = not out_is_dir and record.get("billing_complete", bool(record.get("demo"))) is True
         if record["kind"] == "one":
             one_state = context["state"] if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
@@ -2505,7 +2563,8 @@ class Jobs:
             elif req_bad:
                 json_corrupt = True
                 result["state_unreadable"] = True
-            result["billing_complete"] = one_state.get("billing_complete") is not False
+            if out_is_dir:
+                billing_complete = True if record.get("demo") else _record_billing_complete(one_state)
             raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
             raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
             billing_unreadable |= bad_cny or bad_run_s
@@ -2688,9 +2747,10 @@ class Jobs:
                     frames_sum += val
                 else:
                     result["state_unreadable"] = True
-            result["billing_complete"] = all(
-                not isinstance(rec, dict) or rec.get("billing_complete") is not False
-                for rec in (raw_segs_state or {}).values()
+            billing_complete = all(
+                _record_billing_complete(rec)
+                for records in (raw_frames_state, raw_segs_state)
+                for rec in (records or {}).values()
             )
             video_sum = 0.0
             gpu_sum = 0.0
@@ -2907,6 +2967,7 @@ class Jobs:
         result["active_tasks"] = self._build_active_tasks(record, result, saved, context)
         can_retrieve = not (json_corrupt or result["state_unreadable"])
         result["state_unreadable"] |= billing_unreadable
+        result["billing_complete"] = bool(billing_complete and not json_corrupt and not result["state_unreadable"])
         recovery_action, blocking_target = self._compute_recovery_action(
             record, result, saved, context, active_frame, can_retrieve=can_retrieve,
         )
@@ -2946,6 +3007,7 @@ class Jobs:
         frames_done = 0
         clips_done = 0
         cost_cny = 0.0
+        billing_complete = True
         dir_bad = req_bad
         dir_state = _probe_output_dir_state(out)
         out_exists = dir_state == "dir"
@@ -3004,6 +3066,7 @@ class Jobs:
                 val, bad = _safe_finite_float(state.get("cny"))
                 cost_bad = cost_bad or bad
                 cost_cny = round(val, 4)
+                billing_complete = True if record.get("demo") else _record_billing_complete(state)
             elif not record.get("demo"):
                 raw_fr = state.get("frames")
                 raw_sg = state.get("segs")
@@ -3025,6 +3088,11 @@ class Jobs:
                         val, bad = _safe_finite_float(r.get("cny"))
                         cost_bad = cost_bad or bad
                         vid += val
+                billing_complete = all(
+                    _record_billing_complete(rec)
+                    for records in (raw_fr, raw_sg)
+                    for rec in (records or {}).values()
+                )
                 cost_cny, sum_ovf = _finalize_finite_sum(fr + vid, 4)
                 cost_bad = cost_bad or sum_ovf
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
@@ -3057,6 +3125,7 @@ class Jobs:
             frames_done = int(persisted.get("frames", persisted.get("frames_done", 0)) or 0)
             clips_done = int(persisted.get("clips", persisted.get("clips_done", 0)) or 0)
             cost_cny = float(record.get("cost_cny") or 0.0)
+            billing_complete = record.get("billing_complete", bool(record.get("demo"))) is True
             has_unsettled = bool(record.get("has_unsettled_tasks", False))
             missing_flags = (
                 not record.get("demo")
@@ -3074,6 +3143,7 @@ class Jobs:
             title=title,
             progress={"frames": frames_done, "frames_total": frames_total, "clips": clips_done, "clips_total": clips_total},
             cost_cny=cost_cny,
+            billing_complete=billing_complete and not state_unreadable,
             has_unsettled_tasks=has_unsettled,
             state_unreadable=state_unreadable,
             log_alert_seq=seq,
@@ -3111,6 +3181,7 @@ class Jobs:
             or "title" not in record
             or not isinstance(record.get("progress_summary"), dict)
             or "has_unsettled_tasks" not in record
+            or ("billing_complete" not in record and not record.get("demo"))
         ):
             return None
         prog = record["progress_summary"]
@@ -3125,6 +3196,8 @@ class Jobs:
                 "clips_total": int(prog.get("clips_total", record.get("clips_total", 1 if record["kind"] == "one" else 0)) or 0),
             },
             cost_cny=float(record.get("cost_cny") or 0.0),
+            billing_complete=(record.get("billing_complete", bool(record.get("demo"))) is True
+                              and not record.get("state_unreadable")),
             has_unsettled_tasks=bool(record.get("has_unsettled_tasks")),
             state_unreadable=bool(record.get("state_unreadable", False)),
             log_alert_seq=seq,
@@ -3285,7 +3358,7 @@ class Jobs:
             if cleanup_failed:
                 record["cleanup_failed"] = False
                 record["cleanup_resolved"] = True
-                for stale_key in ("progress_summary", "cost_cny"):
+                for stale_key in ("progress_summary", "cost_cny", "billing_complete"):
                     record.pop(stale_key, None)
                 if out_dir:
                     self._restore_drain_operation_if_needed(
@@ -4043,7 +4116,7 @@ class Jobs:
         candidate.pop("stop_requested", None)
         candidate.pop("orphan_lock_unkeyed", None)
         for stale_key in (
-            "progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny",
+            "progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny", "billing_complete",
             "restart_prev_operation", "restart_prev_status", "restart_prev_error", "restart_staged_frame_revision",
         ):
             candidate.pop(stale_key, None)
@@ -4059,7 +4132,7 @@ class Jobs:
         prior_frame_bytes = None
         if staged_frame_edit is not None:
             _, prior_frame_bytes = control.safe_read_child_bytes(
-                out_dir / "inputs", "frame-edit.json", max_bytes=_edit_json_max_bytes(),
+                out_dir / "inputs", "frame-edit.json", max_bytes=control.SAFE_JSON_MAX_BYTES,
             )
             candidate["restart_staged_frame_revision"] = staged_frame_edit["revision"]
         # Persist queued record BEFORE mutating request.json so a crash between the two
@@ -4068,14 +4141,16 @@ class Jobs:
         seed_state_attempted = False
         request_write_attempted = False
         staged_frame_attempted = False
+        review_write_attempted = False
         try:
+            control.fsync_directory(self.storage / "jobs")
             if record["kind"] == "film":
+                review_write_attempted = True
                 write_json(safe_rev, review_doc)
             if not record.get("demo") and not prior_st_existed:
                 seed_state_attempted = True
                 write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
             if staged_frame_edit is not None:
-                control.fsync_directory(self.storage / "jobs")
                 staged_frame_attempted = True
                 write_json(out_dir / "inputs" / "frame-edit.json", staged_frame_edit)
             request_write_attempted = True
@@ -4092,7 +4167,7 @@ class Jobs:
             rollback_files = []
             if request_write_attempted:
                 rollback_files.append((out_dir / "inputs", "request.json", prior_req_bytes if prior_req_existed else None))
-            if record["kind"] == "film":
+            if review_write_attempted:
                 rollback_files.append((out_dir / "inputs", "review.json", prior_rev_bytes if prior_rev_existed else None))
             if staged_frame_attempted:
                 rollback_files.append((out_dir / "inputs", "frame-edit.json", prior_frame_bytes))
@@ -4430,7 +4505,7 @@ class Jobs:
                             )
                             run_state.cleanup_failed = True
                             run_state.cleanup_error = err_text
-                            for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny"):
+                            for stale_key in ("progress_summary", "has_unsettled_tasks", "state_unreadable", "cost_cny", "billing_complete"):
                                 cur.pop(stale_key, None)
                             cur.pop("orphan_lock_unkeyed", None)
                             cur.update(status="failed", error=err_text, cleanup_failed=True)
@@ -4937,18 +5012,28 @@ class Jobs:
                     if not fe_bad and _should_preserve_frame_edit(fe_cur):
                         preserve_frame_edit_draft = True
                         request["_restore_operation"] = "frame"
-                if has_locked_seg_edit and has_retrievable_frame and not seg_edit_retrievable and original_operation != "frame":
+                if has_retrievable_frame and not seg_edit_retrievable and (
+                    (has_locked_seg_edit and original_operation != "frame")
+                    or (
+                        request.get("operation") in _SEGMENT_EDIT_OPERATIONS
+                        and not remaining_frames and not remaining_pipeline and not has_retrievable_seg
+                    )
+                ):
                     remaining_frames = True
-                    if original_operation != "frames":
+                    if has_locked_seg_edit and original_operation != "frames":
                         restore_segment_operation = original_operation
                 drain_no_assemble = bool(
-                    has_retrievable_seg
+                    (has_retrievable_seg or has_retrievable_frame)
                     and (
                         drain_routed_to_pipeline
                         or request.get("operation") == "pipeline"
                         or remaining_pipeline
                     )
-                    and (not (snapshot.get("review") or {}).get("complete") or snapshot.get("pending_video"))
+                    and (
+                        not (snapshot.get("review") or {}).get("complete")
+                        or snapshot.get("pending_video")
+                        or snapshot.get("state_unreadable")
+                    )
                 )
                 if drain_no_assemble:
                     request["drain_no_assemble"] = True
@@ -5361,8 +5446,10 @@ class Jobs:
             ):
                 state_unreadable = True
             record["state_unreadable"] = state_unreadable
+            record["billing_complete"] = summary["billing_complete"] and not state_unreadable
         except Exception:
             record["state_unreadable"] = True
+            record["billing_complete"] = False
 
     def _finalize_run_locked(
         self, identifier, record, request, run_state, child, cleanup_failed,
