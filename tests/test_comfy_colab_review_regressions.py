@@ -2282,7 +2282,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             seg_dir = root / "seg-https-resume"
             (seg_dir / "inputs" / "segment-rev1").mkdir(parents=True)
             (seg_dir / "inputs" / "segment-edit.json").write_text(
-                json.dumps({"revision": "rev1", "segment": 1, "applied": False, "generated": False}),
+                json.dumps({"revision": "rev1", "number": 1, "applied": False, "generated": False}),
                 encoding="utf-8",
             )
             (seg_dir / "inputs" / "segment-rev1" / "state.json").write_text(

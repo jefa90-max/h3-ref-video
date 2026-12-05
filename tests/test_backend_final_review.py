@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from unittest import mock
 
 from h3ref import colab_runtime, comfy, control, film, frames, media, rewrite, rh
@@ -2146,3 +2146,496 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.assertIsNone(state["cny"])
         self.assertIs(state["billing_complete"], False)
         self.assertFalse(self.runner.snapshot("job")["has_unsettled_tasks"])
+
+    def test_run4p2_join_only_cleans_owned_staging_after_probe(self):
+        clip = self.out / "clip.mp4"
+        clip.touch()
+        output = self.out / "film.mp4"
+        entries = {}
+        for suffix in ("backup", "h3join.stale", "h3join.foreign", "h3join.unknown", "h3join.directory", "h3join.bad-marker", "old-revision"):
+            entry = self.out / (".assembled-previous.mp4.h3join.stale" if suffix == "old-revision" else f".film.mp4.{suffix}")
+            entries[suffix] = entry
+            entry.mkdir()
+            (entry / "joined.mp4").touch()
+            if suffix not in ("backup", "h3join.foreign"):
+                (entry / ".h3ref-join-tmp").write_bytes(b"h3ref-media-join-v1\n" if suffix != "h3join.bad-marker" else b"wrong")
+        (entries["h3join.unknown"] / "keep").touch()
+        (entries["h3join.directory"] / "list.txt").mkdir()
+        with mock.patch.object(media.subprocess, "run", side_effect=OSError("ffprobe failed")):
+            with self.assertRaisesRegex(OSError, "ffprobe failed"):
+                media.join([clip], output, cleanup_stale=True)
+        self.assertTrue(all(entry.is_dir() for entry in entries.values()))
+        with mock.patch.object(media.subprocess, "run", return_value=mock.Mock(stdout="0,32")):
+            with self.assertRaises(ValueError):
+                media.join([clip], output, cleanup_stale=True)
+        self.assertTrue(all(entry.is_dir() for entry in entries.values()))
+
+
+        def encode(*args):
+            target = Path(args[-1])
+            self.assertEqual((target.parent / ".h3ref-join-tmp").read_bytes(), b"h3ref-media-join-v1\n")
+            target.write_bytes(b"joined")
+
+        with mock.patch.object(media.subprocess, "run", return_value=mock.Mock(stdout="32,32")), \
+             mock.patch.object(media, "has_audio", return_value=True), \
+             mock.patch.object(media, "ff", side_effect=encode):
+            media.join([clip], output, cleanup_stale=True)
+            self.assertFalse(entries.pop("h3join.stale").exists())
+            media.join([clip], self.out / "assembled-new.mp4", cleanup_stale=True, stale_prefix=".assembled-")
+            self.assertFalse(entries.pop("old-revision").exists())
+        self.assertTrue(all(entry.is_dir() for entry in entries.values()))
+
+    def test_run4p2_cli_deferred_redo_preserves_clip_and_tail(self):
+        self.register_job(frame_mode="first")
+        first = {"task": "finished", "file": "clips/seg1.mp4", "cny": 1}
+        self.write_json("state.json", {"segs": {"0": first, "1": {"task": "paid"}}})
+        (self.out / "clips").mkdir()
+        clip = self.out / "clips" / "seg1.mp4"
+        tail = clip.with_name("seg1-last.jpg")
+        clip.write_bytes(b"old clip")
+        tail.write_bytes(b"old tail")
+        with mock.patch.object(film, "stage_frames", return_value=[]), \
+             mock.patch.object(film, "stage_generate") as recover, \
+             mock.patch.object(film, "stage_prompts") as prompts, \
+             mock.patch.object(media, "join") as join, self.assertRaises(control.JobPaused):
+            film.run(self.out, self.out / "inputs" / "film.json", mode="first", redo=[1])
+        self.assertTrue(recover.call_args.kwargs["drain_only"])
+        prompts.assert_not_called()
+        join.assert_not_called()
+        self.assertTrue(clip.is_file())
+        self.assertEqual(clip.read_bytes(), b"old clip")
+        self.assertEqual(tail.read_bytes(), b"old tail")
+        self.assertEqual(film.Job(self.out).state["segs"]["0"]["task"], "finished")
+
+    def test_run4p2_png_with_valid_crc_and_bad_pixels_is_not_published(self):
+        import struct
+        import zlib
+        from PIL import Image
+
+        def chunk(kind, payload):
+            body = kind + payload
+            return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body))
+
+        image = self.out / "damaged.png"
+        header = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                          + chunk(b"IDAT", b"invalid compressed pixels") + chunk(b"IEND", b""))
+        with Image.open(image) as png:
+            png.verify()
+        self.assertFalse(film._published_frame(image))
+
+    def test_run4p2_published_draw_accepts_local_image_with_unavailable_billing(self):
+        from h3ref import config
+        from PIL import Image
+        image = self.out / "frame.png"
+        Image.new("RGB", (8, 8)).save(image)
+        original = image.read_bytes()
+        for failure in (RuntimeError("poll unavailable"), config.MissingConfiguration("APIMart"), None):
+            with self.subTest(failure=failure), \
+                 mock.patch.object(frames, "poll", side_effect=failure, return_value={"state": "running"}), \
+                 mock.patch.object(frames, "MAX_POLL_ATTEMPTS", 1), \
+                 mock.patch.object(frames.time, "sleep"), mock.patch.object(frames.http, "download") as download:
+                self.assertIsNone(frames.draw("draw", [], "9:16", image, task="saved", published=True))
+                download.assert_not_called()
+                self.assertEqual(image.read_bytes(), original)
+
+    def test_run4p2_frame_redraw_keeps_known_charges_and_incomplete_history(self):
+        from PIL import Image
+        request, _ = self.register_job(operation="frame")
+        revision = "a" * 32
+        for previous, charge, total, complete in (
+            ({"cny": 0.25}, None, 0.25, False),
+            ({"cny": 0.25, "billing_complete": False}, 0.1, 0.35, False),
+            ({"cny": 0.25}, 0.1, 0.35, True),
+            ({}, 0.1, 0.1, True), ({"file": "previous.png"}, 0.1, 0.1, False),
+            ({"cny": True}, 0.1, 0.1, False), ({}, None, None, False),
+            ({"cny": 1e308}, 1e308, None, False),
+        ):
+            with self.subTest(previous=previous, charge=charge):
+                Image.new("RGB", (8, 8)).save(self.out / "inputs" / f"frame-{revision}.png")
+                self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": revision, "prompt": "new",
+                                "previous": previous, "task": "accepted", "downloaded": True, "cny": charge})
+                storyboard.regenerate(request)
+                saved = film.Job(self.out).state["frames"]["s1-1"]
+                self.assertEqual(saved["cny"], total)
+                self.assertIs(saved["billing_complete"], complete)
+
+    def test_run4p2_frame_redraw_recovers_revision_png_after_expired_poll(self):
+        from PIL import Image
+        request, _ = self.register_job(operation="frame")
+        revision = "a" * 32
+        temporary = self.out / "inputs" / f"frame-{revision}.png"
+        Image.new("RGB", (8, 8)).save(temporary)
+        original = temporary.read_bytes()
+        pending = self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": revision, "prompt": "new",
+                                  "previous": {"cny": 0.25}, "task": "accepted"})
+        with mock.patch.object(frames, "poll", return_value={"state": "failed", "error": "expired"}), \
+             mock.patch.object(frames.http, "download") as download:
+            storyboard.regenerate(request)
+        download.assert_not_called()
+        self.assertEqual((self.out / "frames" / "s1-1.png").read_bytes(), original)
+        saved = json.loads(pending.read_text())
+        self.assertTrue(saved["downloaded"])
+        self.assertTrue(saved["applied"])
+        self.assertFalse(saved["billing_complete"])
+
+    def test_run4p2_storyboard_drains_deferred_redo_without_rewriting_or_assembly(self):
+        request, _ = self.register_job(frame_mode="first")
+        request.update(redo=[1], reset_applied=True, reset_skipped_segments=[2])
+        with mock.patch.object(film, "run") as run:
+            storyboard.run(request)
+        for option in ("drain_only", "resume_frame_tasks", "no_assemble"):
+            self.assertIs(run.call_args.kwargs.get(option), True)
+
+    def test_run4p2_large_saved_request_retrieves_after_shot_limit_drops(self):
+        request, _ = self.register_job(operation="frames")
+        request["film"]["shots"] = [dict(self.script["shots"][0]) for _ in range(2001)]
+        with mock.patch.dict(os.environ, {"H3_MAX_SHOTS": "1000"}):
+            normalized = inputs.validate({**request, "drain_only": True}, self.root, normalized_times=True)
+            self.assertEqual(len(normalized["film"]["shots"]), 2001)
+            with self.assertRaises(inputs.InputError):
+                inputs.validate(request, self.root, normalized_times=True)
+
+    def test_run4p2_new_frame_edits_enforce_shot_limit_but_paid_edits_recover(self):
+        from PIL import Image
+        request, _ = self.register_job(operation="frame", status="succeeded")
+        revision = "a" * 32
+        pending = {"key": "s1-1", "revision": revision, "prompt": "new", "previous": {"error": "retry"}}
+        self.write_json("state.json", {"frames": {"s1-1": {"error": "retry"}}})
+        path = self.write_json("inputs/frame-edit.json", pending)
+        with mock.patch.dict(os.environ, {"H3_MAX_SHOTS": "1"}), \
+             mock.patch.object(frames, "draw", side_effect=AssertionError("admitted a new charge")):
+            with self.assertRaises(inputs.InputError) as raised:
+                self.runner.edit_frame("job", "s1-1", "new", {})
+            self.assertEqual(raised.exception.key, "film_invalid")
+            with self.assertRaises(inputs.InputError) as raised:
+                storyboard.regenerate(request)
+            self.assertEqual(raised.exception.key, "film_invalid")
+        Image.new("RGB", (8, 8)).save(path.with_name(f"frame-{revision}.png"))
+        self.write_json("inputs/frame-edit.json", {**pending, "task": "accepted"})
+        with mock.patch.dict(os.environ, {"H3_MAX_SHOTS": "1"}), \
+             mock.patch.object(frames, "poll", return_value={"state": "done", "cny": 0.1}):
+            storyboard.regenerate(request)
+        self.assertTrue(json.loads(path.read_text())["applied"])
+
+    def test_run4p2_applied_segment_preflight_ignores_previous_clip_version(self):
+        request, _ = self.register_job(operation="segment")
+        pending = json.loads(self.staged_segment({}).read_text())
+        request.update(segment=1, segment_revision=pending["revision"])
+        self.write_json("inputs/segment-edit.json", {**pending, "applied": True, "version": None})
+        (self.out / "clips").mkdir()
+        (self.out / "clips/seg1.mp4").write_bytes(b"published")
+        with mock.patch.object(segments.shutil, "which", return_value="ffmpeg"):
+            segments.preflight(request, {})
+            with self.assertRaises(inputs.InputError):
+                segments.preflight({**request, "segment": 2}, {})
+
+    def test_run4p2_segment_regenerate_refuses_live_lock_and_malformed_live_state(self):
+        request, _ = self.register_job(operation="segment")
+        pending = json.loads(self.staged_segment({"task": "staged"}).read_text())
+        request.update(segment=1, segment_revision=pending["revision"])
+        self.write_json("inputs/segment-edit.json", {**pending, "generated": True, "version": None})
+        for live, code in (({"0": {"task": "live"}}, "segment_locked"),
+                           ({"0": 7}, "segment_changed"), ([], "segment_changed")):
+            with self.subTest(live=live):
+                self.write_json("state.json", {"segs": live})
+                with mock.patch.object(segments.shutil, "which", return_value="ffmpeg"):
+                    with self.assertRaises(inputs.InputError) as raised:
+                        segments.preflight(request, {})
+                    self.assertEqual(raised.exception.key, code)
+                with mock.patch.object(segments, "staged_clip_ready", side_effect=AssertionError("unsafe regeneration")):
+                    with self.assertRaises(inputs.InputError) as raised:
+                        segments._regenerate(request)
+                    self.assertEqual(raised.exception.key, code)
+                if live == {"0": 7}:
+                    self.assertFalse(segments.edit_retrievable(request, segments.read_context(request)))
+
+    def test_run4p2_clipless_rewrite_reconciles_live_billing(self):
+        request, _ = self.register_job(frame_mode="none")
+        for batch in (False, True):
+            for staged in ({}, {"task": "failed", "terminal_failed": True, "error": "expired"}):
+                with self.subTest(batch=batch, staged=staged):
+                    live = {"revision": "previous", "file": "missing.mp4", "cny": None,
+                            "billing_complete": False, "terminal_failed": True, "error": "old"}
+                    self.write_json("state.json", {"segs": {"0": live}})
+                    if batch:
+                        revision = segments.prepare_rewrite_prompts(request, "all")
+                    self.staged_segment(staged)
+                    self.write_json("state.json", {"segs": {"0": live}})
+                    if batch:
+                        with mock.patch.object(film.rewrite, "rewrite", return_value="Walk."):
+                            segments.rewrite_prompts({**request, "segment_revision": revision})
+                    else:
+                        card = segments.view(request, [], True)[0]
+                        segments.prepare_rewrite_segment(request, 1, prompt="Walk.", prompt_format="source",
+                                                         prompt_version=card["prompt_version"])
+                    record = film.Job(self.out).state["segs"]["0"]
+                    self.assertNotIn("billing_complete", record)
+                    self.assertEqual(bool(record.get("terminal_failed")), bool(staged))
+                    self.assertIsNone(record.get("file"))
+
+    def test_run4p2_billing_totals_reject_negative_and_string_metrics(self):
+        _, record = self.register_job()
+        self.write_json("state.json", {"segs": {"0": {"cny": -5, "run_s": "2.5"},
+                                              "1": {"cny": 7, "run_s": 4}}})
+        snapshot = self.runner.snapshot("job", include_logs=False)
+        self.assertEqual(snapshot["cost"]["video_cny"], 7)
+        self.assertEqual(snapshot["cost"]["gpu_seconds"], 4)
+        self.assertEqual(self.runner._compute_disk_summary(record)["cost_cny"], 7)
+        self.assertIsNone(storyboard._finite_cost("1.5"))
+        self.assertIsNone(segments._finite_metric(-1))
+        self.assertEqual(jobs._safe_finite_float("1.5"), (0.0, True))
+
+    def test_run4p2_unreadable_snapshots_clear_cached_billing(self):
+        _, record = self.register_job(status="succeeded")
+        record["billing_complete"] = True
+        request_path = self.out / "inputs" / "request.json"
+        request_text = request_path.read_text()
+        for invalid in ("{", None):
+            with self.subTest(invalid=invalid):
+                if invalid is None:
+                    request_path.unlink()
+                else:
+                    request_path.write_text(invalid)
+                snapshot = self.runner.snapshot("job", include_logs=False)
+                self.assertTrue(snapshot["state_unreadable"])
+                self.assertFalse(snapshot["billing_complete"])
+        request_path.write_text(request_text)
+        with mock.patch.object(storyboard, "view", side_effect=ValueError("unreadable")):
+            self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
+        with mock.patch.object(self.runner, "snapshot", side_effect=OSError("unreadable")):
+            self.assertFalse(self.runner._safe_control_snapshot("job", record)["billing_complete"])
+
+    def test_run4p2_unapplied_edit_billing_reaches_snapshot_and_summary(self):
+        _, record = self.register_job(status="succeeded")
+        for pending in ({"downloaded": True}, {"billing_complete": False, "cny": 0.2}, {"cny": "0.2"}):
+            with self.subTest(pending=pending):
+                self.write_json("inputs/frame-edit.json", {"key": "s1-1", **pending})
+                self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
+                self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
+        self.write_json("inputs/frame-edit.json", {"applied": True, "billing_complete": False})
+        self.staged_segment({"file": "clip.mp4", "cny": 0.25, "billing_complete": False})
+        self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
+        self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
+        self.staged_segment({"file": "clip.mp4", "billing_complete": False}, superseded=True)
+        self.assertTrue(self.runner._compute_disk_summary(record)["billing_complete"])
+
+    def test_run4p2_legacy_one_clip_without_file_field_has_unknown_billing(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        (self.out / "clip.mp4").write_bytes(b"old clip")
+        self.write_json("state.json", {"task": "accepted"})
+        self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
+        self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
+
+    def test_run4p2_resume_keeps_unapplied_frame_edit_during_operation_drift(self):
+        self.write_json("state.json", {"frames": {"s1-2": {"task": "paid-sibling"}}})
+        for edit in ({"task": "paid-edit"}, {"downloaded": True}, {"submission_unknown": True}):
+            with self.subTest(edit=edit):
+                self.register_job(operation="frames")
+                pending = {"key": "s1-1", "prompt": "new", **edit}
+                draft = self.write_json("inputs/frame-edit.json", pending)
+                with mock.patch.object(self.runner, "launch"), mock.patch("shutil.which", return_value="ffmpeg"):
+                    self.runner.resume("job", {"APIMART_API_KEY": "fixture"}, intent="retrieve_only")
+                self.assertTrue(draft.is_file())
+                self.assertEqual(json.loads(draft.read_text()), pending)
+
+    def test_run4p2_downgrade_accepts_settled_archive_and_blocks_offline_billing(self):
+        from scripts import prepare_downgrade as pd
+        _, record = self.register_job(kind="one", status="succeeded")
+        record.update(output_dir=str(self.root / "offline"), state_seeded=True,
+                      has_unsettled_tasks=False, state_unreadable=False)
+        for billing in ({}, {"billing_complete": True}):
+            self.runner.save(record | billing)
+            self.assertEqual(pd.prepare_downgrade(self.runner.storage, dry_run=True), (0, [], []))
+        for kind in ("one", "film"):
+            for billing in (False, "true", 1):
+                with self.subTest(kind=kind, billing=billing):
+                    self.runner.save(record | {"kind": kind, "state_seeded": False, "billing_complete": billing})
+                    self.assertTrue(pd.prepare_downgrade(self.runner.storage, dry_run=True)[2])
+
+        with mock.patch.dict(os.environ, {"H3_LANG": "zh-CN"}):
+            blockers = pd.prepare_downgrade(self.runner.storage, dry_run=True)[2]
+        self.assertIn("账单不完整", blockers[0])
+
+    def test_run4p2_downgrade_checks_partial_and_invalid_costs_in_all_paid_records(self):
+        from scripts import prepare_downgrade as pd
+        for cost in ({"billing_complete": False, "cny": 0.25},
+                     *({"cny": value} for value in (-1, True, "0.2", float("nan"), float("inf")))):
+            with self.subTest(cost=cost, location="one"):
+                self.write_json("state.json", cost)
+                with self.assertRaises(ValueError):
+                    pd._inspect_one(self.out, {})
+            for section in ("frames", "segs"):
+                with self.subTest(cost=cost, location=section):
+                    self.write_json("state.json", {section: {"0": cost}})
+                    with self.assertRaises(ValueError):
+                        pd._inspect_film(self.out, {"status": "succeeded"})
+            self.write_json("state.json", {})
+            with self.subTest(cost=cost, location="frame-edit.json"):
+                self.write_json("inputs/frame-edit.json", cost)
+                with self.assertRaises(ValueError):
+                    pd._inspect_film(self.out, {"status": "succeeded"})
+            (self.out / "inputs" / "frame-edit.json").unlink()
+            with self.subTest(cost=cost, location="staged"):
+                revision = "b" * 32
+                edit_path = self.write_json("inputs/segment-edit.json", {"number": 1, "revision": revision})
+                self.write_json(f"inputs/segment-{revision}/state.json", {"segs": {"0": cost}})
+                with self.assertRaises(ValueError):
+                    pd._inspect_film(self.out, {"status": "succeeded"})
+                edit_path.unlink()
+        self.write_json("inputs/frame-edit.json", {"downloaded": True, "billing_complete": False, "cny": None})
+        with self.assertRaises(ValueError):
+            pd._inspect_film(self.out, {"status": "succeeded"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX worker locks")
+    def test_run4p2_downgrade_rejects_inputs_identity_changes(self):
+        from scripts import prepare_downgrade as pd
+        _, record = self.register_job(kind="one", demo=True)
+        first_out = self.root / "first"
+        (first_out / "inputs").mkdir(parents=True)
+        self.runner.save(record | {"id": "first", "output_dir": str(first_out)})
+        acquire = pd._acquire_downgrade_lock
+        inputs_dir = self.out / "inputs"
+        for originally_present in (True, False):
+            with self.subTest(originally_present=originally_present):
+                if not originally_present:
+                    inputs_dir.rename(self.root / "before-scan")
+                with ExitStack() as worker:
+                    def lock_and_change_inputs(out, **kwargs):
+                        handle = acquire(out, **kwargs)
+                        if out == (self.out if originally_present else first_out).resolve():
+                            if originally_present:
+                                inputs_dir.rename(self.root / "after-scan")
+                            inputs_dir.mkdir()
+                            worker.enter_context(jobs._acquire_posix_worker_lock(self.out))
+                        return handle
+
+                    with mock.patch.object(pd, "_acquire_downgrade_lock", side_effect=lock_and_change_inputs):
+                        count, _, blockers = pd.prepare_downgrade(self.runner.storage)
+                    self.assertEqual(count, 0)
+                    self.assertTrue(blockers)
+                    self.assertEqual(json.loads((self.runner.storage / "jobs" / "job.json").read_text())["status"], "paused")
+
+    @unittest.skipIf(os.name == "nt", "POSIX descriptor limits")
+    def test_run4p2_downgrade_converts_60_candidates_under_hard_fd_limit(self):
+        from scripts import prepare_downgrade as pd
+        for index in range(60):
+            out = self.root / f"output-{index:02}"
+            (out / "inputs").mkdir(parents=True)
+            self.runner.save({"id": f"job-{index:02}", "kind": "one", "demo": True,
+                              "status": "paused", "output_dir": str(out)})
+        script = """
+import json, resource, sys
+from pathlib import Path
+from scripts.prepare_downgrade import prepare_downgrade
+resource.setrlimit(resource.RLIMIT_NOFILE, (48, int(sys.argv[2])))
+print(json.dumps(prepare_downgrade(Path(sys.argv[1]))))
+"""
+        for hard_limit in (48, 128):
+            with self.subTest(hard_limit=hard_limit):
+                if hard_limit == 128:
+                    for path in (self.runner.storage / "jobs").glob("*.json"):
+                        self.runner.save({**json.loads(path.read_text()), "status": "paused"})
+                result = subprocess.run([sys.executable, "-c", script, str(self.runner.storage), str(hard_limit)],
+                                        capture_output=True, text=True, check=True, timeout=30)
+                count, ids, blockers = json.loads(result.stdout)
+                self.assertEqual((count, len(ids), blockers), (60, 60, []))
+
+    @unittest.skipIf(os.name == "nt", "POSIX worker locks")
+    def test_run4p2_downgrade_fd_fallback_rollback_respects_worker_and_changed_request(self):
+        from scripts import prepare_downgrade as pd
+        from contextlib import redirect_stderr
+        _, first = self.register_job()
+        first.update(has_unsettled_tasks=False, state_unreadable=False)
+        original = self.write_json("inputs/request.json", {"_restore_operation": "frame", "operation": "frames"})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "task_failed": True})
+        other = self.root / "second"
+        (other / "inputs").mkdir(parents=True)
+        self.runner.save(first | {"id": "second", "output_dir": str(other), "demo": True})
+        acquire, write = pd._acquire_downgrade_lock, pd.write_json
+        for conflict in ("worker", "changed", "none"):
+            with self.subTest(conflict=conflict), ExitStack() as competing_worker:
+                original.write_text('{"_restore_operation":"frame","operation":"frames"}')
+                self.runner.save(first)
+                attempts = 0
+
+                def acquire_after_exhaustion(out, **kwargs):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == 2:
+                        raise OSError(errno.EMFILE, "fixture descriptor exhaustion")
+                    return acquire(out, **kwargs)
+
+                def fail_later(path, doc):
+                    if path.stem == "second":
+                        if conflict == "worker":
+                            competing_worker.enter_context(jobs._acquire_posix_worker_lock(self.out))
+                        elif conflict == "changed":
+                            original.write_text('{"external":true}')
+                        raise OSError("second write failed")
+                    write(path, doc)
+
+                report = io.StringIO()
+                with mock.patch.object(pd, "_acquire_downgrade_lock", side_effect=acquire_after_exhaustion), \
+                     mock.patch.object(pd, "write_json", side_effect=fail_later), redirect_stderr(report):
+                    with self.assertRaisesRegex(OSError, "second write failed"):
+                        pd.prepare_downgrade(self.runner.storage)
+                if conflict == "none":
+                    self.assertNotIn("rollback incomplete", report.getvalue())
+                    expected_request = {"_restore_operation": "frame", "operation": "frames"}
+                else:
+                    self.assertIn("rollback incomplete", report.getvalue())
+                    expected_request = {"operation": "frame"} if conflict == "worker" else {"external": True}
+                self.assertEqual(json.loads(original.read_text()), expected_request)
+
+    def test_run4p2_assembly_reclaims_marked_temp_from_previous_revision(self):
+        request, _ = self.register_job(operation="assemble", frame_mode="none")
+        clips = self.out / "clips"
+        clips.mkdir()
+        for number in (1, 2):
+            (clips / f"seg{number}.mp4").write_bytes(b"clip")
+        stale = self.out / "inputs" / ".assembled-prior.mp4.h3join.abandoned"
+        stale.mkdir()
+        (stale / ".h3ref-join-tmp").write_bytes(b"h3ref-media-join-v1\n")
+        (stale / "joined.mp4").write_bytes(b"incomplete")
+        segments.prepare_assembly(request, segments.assembly_status(request)["version"])
+        with mock.patch.object(media.subprocess, "run", return_value=mock.Mock(stdout="32,32")), \
+             mock.patch.object(media, "has_audio", return_value=True), \
+             mock.patch.object(media, "duration", return_value=12), \
+             mock.patch.object(media, "ff", side_effect=lambda *args: Path(args[-1]).write_bytes(b"joined")):
+            segments.assemble(request)
+        self.assertEqual((self.out / "film.mp4").read_bytes(), b"joined")
+        self.assertFalse(stale.exists())
+
+    def test_run4p2_join_fallback_preserves_unmarked_user_directory(self):
+        output = self.out / "film.mp4"
+        clip = self.out / "clip.mp4"
+        clip.touch()
+        backup = self.out / ".film.mp4.backup"
+        backup.mkdir()
+        (backup / "keep").touch()
+        stale = self.out / ".film.mp4.h3join.stale"
+        stale.mkdir()
+        (stale / ".h3ref-join-tmp").write_bytes(b"h3ref-media-join-v1\n")
+        with mock.patch.object(control, "_supports_posix_dir_fd_ops", return_value=False), \
+             mock.patch.object(media.subprocess, "run", return_value=mock.Mock(stdout="32,32")), \
+             mock.patch.object(media, "has_audio", return_value=True), \
+             mock.patch.object(media, "ff", side_effect=lambda *args: Path(args[-1]).write_bytes(b"joined")):
+            media.join([clip], output, cleanup_stale=True)
+        self.assertTrue((backup / "keep").is_file())
+        self.assertFalse(stale.exists())
+
+    def test_run4p2_single_clip_report_formats_invalid_metrics_as_unknown(self):
+        request, record = self.register_job(kind="one", status="succeeded")
+        self.write_json("state.json", {"cny": "1.5", "run_s": -2})
+        self.runner._sync_completed_outputs_on_zero_exit(request, record, "en")
+        report = (self.out / "report.md").read_text()
+        self.assertIn("Cost: —", report)
+        self.assertIn("GPU seconds: —", report)
+
+    def test_run4p2_snapshot_suppresses_batch_resume_for_downloaded_frame_edit(self):
+        self.register_job(operation="frames")
+        self.write_json("state.json", {"frames": {"s1-2": {"task": "paid-sibling"}}})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "downloaded": True})
+        snapshot = self.runner.snapshot("job", include_logs=False)
+        self.assertFalse(snapshot["can_resume_frames"])

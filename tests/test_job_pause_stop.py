@@ -7640,7 +7640,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
             (seg_out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
             (seg_out / "state.json").write_text(json.dumps({"segs": {"0": {}}}), encoding="utf-8")
             (seg_out / "inputs" / "segment-edit.json").write_text(json.dumps({
-                "revision": "rev1", "segment": 1, "applied": False, "generated": False,
+                "revision": "rev1", "number": 1, "applied": False, "generated": False,
                 "prompt_format": "h3", "previous": {},
             }), encoding="utf-8")
             (seg_out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
@@ -14709,6 +14709,9 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                     active["cur"] += 1
                     active["peak"] = max(active["peak"], active["cur"])
 
+                def fileno(self):
+                    return self._inner.fileno()
+
                 def close(self):
                     if self._inner is not None:
                         inner, self._inner = self._inner, None
@@ -14878,10 +14881,10 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
                 raise ValueError(f"Non-standard JSON token emitted: {tok}")
 
             # Invalid or unavailable charges leave the cumulative billing incomplete.
-            for case_name, prev_cny, draw_cny in (
-                ("overflow", 1e308, 1e308),
-                ("nan_prev", "NaN", 0.25),
-                ("unknown_draw", 0.25, None),
+            for case_name, prev_cny, draw_cny, known_cny in (
+                ("overflow", 1e308, 1e308, None),
+                ("nan_prev", "NaN", 0.25, 0.25),
+                ("unknown_draw", 0.25, None, 0.25),
             ):
                 with self.subTest(cny_case=case_name):
                     out = root / f"live-{case_name}"
@@ -14909,7 +14912,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
 
                     raw_state = (out / "state.json").read_text(encoding="utf-8")
                     parsed_state = json.loads(raw_state, parse_constant=_reject_non_finite)
-                    self.assertIsNone(parsed_state["frames"]["s1-1"]["cny"])
+                    self.assertEqual(parsed_state["frames"]["s1-1"]["cny"], known_cny)
                     self.assertIs(parsed_state["frames"]["s1-1"]["billing_complete"], False)
 
             # 2. Demo regenerate & demo.run refuse corrupt inputs/demo-frames.json without overwriting it.
@@ -17204,14 +17207,14 @@ class Run4PipelineRegressions(unittest.TestCase):
         outside.mkdir()
         keep = outside / "keep"
         keep.touch()
-        stale = self.root / ".film.mp4.old"
+        stale = self.root / ".film.mp4.h3join.old"
         stale.mkdir()
-        (stale / "inside").touch()
-        link = self.root / ".film.mp4.link"
+        (stale / ".h3ref-join-tmp").write_bytes(b"h3ref-media-join-v1\n")
+        (stale / "joined.mp4").touch()
+        link = self.root / ".film.mp4.h3join.link"
         symlinks = False
         try:
             link.symlink_to(outside, target_is_directory=True)
-            (stale / "nested").symlink_to(outside, target_is_directory=True)
             symlinks = True
         except OSError:
             pass
