@@ -273,6 +273,17 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.assertEqual(response.get_json()["status"], "stopped")
         self.assertNotIn("stop_requested", response.get_json())
 
+    def test_stop_returns_stopped_when_pending_worker_exits_during_snapshot(self):
+        _, record = self.register_job(kind="one", status="interrupted")
+        record.update(stop_requested=True, orphan_lock_unkeyed=True)
+        self.runner.save(record)
+        with mock.patch.object(self.runner, "_record_owns_live_process", side_effect=[(True, "job"), (False, None)]):
+            status, snapshot = self.runner.stop("job", wait_seconds=0)
+        self.assertEqual((status, snapshot["status"]), (200, "stopped"))
+        self.assertNotIn("poll_url", snapshot)
+        self.assertNotIn("stop_requested", snapshot)
+        self.assertNotIn("orphan_lock_unkeyed", snapshot)
+
     @unittest.skipUnless(os.name == "posix", "POSIX worker lock")
     def test_interrupted_job_cannot_stop_external_cli(self):
         self.register_job(kind="one", status="interrupted")
@@ -306,18 +317,110 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
 
     @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
     def test_startup_preserves_stop_request_when_recovery_thread_cannot_start(self):
-        _, record = self.register_job(kind="one", status="stopping")
-        pid = self.start_leaderless_group(hold_workbench_lock=True)
-        record.update(pid=pid, pid_identity="previous-leader")
-        self.runner.save(record)
-        with mock.patch.object(jobs.Jobs, "_spawn_orphan_stop_recovery", side_effect=RuntimeError("thread unavailable")) as spawn:
-            restarted = jobs.Jobs(self.root, self.runner.storage)
-        self.addCleanup(restarted.close)
-        spawn.assert_called_once()
-        snapshot = restarted.snapshot("job", include_logs=False)
-        self.assertEqual(snapshot["status"], "interrupted")
-        self.assertIs(snapshot.get("stop_requested"), True)
-        self.assertNotIn("cleanup_failed", snapshot)
+        record_path = self.runner.storage / "jobs" / "job.json"
+        for index, (previous_op, prev_unkeyed) in enumerate((
+            ("operation", False), (None, False), ("", False), ("synthetic", True),
+        )):
+            with self.subTest(previous_op=previous_op, prev_unkeyed=prev_unkeyed):
+                self.out = self.root / f"startup-{index}"
+                _, record = self.register_job(kind="one", status="stopping")
+                pid = self.start_leaderless_group(hold_workbench_lock=True)
+                record.update(pid=pid, pid_identity="previous-leader", operation_id=previous_op)
+                if prev_unkeyed:
+                    record["orphan_lock_unkeyed"] = True
+                self.runner.save(record)
+                with mock.patch.object(jobs.Jobs, "_spawn_orphan_stop_recovery", side_effect=RuntimeError("thread unavailable")):
+                    restarted = jobs.Jobs(self.root, self.runner.storage)
+                self.addCleanup(restarted.close)
+                snapshot = restarted.snapshot("job", include_logs=False)
+                self.assertEqual(snapshot["status"], "interrupted")
+                self.assertIs(snapshot.get("stop_requested"), True)
+                self.assertIs(snapshot["can_stop"], True)
+                self.assertNotIn("cleanup_failed", snapshot)
+                persisted = json.loads(record_path.read_text())
+                for restored in (snapshot, persisted):
+                    if previous_op is None:
+                        self.assertNotIn("operation_id", restored)
+                    else:
+                        self.assertEqual(restored["operation_id"], previous_op)
+                    if prev_unkeyed:
+                        self.assertIs(restored.get("orphan_lock_unkeyed"), True)
+                    else:
+                        self.assertNotIn("orphan_lock_unkeyed", restored)
+
+                status, stopped = restarted.stop("job", wait_seconds=5)
+                self.assertEqual((status, stopped["status"]), (200, "stopped"))
+                self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+                self.assertNotIn("stop_requested", stopped)
+                self.assertNotIn("orphan_lock_unkeyed", stopped)
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
+    def test_restart_recovers_stop_for_unkeyed_workbench_group(self):
+        record_path = self.runner.storage / "jobs" / "job.json"
+        for index, previous_op in enumerate((None, "")):
+            with self.subTest(previous_op=previous_op):
+                self.out = self.root / f"restart-{index}"
+                _, record = self.register_job(kind="one", status="interrupted")
+                pid = self.start_leaderless_group(hold_workbench_lock=True)
+                record.update(pid=pid, pid_identity="previous-leader", operation_id=previous_op)
+                self.runner.save(record)
+                with mock.patch.object(self.runner, "_spawn_orphan_stop_recovery"):
+                    status, snapshot = self.runner.stop("job", wait_seconds=0)
+                self.assertEqual((status, snapshot["status"]), (202, "stopping"))
+                persisted = json.loads(record_path.read_text())
+                self.assertEqual(persisted["status"], "stopping")
+                self.assertIs(persisted.get("orphan_lock_unkeyed"), True)
+                self.assertTrue(persisted["operation_id"])
+                self.assertEqual(jobs.probe_worker_lock(self.out), "held")
+
+                restarted = jobs.Jobs(self.root, self.runner.storage)
+                self.addCleanup(restarted.close)
+                pending = restarted._run_states.get("job")
+                if pending is not None:
+                    self.assertTrue(pending.event.wait(timeout=5))
+                stopped = restarted.snapshot("job", include_logs=False)
+                self.assertEqual(stopped["status"], "stopped")
+                self.assertEqual(stopped["operation_id"], persisted["operation_id"])
+                self.assertFalse(jobs._posix_group_alive(pid))
+                self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+                settled = json.loads(record_path.read_text())
+                for clean in (stopped, settled):
+                    self.assertNotIn("stop_requested", clean)
+                    self.assertNotIn("orphan_lock_unkeyed", clean)
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
+    def test_stop_rollback_preserves_empty_operation_id_and_pending_stop(self):
+        record_path = self.runner.storage / "jobs" / "job.json"
+        for method, failure, expected_error in (
+            ("save", OSError("disk unavailable"), jobs.ControlWriteError),
+            ("_spawn_orphan_stop_recovery", RuntimeError("thread unavailable"), RuntimeError),
+        ):
+            for pending_stop in (None, True):
+                with self.subTest(method=method, pending_stop=pending_stop):
+                    self.out = self.root / f"rollback-{method}-{pending_stop}"
+                    _, record = self.register_job(kind="one", status="interrupted")
+                    pid = self.start_leaderless_group(hold_workbench_lock=True)
+                    record.update(pid=pid, pid_identity="previous-leader", operation_id="")
+                    if pending_stop:
+                        record["stop_requested"] = True
+                    self.runner.save(record)
+                    with mock.patch.object(self.runner, method, side_effect=failure):
+                        with self.assertRaisesRegex(expected_error, str(failure)):
+                            self.runner.stop("job", wait_seconds=0)
+                    snapshot = self.runner.snapshot("job", include_logs=False)
+                    self.assertIs(snapshot["can_stop"], True)
+                    persisted = json.loads(record_path.read_text())
+                    for restored in (snapshot, persisted):
+                        self.assertEqual(restored["status"], "interrupted")
+                        self.assertEqual(restored["operation_id"], "")
+                        self.assertIs(restored.get("stop_requested"), pending_stop)
+                        self.assertNotIn("orphan_lock_unkeyed", restored)
+
+                    status, stopped = self.runner.stop("job", wait_seconds=5)
+                    self.assertEqual((status, stopped["status"]), (200, "stopped"))
+                    self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+                    self.assertNotIn("stop_requested", stopped)
+                    self.assertNotIn("orphan_lock_unkeyed", stopped)
 
     @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
     def test_startup_stops_legacy_workbench_group_without_operation_id(self):
