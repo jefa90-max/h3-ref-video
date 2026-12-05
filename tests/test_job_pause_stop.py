@@ -107,7 +107,7 @@ class ControlModuleTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-123"}):
                 self.assertTrue(control.should_pause(job_dir))
 
-    def test_corrupt_control_json_degrades_safely_with_stderr_warning(self):
+    def test_corrupt_control_json_pauses_with_stderr_warning(self):
         from h3ref import control
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,7 +118,7 @@ class ControlModuleTest(unittest.TestCase):
             stderr = io.StringIO()
             with mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-1"}):
                 with mock.patch("sys.stderr", stderr):
-                    self.assertFalse(control.should_pause(job_dir))
+                    self.assertTrue(control.should_pause(job_dir))
             self.assertIn("control.json", stderr.getvalue())
             self.assertIn("JSONDecodeError", stderr.getvalue())
 
@@ -155,8 +155,10 @@ class ControlModuleTest(unittest.TestCase):
                 self.assertTrue(control.should_pause(job_dir))
                 safe_open.assert_called_once_with(job_dir, "control.json")
                 (job_dir / "inputs" / "control.json").unlink()
-                self.assertFalse(control.should_pause(job_dir))
+                self.assertTrue(control.should_pause(job_dir))
                 self.assertEqual(stderr.getvalue(), "")
+                with mock.patch.dict(os.environ, {"H3_WORKBENCH_OPERATION_ID": "next-run"}):
+                    self.assertFalse(control.should_pause(job_dir))
 
     def test_emit_paused_diagnostic_writes_only_to_stderr(self):
         from h3ref import control
@@ -2485,6 +2487,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             out = root / "recycled-out"
             (out / "inputs").mkdir(parents=True)
             (out / "inputs" / "worker.lock").write_bytes(b"")  # Unlocked worker.lock proves worker exited!
+            (out / "state.json").write_text("{}", encoding="utf-8")
             (storage / "jobs").mkdir(parents=True)
             rec = {
                 "id": "recycled-1", "kind": "one", "demo": False, "output_dir": str(out),
@@ -3605,8 +3608,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                 "kind": "film", "demo": False, "operation": "pipeline", "frames": "none",
                 "output_dir": str(out), "film": script, "drain_only": True, "lang": "en",
             }
-            with self.assertRaises(inputs.InputError):
-                inputs.preflight(film_req, {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": "newkey"})
+            inputs.preflight(film_req, {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": "newkey"})
 
             # Offline ComfyUI drain_only with invalid COMFYUI_PRESET + valid trycloudflare relocation URL returns HTTP 400 comfy_offline (not 500 KeyError).
             out2 = root / "offline-comfy"
@@ -5797,7 +5799,7 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
                 "output_dir": str(root / "maxseg"), "film": script, "lang": "en",
             }
             with mock.patch.dict(os.environ, {"H3_MAX_SEGMENTS": "1"}):
-                self.assertEqual(jobs_mod._planned_totals(req), (0, 0))
+                self.assertEqual(jobs_mod._planned_totals(req), (4, 2))
 
             # ComfyUI drain_only: seg 0 has saved URL (online), seg 1 has no saved URL (needs_pool_url=True, pool offline).
             out_c = root / "comfy-mix"
@@ -6393,32 +6395,32 @@ except RuntimeError:
             ctrl = job / "inputs" / "control.json"
             env = {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "op-1"}
 
-            # 1. Invalid UTF-8 degrades to False with [WARN] instead of crashing worker.
+            # 1. Invalid UTF-8 pauses with [WARN] instead of crashing worker.
             ctrl.write_bytes(b"\xff\xfe\xfd")
             with mock.patch.dict(os.environ, env, clear=False):
-                self.assertFalse(control.should_pause(job))
+                self.assertTrue(control.should_pause(job))
 
-            # 2. Oversized (>64 KiB) control.json degrades to False.
+            # 2. Oversized (>64 KiB) control.json pauses.
             with ctrl.open("wb") as fh:
                 fh.truncate(64 * 1024 + 1)
             with mock.patch.dict(os.environ, env, clear=False):
-                self.assertFalse(control.should_pause(job))
+                self.assertTrue(control.should_pause(job))
 
             if os.name != "nt":
-                # 3. Symlink control.json pointing to valid pause JSON outside job dir is ignored.
+                # 3. Symlink control.json is unsafe and pauses the managed worker.
                 outside = root / "outside_ctrl.json"
                 outside.write_text(json.dumps({"action": "pause", "operation_id": "op-1"}), encoding="utf-8")
                 ctrl.unlink()
                 os.symlink(outside, ctrl)
                 with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                    self.assertFalse(control.should_pause(job))
+                    self.assertTrue(control.should_pause(job))
                     self.assertIn("unsafe control file", stderr.getvalue())
 
                 # 4. Other non-regular control files are rejected, including a FIFO without hanging.
                 ctrl.unlink()
                 ctrl.mkdir()
                 with mock.patch.dict(os.environ, env, clear=False), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                    self.assertFalse(control.should_pause(job))
+                    self.assertTrue(control.should_pause(job))
                     self.assertIn("unsafe control file", stderr.getvalue())
                 ctrl.rmdir()
                 os.mkfifo(ctrl)
@@ -6440,7 +6442,7 @@ except RuntimeError:
                     except OSError:
                         pass
                 self.assertTrue(finished, "control.should_pause hung on FIFO")
-                self.assertFalse(res.get("paused"))
+                self.assertTrue(res.get("paused"))
 
     # Value: protects=workbench/jobs.py artifacts(), workbench/segments.py artifact_context(), and workbench/server.py /files/<name> against absolute/dotdot/non-whitelisted/non-dict segment-edit.json['files']; fails_when=malicious or corrupt segment-edit.json crashes GET /api/jobs/<id> or /files/ with HTTP 500 or leaks inputs/request.json; why_new=no existing test puts absolute/dotdot/null/inputs keys in segment-edit.json['files']; seam=none; no_claim=OS file permissions
     def test_pending_segment_files_blocks_traversal_non_dict_and_internal_paths(self):
@@ -7502,7 +7504,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
             self.assertTrue(any(b.get("state") == "task_pending" for b in blocking), blocking)
 
             (st / "jobs" / "one1.json").write_text(json.dumps({
-                "id": "one1", "kind": "one", "demo": False, "status": "stopped",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "one1", "kind": "one", "demo": False, "status": "stopped",
                 "operation": "pipeline", "operation_id": "op-one1", "output_dir": str(out1),
             }), encoding="utf-8")
             (out1 / "inputs" / "request.json").write_text(json.dumps({
@@ -7529,7 +7531,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
             out2.mkdir()
             os.symlink(ext_inputs, out2 / "inputs")
             rec2 = {
-                "id": "one2", "kind": "one", "demo": False, "status": "paused",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "one2", "kind": "one", "demo": False, "status": "paused",
                 "operation": "pipeline", "output_dir": str(out2),
             }
             summary = jm._compute_disk_summary(rec2)
@@ -7665,7 +7667,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
 
             # 2. inputs.preflight(drain_only=True) with mixed saved_urls + needs_pool=True:
             #    valid env COMFYUI_URL + broken COMFYUI_PRESET passes via drain_video_env,
-            #    while malformed env COMFYUI_URL still rejects with InputError because needs_pool requires a valid pool URL.
+            #    and a malformed env COMFYUI_URL still permits recovery from the saved local URL.
             mix_out = root / "mix_drain"
             (mix_out / "inputs").mkdir(parents=True)
             two_seg_script = _sample_film(root, shots=6)
@@ -7682,8 +7684,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
                 "drain_only": True, "film": two_seg_script,
             }
             wb_inputs.preflight(mix_req, bad_preset_env)
-            with self.assertRaises(InputError):
-                wb_inputs.preflight(mix_req, bad_url_env)
+            wb_inputs.preflight(mix_req, bad_url_env)
 
     # Value: protects=Flask @app.errorhandler routes for DeleteIOError and ControlWriteError return 500 RFC 9457 application/problem+json with side_effects and correlation instance; fails_when=error handlers regress status, media type, code, or side_effects propagation; why_new=existing tests called Jobs.delete/pause directly without Flask HTTP errorhandler round-trip; seam=none; no_claim=Flask test_client mock injection only
     def test_http_delete_io_and_control_write_errors_return_rfc9457(self):
@@ -10118,7 +10119,7 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
             out_crash = root / "crashed-no-state"
             (out_crash / "inputs").mkdir(parents=True)
             (storage / "jobs" / "crashmiss1.json").write_text(json.dumps({
-                "id": "crashmiss1", "kind": "one", "demo": False, "status": "running",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "crashmiss1", "kind": "one", "demo": False, "status": "running",
                 "output_dir": str(out_crash), "operation": "pipeline", "operation_id": "op-cm1",
             }), encoding="utf-8")
 
@@ -10870,7 +10871,7 @@ class ShipPass1ReviewFixesRegressionsTest(unittest.TestCase):
             )
             (storage / "jobs" / "legq1.json").write_text(
                 json.dumps({
-                    "id": "legq1", "kind": "one", "demo": False, "status": "queued",
+                    "created_at": "2026-11-26T00:00:00+0000", "id": "legq1", "kind": "one", "demo": False, "status": "queued",
                     "output_dir": str(out_q), "operation": "pipeline", "operation_id": "op-lq1",
                     "lang": "en",
                 }),
@@ -11130,7 +11131,7 @@ class ShipPass2StateSeededAndMissingStateRegressionsTest(unittest.TestCase):
             (out_f / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             (storage / "jobs" / "opfm1.json").write_text(
                 json.dumps({
-                    "id": "opfm1", "kind": "film", "demo": False, "output_dir": str(out_f),
+                    "created_at": "2026-11-26T00:00:00+0000", "id": "opfm1", "kind": "film", "demo": False, "output_dir": str(out_f),
                     "status": "running", "pid": 999997, "operation": "frame", "operation_id": "op-f1",
                 }),
                 encoding="utf-8",
@@ -11146,7 +11147,7 @@ class ShipPass2StateSeededAndMissingStateRegressionsTest(unittest.TestCase):
             )
             (storage / "jobs" / "opsm1.json").write_text(
                 json.dumps({
-                    "id": "opsm1", "kind": "film", "demo": False, "output_dir": str(out_s),
+                    "created_at": "2026-11-26T00:00:00+0000", "id": "opsm1", "kind": "film", "demo": False, "output_dir": str(out_s),
                     "status": "running", "pid": 999996, "operation": "segment", "operation_id": "op-s1",
                 }),
                 encoding="utf-8",
@@ -13488,7 +13489,7 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             (out / "inputs" / "request.json").write_text(json.dumps(orig_req), encoding="utf-8")
             (storage / "jobs").mkdir(parents=True)
             rec = {
-                "id": "restart-rollback", "kind": "film", "status": "paused",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "restart-rollback", "kind": "film", "status": "paused",
                 "output_dir": str(out), "demo": True, "operation": "frames",
                 "state_seeded": True, "lang": "en",
             }
@@ -13535,7 +13536,7 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             }
             (out1 / "inputs" / "request.json").write_text(json.dumps(drain_req), encoding="utf-8")
             (storage1 / "jobs" / "j1.json").write_text(json.dumps({
-                "id": "j1", "kind": "film", "status": "paused", "output_dir": str(out1),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "j1", "kind": "film", "status": "paused", "output_dir": str(out1),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             jobs1 = Jobs(ROOT, storage1)
@@ -13589,7 +13590,7 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             }
             (out2 / "inputs" / "request.json").write_text(json.dumps(pipe_req), encoding="utf-8")
             (storage2 / "jobs" / "j2.json").write_text(json.dumps({
-                "id": "j2", "kind": "film", "status": "failed", "output_dir": str(out2),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "j2", "kind": "film", "status": "failed", "output_dir": str(out2),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             jobs2 = Jobs(ROOT, storage2)
@@ -13637,7 +13638,7 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             }
             (out3 / "inputs" / "request.json").write_text(json.dumps(pd_req), encoding="utf-8")
             (storage3 / "jobs" / "j3.json").write_text(json.dumps({
-                "id": "j3", "kind": "film", "status": "paused", "output_dir": str(out3),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "j3", "kind": "film", "status": "paused", "output_dir": str(out3),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             write_order = []
@@ -13684,7 +13685,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             out_link = root / "out_link"
             os.symlink(victim, out_link)
             (storage / "jobs" / "sym-restart.json").write_text(json.dumps({
-                "id": "sym-restart", "kind": "film", "status": "paused",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "sym-restart", "kind": "film", "status": "paused",
                 "output_dir": str(out_link), "demo": True, "operation": "frames",
                 "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
@@ -13713,7 +13714,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             (out_new / "inputs").mkdir(parents=True)
             (out_new / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
             (storage / "jobs" / "no-prior-req.json").write_text(json.dumps({
-                "id": "no-prior-req", "kind": "film", "status": "paused",
+                "created_at": "2026-11-26T00:00:00+0000", "id": "no-prior-req", "kind": "film", "status": "paused",
                 "output_dir": str(out_new), "demo": True, "operation": "frames",
                 "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
@@ -13841,7 +13842,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
                 "output_dir": str(out), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "j-crash.json").write_text(json.dumps({
-                "id": "j-crash", "kind": "film", "status": "running", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "j-crash", "kind": "film", "status": "running", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -13889,7 +13890,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             os.symlink(outside, out_sym / "inputs" / "request.json")
             rec_sym_path = storage_sym / "jobs" / "j-sym.json"
             rec_sym_path.write_text(json.dumps({
-                "id": "j-sym", "kind": "film", "status": "failed", "output_dir": str(out_sym),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "j-sym", "kind": "film", "status": "failed", "output_dir": str(out_sym),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             jobs_sym = Jobs(ROOT, storage_sym)
@@ -13937,7 +13938,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "ff1.json").write_text(json.dumps({
-                "id": "ff1", "kind": "film", "status": "running", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "ff1", "kind": "film", "status": "running", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -13980,7 +13981,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "ff1.json").write_text(json.dumps({
-                "id": "ff1", "kind": "film", "status": "interrupted", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "ff1", "kind": "film", "status": "interrupted", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             reloaded = jobs_mod.Jobs(ROOT, storage)
@@ -14020,7 +14021,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out_a), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (st_a / "jobs" / "ja.json").write_text(json.dumps({
-                "id": "ja", "kind": "film", "status": "paused", "output_dir": str(out_a),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "ja", "kind": "film", "status": "paused", "output_dir": str(out_a),
                 "demo": False, "operation": "frame", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             runner_a = Jobs(ROOT, st_a)
@@ -14047,7 +14048,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                     "output_dir": str(out_b), "film": film_doc, "lang": "en",
                 }), encoding="utf-8")
                 (st_b / "jobs" / f"jb{idx}.json").write_text(json.dumps({
-                    "id": f"jb{idx}", "kind": "film", "status": "paused", "output_dir": str(out_b),
+                    "created_at": "2026-11-26T00:00:00+0000", "id": f"jb{idx}", "kind": "film", "status": "paused", "output_dir": str(out_b),
                     "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
                 }), encoding="utf-8")
             cnt_b, ids_b, blk_b = pd.prepare_downgrade(st_b, dry_run=False)
@@ -14098,7 +14099,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
             (out / "inputs" / "request.json").write_text(json.dumps(orig_req), encoding="utf-8")
             rec_path = storage / "jobs" / "rc1.json"
             rec_path.write_text(json.dumps({
-                "id": "rc1", "kind": "film", "status": "succeeded", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "rc1", "kind": "film", "status": "succeeded", "output_dir": str(out),
                 "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -14182,7 +14183,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out_f), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "rf1.json").write_text(json.dumps({
-                "id": "rf1", "kind": "film", "status": "failed", "output_dir": str(out_f),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "rf1", "kind": "film", "status": "failed", "output_dir": str(out_f),
                 "demo": False, "operation": "frame", "state_seeded": True, "has_unsettled_tasks": True,
                 "state_unreadable": False, "lang": "en",
             }), encoding="utf-8")
@@ -14206,7 +14207,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out_s), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "rs1.json").write_text(json.dumps({
-                "id": "rs1", "kind": "film", "status": "failed", "output_dir": str(out_s),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "rs1", "kind": "film", "status": "failed", "output_dir": str(out_s),
                 "demo": False, "operation": "segment", "state_seeded": True, "has_unsettled_tasks": True,
                 "state_unreadable": False, "lang": "en",
             }), encoding="utf-8")
@@ -14271,7 +14272,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 "output_dir": str(out), "film": film_doc, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "cr1.json").write_text(json.dumps({
-                "id": "cr1", "kind": "film", "status": "succeeded", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "cr1", "kind": "film", "status": "succeeded", "output_dir": str(out),
                 "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -14599,7 +14600,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (storage / "jobs" / "nan1.json").write_text(json.dumps({
-                "id": "nan1", "kind": "film", "status": "succeeded", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "nan1", "kind": "film", "status": "succeeded", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -14969,7 +14970,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
             (out_a / "inputs" / "request.json").write_text(json.dumps(orig_req_a), encoding="utf-8")
             rec_a_path = storage_a / "jobs" / "ra1.json"
             rec_a_path.write_text(json.dumps({
-                "id": "ra1", "kind": "film", "status": "paused", "output_dir": str(out_a),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "ra1", "kind": "film", "status": "paused", "output_dir": str(out_a),
                 "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15015,7 +15016,7 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
             (out_b / "inputs" / "request.json").write_text(json.dumps(orig_req_b), encoding="utf-8")
             rec_b_path = storage_b / "jobs" / "rb1.json"
             rec_b_path.write_text(json.dumps({
-                "id": "rb1", "kind": "film", "status": "succeeded", "output_dir": str(out_b),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "rb1", "kind": "film", "status": "succeeded", "output_dir": str(out_b),
                 "demo": True, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15074,7 +15075,7 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
                 json.dumps({"confirmed_version": "v1", "dirty_segments": []}), encoding="utf-8"
             )
             (storage / "jobs" / "sr1.json").write_text(json.dumps({
-                "id": "sr1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "sr1", "kind": "film", "status": "paused", "output_dir": str(out),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15213,7 +15214,7 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
             }
             (out / "inputs" / "request.json").write_text(json.dumps(req), encoding="utf-8")
             (storage / "jobs" / "fu1.json").write_text(json.dumps({
-                "id": "fu1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "fu1", "kind": "film", "status": "paused", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15252,7 +15253,7 @@ class ShipPass1BlockingFixesRegressionsTest(unittest.TestCase):
                 "output_dir": str(out_asm), "film": script, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "au1.json").write_text(json.dumps({
-                "id": "au1", "kind": "film", "status": "paused", "output_dir": str(out_asm),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "au1", "kind": "film", "status": "paused", "output_dir": str(out_asm),
                 "demo": False, "operation": "assemble", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
             runner_asm = Jobs(ROOT, storage)
@@ -15496,7 +15497,7 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
                 "output_dir": str(out1), "film": script, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "p1.json").write_text(json.dumps({
-                "id": "p1", "kind": "film", "status": "paused", "output_dir": str(out1),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "p1", "kind": "film", "status": "paused", "output_dir": str(out1),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15518,7 +15519,7 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
                 "output_dir": str(out2), "film": script, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "p2.json").write_text(json.dumps({
-                "id": "p2", "kind": "film", "status": "paused", "output_dir": str(out2),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "p2", "kind": "film", "status": "paused", "output_dir": str(out2),
                 "demo": False, "operation": "pipeline", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15536,7 +15537,7 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
                 "output_dir": str(out3), "film": script, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "p3.json").write_text(json.dumps({
-                "id": "p3", "kind": "film", "status": "paused", "output_dir": str(out3),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "p3", "kind": "film", "status": "paused", "output_dir": str(out3),
                 "demo": False, "operation": "rewrite_prompts", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15585,7 +15586,7 @@ class ShipPass2BlockingFixesRegressionsTest(unittest.TestCase):
                 "_restore_operation": "frame", "output_dir": str(out), "film": script, "lang": "en",
             }), encoding="utf-8")
             (storage / "jobs" / "dp1.json").write_text(json.dumps({
-                "id": "dp1", "kind": "film", "status": "paused", "output_dir": str(out),
+                "created_at": "2026-11-26T00:00:00+0000", "id": "dp1", "kind": "film", "status": "paused", "output_dir": str(out),
                 "demo": False, "operation": "frames", "state_seeded": True, "lang": "en",
             }), encoding="utf-8")
 
@@ -15847,7 +15848,7 @@ class ShipPass3Batch2SecurityDowngradeRegressionsTest(unittest.TestCase):
         record_path = self.storage / "jobs" / f"{jid}.json"
         record = {
             "id": jid, "kind": kind, "status": "paused", "operation": "pipeline",
-            "demo": False, "output_dir": str(out), "lang": "en",
+            "demo": False, "output_dir": str(out), "lang": "en", "created_at": "2026-11-26T00:00:00+0000",
             "has_unsettled_tasks": False, "state_unreadable": False,
         }
         record_path.write_text(json.dumps(record), encoding="utf-8")
