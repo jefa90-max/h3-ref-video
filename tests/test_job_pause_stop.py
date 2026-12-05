@@ -4606,7 +4606,7 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
             out = root / "clips" / "seg1-last.jpg"
             expected_tmp = out.with_name(f".{out.name}.tmp.jpg")
 
-            # 1. Staging path writes to .<name>.tmp.jpg, retries past 0-byte output, atomically replaces out, and leaves no tmp file.
+            # 1. Private staging retries past 0-byte output and publishes the replacement atomically.
             seen_targets = []
 
             def fake_ff_stage(*args):
@@ -4622,7 +4622,8 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
                 res = media.last_frame(video, out)
             self.assertEqual(res, out)
             self.assertEqual([o for o, _ in seen_targets], ["-0.15", "-0.5"])
-            self.assertTrue(all(t == expected_tmp for _, t in seen_targets))
+            self.assertTrue(all(t.parent.parent == out.parent and t.suffix == ".jpg" for _, t in seen_targets))
+            self.assertTrue(all(not t.parent.exists() for _, t in seen_targets))
             self.assertEqual(out.read_bytes(), b"VALID-JPEG-V1")
             self.assertFalse(expected_tmp.exists())
 
