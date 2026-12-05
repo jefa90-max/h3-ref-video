@@ -524,7 +524,7 @@ def create_app(storage=None, env_path=None):
             )
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             lang = language()
             return None, job_problem(
                 "request_json_invalid",

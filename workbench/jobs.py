@@ -609,6 +609,21 @@ def _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id=None)
     return False
 
 
+def _has_terminable_workbench_orphan(record) -> bool:
+    pid = record.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return False
+    if _pid_identity_matches(pid, record.get("pid_identity")):
+        return True
+    return (
+        os.name != "nt"
+        and not process_alive(pid)
+        and pid != os.getpgrp()
+        and _posix_group_alive(pid)
+        and _verify_posix_lock_group_ownership(record.get("output_dir"), pid, record.get("operation_id") or None)
+    )
+
+
 def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected_operation_id=None) -> None:
     """Terminate only after verifying the leader identity or a descendant's worker lock."""
     if os.name == "nt":
@@ -1259,17 +1274,14 @@ class Jobs:
                 reused = _pid_reused(pid, pid_id)
                 if os.name == "nt":
                     locked = bool(pid and pid != os.getpid() and not reused and process_alive(pid))
-                    lock_held = False
                 else:
                     if worker_locked is _DEFAULT_WORKER_LOCKED:
-                        lock_state = probe_worker_lock(out_dir)
-                        lock_held = lock_state == "held"
-                        lock_busy = lock_state != "unlocked"
+                        lock_busy = probe_worker_lock(out_dir) != "unlocked"
                     else:
                         lock_busy = bool(worker_locked(out_dir))
-                        lock_held = lock_busy
                     locked = lock_busy or (not reused and _posix_group_alive(pid))
-                if not locked:
+                verified_stop = record["status"] == "stopping" and _has_terminable_workbench_orphan(record)
+                if not locked and not verified_stop:
                     prev_status = record["status"]
                     prev_restart_op = record.pop("restart_prev_operation", None)
                     prev_restart_status = record.pop("restart_prev_status", None)
@@ -1309,19 +1321,10 @@ class Jobs:
                         require_state_file=bool(pid or prev_status != "queued" or record.get("state_seeded")),
                     )
                 elif record["status"] == "stopping":
-                    if os.name == "nt":
-                        verified_stop = bool(pid_id and _pid_identity_matches(pid, pid_id))
-                    else:
-                        verified_stop = bool(
-                            pid_id
-                            and (
-                                _pid_identity_matches(pid, pid_id)
-                                or (not process_alive(pid) and _posix_group_alive(pid) and lock_held)
-                            )
-                        )
                     if verified_stop:
                         # Resume the interrupted /stop instead of dropping it to 'interrupted'.
-                        op_id = record.get("operation_id") or uuid.uuid4().hex
+                        expected_lock_op = record.get("operation_id") or None
+                        op_id = expected_lock_op or uuid.uuid4().hex
                         record["operation_id"] = op_id
                         if out_dir:
                             try:
@@ -1334,7 +1337,7 @@ class Jobs:
                         rs = RunState(op_id)
                         rs.stop_started = True
                         self._run_states[record["id"]] = rs
-                        pending_orphan_stops.append((record["id"], op_id, pid, pid_id, out_dir, rs))
+                        pending_orphan_stops.append((record["id"], op_id, pid, pid_id, out_dir, rs, expected_lock_op))
                     else:
                         record.update(
                             status="interrupted",
@@ -1409,13 +1412,15 @@ class Jobs:
                     pass
             self.records[record["id"]] = record
             self._record_generation[record["id"]] = 1
-        for jid, op_id, pid, pid_id, out_dir, rs in pending_orphan_stops:
+        for jid, op_id, pid, pid_id, out_dir, rs, expected_lock_op in pending_orphan_stops:
             try:
-                self._spawn_orphan_stop_recovery(jid, op_id, pid, pid_id, out_dir, rs)
+                self._spawn_orphan_stop_recovery(
+                    jid, op_id, pid, pid_id, out_dir, rs, expected_lock_operation_id=expected_lock_op,
+                )
             except RuntimeError:
                 self._run_states.pop(jid, None)
                 rec = self.records[jid]
-                rec.update(status="interrupted", error=message("interrupted", rec.get("lang", "en")))
+                rec.update(status="interrupted", error=message("interrupted", rec.get("lang", "en")), stop_requested=True)
                 try:
                     self.save(rec)
                 except OSError:
@@ -1458,7 +1463,9 @@ class Jobs:
                 record=record,
             )
 
-    def _spawn_orphan_stop_recovery(self, identifier, expected_op, pid, pid_identity, out_dir, run_state):
+    def _spawn_orphan_stop_recovery(
+        self, identifier, expected_op, pid, pid_identity, out_dir, run_state, *, expected_lock_operation_id=None,
+    ):
         """Complete a stop request for an orphan worker after verifying process ownership."""
         def _recover():
             err_text = None
@@ -1477,7 +1484,9 @@ class Jobs:
 
             try:
                 self._wait_submission_unknown_grace(identifier, out_dir, rec_kind, _orphan_alive)
-                _terminate_verified_orphan(pid, pid_identity, out_dir, expected_operation_id=expected_op)
+                _terminate_verified_orphan(
+                    pid, pid_identity, out_dir, expected_operation_id=expected_lock_operation_id,
+                )
             except Exception as exc:
                 cleanup_failed = True
                 with self.lock:
@@ -2252,7 +2261,7 @@ class Jobs:
             result["can_stop"] = record["status"] in ACTIVE_STATUSES or (
                 record["status"] == "interrupted"
                 and not record.get("stop_requested")
-                and self._record_owns_live_process(record, mutate_stale=False, _held_lock_dir=_held_lock_dir)[0]
+                and _has_terminable_workbench_orphan(record)
             )
             if not full:
                 return result
@@ -4159,13 +4168,7 @@ class Jobs:
             if record["status"] == "stopped" and operation_id is not None and record.get("operation_id") == operation_id:
                 fallback_rec = dict(record)
                 return 200, self._safe_control_snapshot(identifier, fallback_rec)
-            orphan = False
-            if (
-                record["status"] == "interrupted"
-                and record.get("stop_requested")
-                and operation_id is not None
-                and record.get("operation_id") == operation_id
-            ):
+            if record["status"] == "interrupted" and record.get("stop_requested"):
                 owned, _ = self._record_owns_live_process(record, mutate_stale=True)
                 if not owned:
                     record.pop("stop_requested", None)
@@ -4183,10 +4186,15 @@ class Jobs:
                     self.invalidate_summary_cache(identifier)
                     return 200, self._safe_control_snapshot(identifier, dict(record))
                 snap = self._safe_control_snapshot(identifier, dict(record))
+                if snap["status"] == "stopped":
+                    return 200, snap
                 snap["poll_url"] = f"/api/jobs/{identifier}"
                 return 202, snap
-            if record["status"] == "interrupted":
-                orphan, _ = self._record_owns_live_process(record, mutate_stale=True)
+            orphan = (
+                record["status"] == "interrupted"
+                and not record.get("stop_requested")
+                and _has_terminable_workbench_orphan(record)
+            )
             if not orphan and record["status"] not in ACTIVE_STATUSES:
                 raise JobControlStateError("job_not_active", status=record["status"])
             run_state = self._run_states.get(identifier)
@@ -4282,6 +4290,7 @@ class Jobs:
                     if orphan:
                         self._spawn_orphan_stop_recovery(
                             identifier, expected_op, record.get("pid"), record.get("pid_identity"), record.get("output_dir"), run_state,
+                            expected_lock_operation_id=previous_op or None,
                         )
                     else:
                         threading.Thread(target=_bg_stop, daemon=True).start()

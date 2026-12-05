@@ -353,7 +353,7 @@ def safe_read_json(
         if not exists:
             return None, False
         parsed = json.loads(raw_bytes.decode("utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None, True
     if require_dict and not isinstance(parsed, dict):
         return None, True
@@ -1064,7 +1064,7 @@ def should_pause(
     try:
         raw = (raw_bytes or b"").decode("utf-8")
         payload = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         sys.stderr.write(f"[WARN] corrupt control file {path}: {type(exc).__name__}\n")
         sys.stderr.flush()
         return False
