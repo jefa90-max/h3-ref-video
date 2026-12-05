@@ -268,29 +268,30 @@ class _BoundedTextCollector:
             if _TUNNEL_READY_RE.search(text):
                 self._pinned.append(text if text.endswith("\n") else text + "\n")
             self._capture_traceback_lines(text)
-            size = len(text.encode("utf-8", errors="replace"))
-            if not self._dropped and self._head_bytes + size <= self._head_cap:
+            encoded = text.encode("utf-8", errors="replace")
+            size = len(encoded)
+            if not self._tail and not self._dropped and self._head_bytes + size <= self._head_cap:
                 self._head.append(text)
                 self._head_bytes += size
                 return
-            self._dropped = True
             if size > self._tail_cap:
                 # Keep trailing slice of an oversized chunk so tail markers survive.
-                encoded = text.encode("utf-8", errors="replace")[-self._tail_cap:]
-                text = encoded.decode("utf-8", errors="replace")
-                size = len(encoded)
+                text = encoded[-self._tail_cap:].decode("utf-8", errors="ignore")
+                size = len(text.encode("utf-8"))
+                self._dropped = True
             self._tail.append((text, size))
             self._tail_bytes += size
             while self._tail and self._tail_bytes > self._tail_cap:
                 _, dropped_size = self._tail.popleft()
                 self._tail_bytes -= dropped_size
+                self._dropped = True
 
     def text(self) -> str:
         with self._lock:
-            if not self._dropped:
-                return "".join(self._head)
             head_str = "".join(self._head)
             tail_str = "".join(item for item, _ in self._tail)
+            if not self._dropped:
+                return head_str + tail_str
             pinned_str = "".join(m for m in self._pinned if m not in tail_str)
             pinned_err_str = "".join(
                 m for m in self._pinned_errors if m not in tail_str and m not in head_str
@@ -798,6 +799,7 @@ class _SlotState:
         self.last_error: str | None = None
         self.auth_required_error = False
         self.logs: deque[str] = deque()
+        self.logs_bytes = 0
         self.logs_truncated: bool = False
         self.max_logs: int | None = None
         self.log_tracker = control.LogAlertTracker()
@@ -904,7 +906,9 @@ class ColabRuntimeManager:
 
     @_logs.setter
     def _logs(self, val):
-        self._slots["primary"].logs = val
+        st = self._slots["primary"]
+        st.logs = val
+        st.logs_bytes = sum(len(line.encode("utf-8", errors="replace")) for line in val)
 
     @property
     def _drive_ack_event(self):
@@ -1175,8 +1179,17 @@ class ColabRuntimeManager:
         cleaned = self._redact_text(line.rstrip("\r\n"))
         if not cleaned:
             return
-        if len(cleaned) > MAX_READER_LINE_BYTES:
-            cleaned = cleaned[:MAX_READER_LINE_BYTES] + " [truncated]"
+        encoded = cleaned.encode("utf-8", errors="replace")
+        line_truncated = len(encoded) > MAX_READER_LINE_BYTES
+        fills_status_budget = False
+        if line_truncated:
+            fills_status_budget = (
+                len(encoded) >= STATUS_LOG_SLOT_MAX_BYTES
+                or len(json.dumps(cleaned, ensure_ascii=True)) + 4 > STATUS_LOG_SLOT_MAX_BYTES
+            )
+            marker = b"[...truncated...] "
+            cleaned = marker.decode() + encoded[-(MAX_READER_LINE_BYTES - len(marker)):].decode("utf-8", errors="ignore")
+            encoded = cleaned.encode("utf-8")
         st = self._slot(slot)
         with self._lock:
             if environ is not None:
@@ -1184,10 +1197,16 @@ class ColabRuntimeManager:
                 st.max_logs = cap
             else:
                 cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
+            if fills_status_budget:
+                # An oversized newest entry already displaced older lines in status responses.
+                st.logs.clear()
+                st.logs_bytes = 0
             st.logs.append(cleaned)
+            st.logs_bytes += len(encoded)
+            st.logs_truncated |= line_truncated
             st.log_tracker.feed_line(cleaned)
-            while len(st.logs) > cap:
-                st.logs.popleft()
+            while len(st.logs) > cap or st.logs_bytes > STATUS_LOG_SLOT_MAX_BYTES:
+                st.logs_bytes -= len(st.logs.popleft().encode("utf-8", errors="replace"))
                 st.logs_truncated = True
 
     def _run_command(self, colab_bin: str, auth_mode: str, sub_args: list[str], *,
@@ -2756,6 +2775,7 @@ class ColabRuntimeManager:
                 st.auth_required_error = False
                 st.auth_url = None
                 st.logs.clear()
+                st.logs_bytes = 0
                 st.logs_truncated = False
                 st.log_tracker = control.LogAlertTracker()
                 st.active_state = "provisioning"

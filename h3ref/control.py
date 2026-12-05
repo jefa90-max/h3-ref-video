@@ -365,22 +365,12 @@ def safe_read_text_bounded(
 ) -> str:
     """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
     target = path if isinstance(path, Path) else Path(path)
-    if is_reparse_or_symlink(target):
-        return ""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
+    redactions = tuple(value for value in redactions if value)
     fd = -1
     try:
-        fd = os.open(str(target), flags)
+        fd, _ = open_safe_regular_file(target.parent, target.name)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                return ""
             overlap = max(map(len, redactions), default=0)
             if overlap > max_bytes:
                 return ""
@@ -491,6 +481,47 @@ def _safe_child_location(parent_dir: Path | str, name: str):
     if _has_symlink_ancestor(parent) or is_reparse_or_symlink(child):
         raise OSError(f"Refusing symlink or reparse child: {child}")
     yield child, None
+
+
+def open_safe_regular_file(root: Path | str, relative_path: Path | str) -> tuple[int, os.stat_result]:
+    """Open a regular file beneath root. The caller owns the returned descriptor."""
+    relative = Path(relative_path)
+    if (
+        relative.anchor or not relative.parts
+        or any(part == ".." or "\\" in part or "\x00" in part for part in relative.parts)
+        or (os.name == "nt" and any(":" in part for part in relative.parts))
+    ):
+        raise PermissionError(f"Unsafe relative file path: {relative}")
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    )
+    # _safe_child_location walks and pins the full parent path on POSIX.
+    fd = -1
+    try:
+        with _safe_child_location(Path(root) / relative.parent, relative.name) as (child, dfd):
+            fd = os.open(child, flags, dir_fd=dfd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular file: {child}")
+            if dfd is None and (
+                _has_symlink_ancestor(Path(child)) or not os.path.samestat(st, os.lstat(child))
+            ):
+                raise PermissionError(f"Unsafe file replacement: {child}")
+        return fd, st
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        raise
+
+
+def has_nonempty_regular_file(root: Path | str, relative_path: Path | str) -> bool:
+    try:
+        fd, info = open_safe_regular_file(root, relative_path)
+    except OSError:
+        return False
+    os.close(fd)
+    return info.st_size > 0
 
 
 def safe_read_child_bytes(parent_dir: Path | str, name: str, *, max_bytes: int) -> tuple[bool, bytes | None]:
@@ -923,7 +954,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
         if is_reparse_or_symlink(ctrl_path):
             raise OSError(f"Refusing symlinked control file: {ctrl_path}")
         config.atomic_replace(tmp_path, ctrl_path)
-    except Exception:
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)

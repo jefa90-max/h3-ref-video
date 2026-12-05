@@ -401,7 +401,8 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
     staged, staged_bad = _read_staged_segment(out, pending, index)
     if staged_bad or _staged_edit_requires_recovery(pending, staged):
         return base_records, False, False
-    has_clip = (out / 'clips' / f'seg{number}.mp4').is_file()
+    clip_name = f'clips/seg{number}.mp4'
+    has_clip = has_local_clip(out, clip_name)
     raw_rec = base_records.get(index)
     rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
     changed = False
@@ -442,7 +443,9 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
                     rec['prompt_override'] = {'format': fmt, 'text': prompt_text, 'source_version': pending.get('source_version')}
             changed = True
 
-    rec_locked_live = task_unresolved(rec) or (rec.get('submission_unknown') and not rec.get('task'))
+    rec_locked_live = task_unresolved(rec, out_dir=out, clip_path=clip_name) or (
+        rec.get('submission_unknown') and not rec.get('task')
+    )
     if supersede:
         if rec.pop('unapplied_edit', None) is not None or rec.pop('attempt_blocked', None) is not None:
             changed = True
@@ -596,7 +599,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
                 continue
             idx_key = str(redo_num - 1)
             rec = dict(records.get(idx_key) or {})
-            if task_unresolved(rec) or (rec.get('submission_unknown') and not rec.get('task')):
+            if task_unresolved(rec, out_dir=out, clip_path=f'clips/seg{redo_num}.mp4') or (rec.get('submission_unknown') and not rec.get('task')):
                 continue
             unapplied = rec.get('unapplied_edit') or {}
             unapplied_prompt = (unapplied.get('prompt') or '').strip() if unapplied.get('prompt_format') == 'source' else ''
@@ -618,9 +621,10 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
             if _rewrite_target_superseded(rec, item, plan_data.get('revision')):
                 archived_numbers.add(old_num)
                 continue
-            if task_unresolved(rec) or (rec.get('submission_unknown') and not rec.get('task')):
+            clip_name = f'clips/seg{old_num}.mp4'
+            if task_unresolved(rec, out_dir=out, clip_path=clip_name) or (rec.get('submission_unknown') and not rec.get('task')):
                 continue
-            has_clip = (out / 'clips' / f'seg{old_num}.mp4').is_file()
+            has_clip = has_local_clip(out, clip_name)
             in_redo = bool(redo_numbers and old_num in redo_numbers)
             prompt_text = (item.get('prompt') or '').strip()
             if has_clip and not in_redo:
@@ -649,7 +653,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
     if drain_siblings and unapplied_plan and request and request.get('film'):
         planned = film.plan(request['film']['shots'])
         has_blocker = any(
-            not ((out / 'clips' / f"seg{s['idx'] + 1}.mp4").is_file() and (records.get(str(s['idx'])) or {}).get('cny') is not None)
+            not (has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4") and (records.get(str(s['idx'])) or {}).get('cny') is not None)
             and (
                 (records.get(str(s['idx'])) or {}).get('terminal_failed')
                 or ((records.get(str(s['idx'])) or {}).get('submission_unknown') and not (records.get(str(s['idx'])) or {}).get('task'))
@@ -662,8 +666,9 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
             for s in planned:
                 idx_key = str(s['idx'])
                 rec = dict(records.get(idx_key) or {})
-                clip_ok = (out / 'clips' / f"seg{s['idx'] + 1}.mp4").is_file() and rec.get('cny') is not None
-                if not clip_ok and not task_unresolved(rec):
+                clip_name = f"clips/seg{s['idx'] + 1}.mp4"
+                clip_ok = has_local_clip(out, clip_name) and rec.get('cny') is not None
+                if not clip_ok and not task_unresolved(rec, out_dir=out, clip_path=clip_name):
                     rec['attempt_blocked'] = True
                     rec.setdefault('error', first_err)
                     records[idx_key] = rec
@@ -1000,9 +1005,15 @@ def attempt_record(request, context, number):
     return pending, context['staged']
 
 
-def task_unresolved(record):
-    return bool(record.get('task') and not record.get('terminal_failed')
-                and not (record.get('file') and record.get('cny') is not None))
+def has_local_clip(out, name):
+    return is_safe_artifact_name(name) and control.has_nonempty_regular_file(out, name)
+
+
+def task_unresolved(record, *, out_dir=None, clip_path=None):
+    if not record.get('task') or record.get('terminal_failed'):
+        return False
+    settled = record.get('file') and record.get('cny') is not None
+    return not settled or (clip_path is not None and not has_local_clip(out_dir, clip_path))
 
 
 def edit_retrievable(request, context):
@@ -1040,7 +1051,9 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
             unapplied = (raw_unapplied or {}) if not pending else {}
         attempted = staged if pending else record
         unknown = bool(attempted.get('submission_unknown') and not attempted.get('task'))
-        task_pending = task_unresolved(attempted)
+        task_pending = task_unresolved(attempted) if pending else task_unresolved(
+            attempted, out_dir=out, clip_path=f'clips/seg{number}.mp4',
+        )
         publishing = bool(pending and (staged_clip_ready(pending, staged) or _staged_clip_uncommitted(staged)))
         live_pending = bool(pending and (publishing or task_pending or unknown))
         rw_active = bool(rw_pending and not live_pending)

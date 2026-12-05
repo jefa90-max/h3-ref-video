@@ -222,6 +222,8 @@ def video_provider_missing_keys(provider, env):
 
 
 def needed_video_providers(job, env):
+    from .segments import has_local_clip
+
     if job.get("demo"):
         return []
     drain_only = bool(job.get("drain_only"))
@@ -263,7 +265,9 @@ def needed_video_providers(job, env):
     state_file = control.safe_output_child(out, "state.json") if out else None
     state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
-        if state.get("task") and not state.get("terminal_failed"):
+        if state.get("task") and not state.get("terminal_failed") and not (
+            drain_only and out and state.get("cny") is not None and has_local_clip(out, "clip.mp4")
+        ):
             return [state.get("provider") or "runninghub"]
         if drain_only:
             return []
@@ -285,7 +289,7 @@ def needed_video_providers(job, env):
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
-            not (out and s["idx"] not in invalidated and (out / "clips" / f"seg{s['idx'] + 1}.mp4").exists()
+            not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
                  and (records.get(str(s["idx"])) or {}).get("cny") is not None)
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
@@ -298,7 +302,7 @@ def needed_video_providers(job, env):
             rec = records.get(str(segment["idx"]), {})
             clip_done = bool(
                 out and segment["idx"] not in invalidated
-                and (out / "clips" / f"seg{segment['idx'] + 1}.mp4").exists()
+                and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
                 and rec.get("cny") is not None
             )
             if not clip_done:
@@ -324,6 +328,8 @@ def needed_video_providers(job, env):
 
 def resumable_comfyui_state(job, env):
     """Return (saved_urls, needs_pool_url) for ComfyUI tasks already bound to a saved endpoint."""
+    from .segments import has_local_clip
+
     if job.get("demo"):
         return [], False
     drain_only = bool(job.get("drain_only"))
@@ -396,7 +402,9 @@ def resumable_comfyui_state(job, env):
     state_file = control.safe_output_child(out, "state.json") if out else None
     state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
-        if state.get("task") and not state.get("terminal_failed"):
+        if state.get("task") and not state.get("terminal_failed") and not (
+            drain_only and out and state.get("cny") is not None and has_local_clip(out, "clip.mp4")
+        ):
             if (state.get("provider") or "runninghub") != "comfyui":
                 return [], False
             url = _valid_saved_url(state)
@@ -422,7 +430,7 @@ def resumable_comfyui_state(job, env):
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
-            not (out and s["idx"] not in invalidated and (out / "clips" / f"seg{s['idx'] + 1}.mp4").exists()
+            not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
                  and (records.get(str(s["idx"])) or {}).get("cny") is not None)
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
@@ -437,7 +445,7 @@ def resumable_comfyui_state(job, env):
             rec = records.get(str(segment["idx"]), {})
             clip_done = bool(
                 out and segment["idx"] not in invalidated
-                and (out / "clips" / f"seg{segment['idx'] + 1}.mp4").exists()
+                and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
                 and rec.get("cny") is not None
             )
             if clip_done:

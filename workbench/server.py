@@ -15,8 +15,9 @@ import traceback
 import uuid
 from pathlib import Path
 
-from flask import Flask, jsonify, request, send_file, render_template
-from werkzeug.exceptions import HTTPException
+from flask import Flask, Request, jsonify, request, send_file, render_template
+from flask.json.provider import DefaultJSONProvider
+from werkzeug.exceptions import BadRequest, HTTPException
 
 from h3ref import colab_runtime, config, control, film
 from h3ref.i18n import use_lang
@@ -38,6 +39,25 @@ from .jobs import (
 from .settings import save_env
 from .references import bind_references, describe_references, project_prefill
 from .directories import choose_output_folder, saved_output_root, save_output_root
+
+
+class JSONNestingError(ValueError):
+    pass
+
+
+class WorkbenchJSONProvider(DefaultJSONProvider):
+    def loads(self, value, **kwargs):
+        try:
+            return super().loads(value, **kwargs)
+        except RecursionError as exc:
+            raise JSONNestingError("JSON nesting depth exceeded") from exc
+
+
+class WorkbenchRequest(Request):
+    def on_json_loading_failed(self, error):
+        if isinstance(error, JSONNestingError):
+            raise error
+        return super().on_json_loading_failed(error)
 
 KEYS = ("RUNNINGHUB_API_KEY", "COMFYUI_API_KEY", "APIMART_API_KEY", "LLM_API_KEY", "GEMINI_API_KEY")
 FIELDS = (*KEYS, "VIDEO_PROVIDER", "COMFYUI_URL", "COMFYUI_CONCURRENCY", "COMFYUI_PRESET", "COMFYUI_RESOLUTION", "COMFYUI_UPSCALE",
@@ -141,6 +161,8 @@ def create_app(storage=None, env_path=None):
     root = config.ROOT
     storage = Path(storage or root / ".workbench").resolve()
     app = Flask(__name__, static_folder="static")
+    app.json = WorkbenchJSONProvider(app)
+    app.request_class = WorkbenchRequest
     app.config.update(MAX_CONTENT_LENGTH=32 * 1024 * 1024, TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"])
     jobs = Jobs(root, storage)
     runtime = colab_runtime.ColabRuntimeManager(storage, redactor=jobs.redact)
@@ -413,6 +435,12 @@ def create_app(storage=None, env_path=None):
             origin = request.headers.get("Origin")
             if request.headers.get("X-Workbench") != "1" or (origin and origin != request.host_url.rstrip("/")):
                 raise InputError("origin")
+            if request.method == "POST" and request.is_json and request.get_data():
+                try:
+                    request.get_json()
+                except BadRequest:
+                    # Preserve each route's existing handling of other parse failures.
+                    pass
             if (
                 request.path.startswith("/api/jobs")
                 or request.path in ("/api/runtime/start", "/api/runtime/drive-ack")
@@ -671,6 +699,12 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "fix_input", "side_effects": "none"},
             )
         return jsonify(error=message("http", lang, code=exc.code, detail=exc.description)), exc.code
+
+    @app.errorhandler(JSONNestingError)
+    def json_nesting_error(exc):
+        detail = message("request_json_invalid", language())
+        return job_problem("request_json_invalid", detail, 400, field="request",
+                           fix=detail, recovery={"action": "fix_input", "side_effects": "none"})
 
     @app.errorhandler(Exception)
     def unexpected_error(exc):
@@ -1719,25 +1753,17 @@ def create_app(storage=None, env_path=None):
             source = segments.visible_file(out, name, context, request.args.get('v')) if whitelisted or mapped else None
             if not source or control.is_reparse_or_symlink(source):
                 break
-            open_flags = (
-                os.O_RDONLY
-                | getattr(os, "O_BINARY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-            )
             fd = -1
             try:
-                fd = os.open(str(source), open_flags)
-                file_stat = os.fstat(fd)
-                if not stat.S_ISREG(file_stat.st_mode):
-                    os.close(fd)
-                    fd = -1
-                    break
+                # Artifact publication returns absolute paths. Normalize only known
+                # platform aliases for the root instead of following job symlinks.
+                root = control._normalize_platform_root_alias(Path(os.path.abspath(out)))
+                fd, file_stat = control.open_safe_regular_file(root, source.relative_to(root))
                 stream = os.fdopen(fd, 'rb')
                 fd = -1
             except FileNotFoundError:
                 continue  # Publication removed/replaced this path; resolve once more.
-            except OSError:
+            except (OSError, ValueError):
                 if fd >= 0:
                     try:
                         os.close(fd)

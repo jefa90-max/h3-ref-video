@@ -7,6 +7,7 @@ RH coins (0.2 a second on the standard machine), an enterprise key pays its wall
 resumes the task instead of paying twice.
 """
 import json
+import math
 import time
 from pathlib import Path
 
@@ -156,6 +157,16 @@ def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None
             raise
 
 
+def _poll_metric(value) -> tuple[float, bool]:
+    if isinstance(value, bool):
+        return 0.0, False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, False
+    return (number, True) if math.isfinite(number) else (0.0, False)
+
+
 def poll(task: str, *, report_billing: bool = False) -> dict:
     """{state: running|done|failed, url, cny, coins, run_seconds, error}"""
     out = _post("/task/openapi/outputs", {"taskId": task})
@@ -186,14 +197,13 @@ def poll(task: str, *, report_billing: bool = False) -> dict:
     item = next((d for d in items if isinstance(d, dict) and str(d.get("fileType", "")).lower() in ("mp4", "mov", "webm")), items[0])
     if not item.get("fileUrl"):
         return {"state": "failed", "error": "completed without output fileUrl"}
-    coins = float(item.get("consumeCoins") or 0)
-    money = float(item.get("consumeMoney") or 0)
-    result = {"state": "done", "url": item["fileUrl"], "cny": round(money + coins * config.RH_COIN_CNY, 4), "coins": coins,
-              "money": money, "run_seconds": float(item.get("taskCostTime") or 0)}
+    coins, coins_known = _poll_metric(item.get("consumeCoins"))
+    money, money_known = _poll_metric(item.get("consumeMoney"))
+    run_seconds, _ = _poll_metric(item.get("taskCostTime"))
+    cny, total_finite = _poll_metric(money + coins * config.RH_COIN_CNY)
+    result = {"state": "done", "url": item["fileUrl"], "cny": round(cny, 4), "coins": coins,
+              "money": money, "run_seconds": run_seconds}
     if report_billing:
-        reported = [type(item.get(field)) in (int, float) or
-                    isinstance(item.get(field), str) and bool(item[field].strip())
-                    for field in ("consumeCoins", "consumeMoney")]
-        result["billing_known"] = any(reported)
-        result["billing_complete"] = all(reported)
+        result["billing_known"] = total_finite and (coins_known or money_known)
+        result["billing_complete"] = total_finite and coins_known and money_known
     return result

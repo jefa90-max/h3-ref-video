@@ -97,7 +97,7 @@ def run(request):
         if script.get("board") and not Path(script["board"]).is_file():
             script["board"] = str(placeholder(out / "inputs" / "demo-board.png", "BOARD", script["aspect"], staging_dir=staging_dir))
         source = out / "inputs" / "demo-film.json"
-        source.write_text(json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
+        control.atomic_write_bytes_safe(source, json.dumps(script, ensure_ascii=False, indent=2).encode("utf-8"))
         with use_lang(lang):
             film.log_created_preflight(film.Job(out), out / "inputs" / "film.json")
         try:

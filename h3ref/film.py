@@ -848,7 +848,7 @@ def _generate_segment(
     i = seg["idx"]
     out = job.dir / "clips" / f"seg{i + 1}.mp4"
     rec = job.state["segs"].get(str(i)) or {}
-    if out.exists() and rec.get("cny") is not None:
+    if rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
         return rec
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
@@ -1075,15 +1075,16 @@ def _generate_segment(
 
 def _has_inflight_task(job: Job, seg: dict) -> bool:
     rec = job.state["segs"].get(str(seg["idx"])) or {}
-    clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
-    return bool(rec.get("task") and not rec.get("terminal_failed") and not (clip.exists() and rec.get("cny") is not None))
+    clip = f"clips/seg{seg['idx'] + 1}.mp4"
+    return bool(rec.get("task") and not rec.get("terminal_failed")
+                and not (rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, clip)))
 
 
 def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
-        clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
-        if clip.exists() and rec.get("cny") is not None:
+        clip = f"clips/seg{seg['idx'] + 1}.mp4"
+        if rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, clip):
             continue
         if rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")) or rec.get("attempt_blocked"):
             return seg
@@ -1093,8 +1094,8 @@ def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
 def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
-        clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
-        if not (clip.exists() and rec.get("cny") is not None):
+        clip = f"clips/seg{seg['idx'] + 1}.mp4"
+        if rec.get("cny") is None or not control.has_nonempty_regular_file(job.dir, clip):
             return False
     return True
 
@@ -1196,8 +1197,8 @@ def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mod
         if vcfg["provider"] == "comfyui" and len(vcfg["comfyui_urls"]) > 1:
             pending_new = [
                 s for s in other_segs
-                if not ((job.dir / "clips" / f"seg{s['idx'] + 1}.mp4").exists()
-                        and (job.state["segs"].get(str(s["idx"])) or {}).get("cny") is not None)
+                if (job.state["segs"].get(str(s["idx"])) or {}).get("cny") is None
+                or not control.has_nonempty_regular_file(job.dir, f"clips/seg{s['idx'] + 1}.mp4")
             ]
             if pending_new or inflight_segs:
                 node_pool = comfy.ComfyNodePool(
