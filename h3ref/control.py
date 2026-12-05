@@ -1164,9 +1164,9 @@ def should_pause(
     expected_op = (os.environ.get("H3_WORKBENCH_OPERATION_ID") or "").strip()
     if not expected_op:
         return False
-    latch_key = (os.path.normcase(str(_normalize_platform_root_alias(Path(job_dir)).absolute())), expected_op)
+    latch_entry = (os.path.normcase(str(_normalize_platform_root_alias(Path(job_dir)).absolute())), expected_op)
     with _PAUSE_LATCH_LOCK:
-        if latch_key in _PAUSE_LATCH:
+        if latch_entry in _PAUSE_LATCH:
             return True
     path = control_file(job_dir)
     max_control_bytes = 64 * 1024
@@ -1192,7 +1192,7 @@ def should_pause(
             break
         except FileNotFoundError:
             with _PAUSE_LATCH_LOCK:
-                return latch_key in _PAUSE_LATCH
+                return latch_entry in _PAUSE_LATCH
         except PermissionError as exc:
             last_exc = exc
             if attempt < len(retry_delays):
@@ -1229,8 +1229,8 @@ def should_pause(
         return True
     with _PAUSE_LATCH_LOCK:
         if payload.get("operation_id") == expected_op and payload.get("action") in ("pause", "stop"):
-            _PAUSE_LATCH.add(latch_key)
-        return latch_key in _PAUSE_LATCH
+            _PAUSE_LATCH.add(latch_entry)
+        return latch_entry in _PAUSE_LATCH
 
 
 def make_pause_checker(
