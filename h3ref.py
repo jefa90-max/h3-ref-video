@@ -51,7 +51,7 @@ def _cmd_one_locked(a, out: Path):
         tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
         config.atomic_replace(tmp, state_file)
     clip = out / "clip.mp4"
-    if st.get("cny") is not None and control.has_nonempty_regular_file(out, "clip.mp4"):
+    if film.video_download_recorded(st) and control.has_nonempty_regular_file(out, "clip.mp4"):
         return
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
@@ -200,11 +200,14 @@ def _cmd_one_locked(a, out: Path):
     if dur <= 0:
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
-    st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0))
-    if config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
-        st["subtitles"] = check.subtitles(clip)
+    st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
+              billing_complete=res.get("billing_complete", True))
     save()
-    print(f"成片 {clip}，{dur:.1f} 秒，¥{res['cny']:.3f}，GPU {res.get('run_seconds')} 秒")
+    if not drain_only and config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
+        st["subtitles"] = check.subtitles(clip, should_pause=pause_check)
+        save()
+    cost_label = f"¥{res['cny']:.3f}" if st["billing_complete"] and res["cny"] is not None else "—"
+    print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {res.get('run_seconds')} 秒")
     if (st.get("subtitles") or {}).get("burned_text"):
         print("注意：画面里烧了字幕/文字：", st["subtitles"].get("text"), "—— 换个种子（--seed）重跑，或者删掉那句台词")
 

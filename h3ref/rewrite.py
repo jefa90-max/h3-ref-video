@@ -250,6 +250,7 @@ def _claude(prompt: str) -> str:
     if not exe:
         raise RewriteFatalError("没找到 claude 命令行；装上 Claude Code，或者设 H3_REWRITER=llm 用别的模型")
     with tempfile.TemporaryDirectory() as cwd:
+        control.check_pause()
         proc = subprocess.run([exe, "-p", "--output-format", "json", "--max-turns", "1", "--model", config.CLAUDE_MODEL,
                                "--tools", "", "--strict-mcp-config",
                                "--disallowedTools", "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task,Agent"],
@@ -334,7 +335,9 @@ def rewrite(prompt_zh: str, n_images: int, seconds: float, aspect: str, *, max_r
         control.check_pause(should_pause=checker)
         req_text = request(prompt_zh, n_images, seconds, aspect, feedback, **request_overrides)
         try:
-            raw = call(req_text)
+            control.check_pause(should_pause=checker)
+            with control.admission_scope(checker):
+                raw = call(req_text)
         except control.JobPaused:
             raise
         except RewriteFatalError:

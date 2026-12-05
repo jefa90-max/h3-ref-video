@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -124,6 +125,13 @@ def control_file(job_dir: Path | str) -> Path:
 
 
 REVISION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_reset_skipped_segments(request: dict, total: int | None = None) -> bool:
+    skipped = request.get("reset_skipped_segments", [])
+    return isinstance(skipped, list) and all(
+        type(number) is int and number > 0 and (total is None or number <= total) for number in skipped
+    )
 
 
 def valid_revision(value) -> bool:
@@ -366,7 +374,7 @@ def safe_read_text_bounded(
 ) -> str:
     """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
     target = path if isinstance(path, Path) else Path(path)
-    redactions = tuple(value for value in redactions if value)
+    redactions = tuple(sorted(filter(None, redactions), key=len, reverse=True))
     fd = -1
     try:
         fd, _ = open_safe_regular_file(target.parent, target.name)
@@ -606,7 +614,12 @@ def atomic_write_text_safe(path: Path | str, text: str) -> None:
 
 def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
     """Atomically write bytes via a unique O_CREAT|O_EXCL|O_NOFOLLOW sibling temp file."""
-    _atomic_write_safe(path, lambda handle: handle.write(raw_bytes))
+    def write_bytes(handle):
+        handle.write(raw_bytes)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+    _atomic_write_safe(path, write_bytes)
 
 
 def atomic_copy_regular_file(source_root: Path | str, source_path: Path | str, target: Path | str) -> None:
@@ -623,6 +636,45 @@ def atomic_copy_regular_file(source_root: Path | str, source_path: Path | str, t
             _atomic_write_safe(target, copy_to, timestamps=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
     finally:
         os.close(source_fd)
+
+
+def publish_staged_regular_file(source: Path, target: Path) -> None:
+    """Publish a completed file from a private staging directory."""
+    if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
+        src_dfd = _open_safe_dir_fd(source.parent)
+        try:
+            dst_dfd = _open_safe_dir_fd(target.parent, readable=True)
+            try:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(source.name, flags, dir_fd=src_dfd)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise OSError(f"Refusing non-regular staged file: {source}")
+                    os.fsync(fd)
+                    if not os.path.samestat(st, os.lstat(source.name, dir_fd=src_dfd)):
+                        raise OSError(f"Staged file changed: {source}")
+                    try:
+                        dst_stat = os.lstat(target.name, dir_fd=dst_dfd)
+                    except FileNotFoundError:
+                        dst_stat = None
+                    if dst_stat is not None and not stat.S_ISREG(dst_stat.st_mode):
+                        raise OSError(f"Refusing non-regular write target: {target}")
+                    try:
+                        _replace_at(source.name, target.name, src_dfd, dst_dfd=dst_dfd)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                    else:
+                        _fsync_dir_fd(dst_dfd)
+                        return
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dst_dfd)
+        finally:
+            os.close(src_dfd)
+    atomic_copy_regular_file(source.parent, source.name, target)
 
 
 def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] | None = None) -> None:
@@ -773,10 +825,30 @@ _POSIX_DIR_FD_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.replace in _DIR_FD_SUPPO
 _POSIX_RENAME_AT_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.rename in _DIR_FD_SUPPORTS
 
 
-def _replace_at(source: str, destination: str, dfd: int) -> None:
+def _replace_at(source: str, destination: str, dfd: int, *, dst_dfd: int | None = None) -> None:
     # CPython can register renameat only under os.rename. POSIX rename replaces a regular destination atomically.
     replace = os.replace if _POSIX_DIR_FD_CAPABLE else os.rename
-    replace(source, destination, src_dir_fd=dfd, dst_dir_fd=dfd)
+    replace(source, destination, src_dir_fd=dfd, dst_dir_fd=dfd if dst_dfd is None else dst_dfd)
+
+
+def _fsync_dir_fd(dfd: int) -> None:
+    try:
+        os.fsync(dfd)
+    except AttributeError:
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+            raise
+
+
+def fsync_directory(directory: Path | str) -> None:
+    if not _supports_posix_dir_fd_ops():
+        return
+    dfd = _open_safe_dir_fd(directory, readable=True)
+    try:
+        _fsync_dir_fd(dfd)
+    finally:
+        os.close(dfd)
 
 
 def _supports_posix_dir_fd_ops() -> bool:
@@ -1024,7 +1096,7 @@ def unlink_control_file(job_dir: Path | str) -> None:
                 st = os.lstat("control.json", dir_fd=inputs_dfd)
             except FileNotFoundError:
                 return
-            if stat.S_ISLNK(st.st_mode):
+            if not stat.S_ISREG(st.st_mode):
                 return
             try:
                 os.unlink("control.json", dir_fd=inputs_dfd)
@@ -1050,11 +1122,11 @@ def unlink_control_file(job_dir: Path | str) -> None:
         ctrl_path = inputs_dir / "control.json"
         if is_reparse_or_symlink(ctrl_path):
             return
-        if ctrl_path.resolve().parent != inputs_resolved:
+        if ctrl_path.resolve().parent != inputs_resolved or not stat.S_ISREG(ctrl_path.lstat().st_mode):
             return
+        ctrl_path.unlink(missing_ok=True)
     except OSError:
         return
-    ctrl_path.unlink(missing_ok=True)
 
 
 def active_pause_checker() -> Callable[[], bool] | None:
@@ -1073,6 +1145,10 @@ def admission_scope(checker: Callable[[], bool] | None):
         _ACTIVE_CHECKER.reset(token)
 
 
+_PAUSE_LATCH_LOCK = threading.Lock()
+_PAUSE_LATCH: set[tuple[str, str]] = set()
+
+
 def should_pause(
     job_dir: Path | str | None = None,
     should_pause_cb: Callable[[], bool] | None = None,
@@ -1088,11 +1164,16 @@ def should_pause(
     expected_op = (os.environ.get("H3_WORKBENCH_OPERATION_ID") or "").strip()
     if not expected_op:
         return False
+    latch_key = (os.path.normcase(str(_normalize_platform_root_alias(Path(job_dir)).absolute())), expected_op)
+    with _PAUSE_LATCH_LOCK:
+        if latch_key in _PAUSE_LATCH:
+            return True
     path = control_file(job_dir)
     max_control_bytes = 64 * 1024
     raw_bytes = None
     last_exc: OSError | None = None
-    for attempt in range(3):
+    retry_delays = (0.02, 0.04, 0.06, 0.08)
+    for attempt in range(len(retry_delays) + 1):
         fd = -1
         try:
             fd = open_safe_inputs_file(job_dir, "control.json")
@@ -1110,11 +1191,12 @@ def should_pause(
             last_exc = None
             break
         except FileNotFoundError:
-            return False
+            with _PAUSE_LATCH_LOCK:
+                return latch_key in _PAUSE_LATCH
         except PermissionError as exc:
             last_exc = exc
-            if attempt < 2:
-                time.sleep(0.02)
+            if attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
                 continue
         except OSError as exc:
             last_exc = exc
@@ -1133,22 +1215,22 @@ def should_pause(
         warning = "unsafe" if unsafe else "unreadable"
         sys.stderr.write(f"[WARN] {warning} control file {path}: {type(last_exc).__name__}\n")
         sys.stderr.flush()
-        return False
+        return True
     try:
         raw = (raw_bytes or b"").decode("utf-8")
         payload = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         sys.stderr.write(f"[WARN] corrupt control file {path}: {type(exc).__name__}\n")
         sys.stderr.flush()
-        return False
+        return True
     if not isinstance(payload, dict):
         sys.stderr.write(f"[WARN] invalid control file {path}: TypeError\n")
         sys.stderr.flush()
-        return False
-    return (
-        payload.get("operation_id") == expected_op
-        and payload.get("action") in ("pause", "stop")
-    )
+        return True
+    with _PAUSE_LATCH_LOCK:
+        if payload.get("operation_id") == expected_op and payload.get("action") in ("pause", "stop"):
+            _PAUSE_LATCH.add(latch_key)
+        return latch_key in _PAUSE_LATCH
 
 
 def make_pause_checker(
@@ -1297,6 +1379,9 @@ def load_worker_request(request_path: Path | str, *, env: dict[str, str] | None 
         raw = dict(raw)
         raw["kind"] = env_kind
 
+    for name in ("H3_WORKBENCH_DEMO", "H3_DRAIN_ONLY", "H3_WORKBENCH_DRAIN_NO_ASSEMBLE"):
+        if str(env_map.get(name) or "").strip() not in ("", "0", "1"):
+            raise ValueError(f"Invalid {name} for worker request.json")
     env_demo = str(env_map.get("H3_WORKBENCH_DEMO") or "").strip()
     if env_demo in ("0", "1"):
         expected_demo = env_demo == "1"

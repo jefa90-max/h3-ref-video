@@ -279,7 +279,7 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
     if len(refs) > config.MAX_IMAGES:
         raise SubmissionRejected(message("frame_too_many_refs", count=len(refs), limit=config.MAX_IMAGES))
     control.check_pause(should_pause=checker)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, control.admission_scope(checker):
         urls = [_upload(media.shrink(Path(p), Path(tmp) / f"ref{i}.jpg")) for i, p in enumerate(refs)]
     body = {"model": config.IMAGE_MODEL, "prompt": text, "size": aspect, "resolution": config.IMAGE_RESOLUTION,
             "quality": config.IMAGE_QUALITY, "n": 1}

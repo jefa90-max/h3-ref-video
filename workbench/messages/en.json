@@ -49,7 +49,7 @@
   "demo_report": "# Offline demo report\n\nThis is not an AI result. No RunningHub, APIMart or rewriting model was called. Cost: 0.\n\nWorkflow: {kind}\nFrame mode: {mode}\nSegments: {segments}\nStoryboard placeholders: {frames}\nPlanned duration: {seconds} seconds\n\n{video}\n\nOutput directory: {path}\n\nLive generation uses the existing h3ref.py CLI. Configure keys and disable offline demo mode. Subtitle and audio quality have not been verified.\n",
   "demo_video": "The video contains static DEMO placeholders, solely for testing playback and downloads.",
   "demo_done": "Offline demo complete. Report: {path}",
-  "one_report": "# Single clip\n\nVideo: {path}\n\nCost: ¥{cost}\nGPU seconds: {gpu}\n\nSubtitle check:\n{checks}\n",
+  "one_report": "# Single clip\n\nVideo: {path}\n\nCost: {cost}\nGPU seconds: {gpu}\n\nSubtitle check:\n{checks}\n",
   "unchecked": "Not checked",
   "reference_board": "Scene / prop board",
   "reference_required": "Upload the required references first: {names}.",

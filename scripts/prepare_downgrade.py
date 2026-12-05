@@ -197,6 +197,31 @@ def _errorless_pending_frames(state: dict | None, frame_edit: dict | None) -> tu
     return blockers, unreadable
 
 
+def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
+    unsettled = record.get("has_unsettled_tasks") or record.get("state_unreadable")
+    if out_dir is None:
+        if unsettled:
+            raise ValueError("output directory is missing; cannot verify single-clip paid task state")
+        return b""
+    state_path = control.safe_output_child(out_dir, "state.json")
+    req_path = control.safe_inputs_child(out_dir, "request.json")
+    state, state_bad = _safe_read_state_json_dict(state_path) if state_path is not None else (None, True)
+    request, req_bad = _safe_read_json_dict(req_path) if req_path is not None else (None, True)
+    if state_bad or req_bad:
+        raise ValueError("single-clip state.json or inputs/request.json is unreadable; cannot verify paid task state")
+    if (state is None and (unsettled or request is not None or record.get("state_seeded"))
+            or unsettled and not (state or {}).get("task")):
+        raise ValueError("single-clip state.json is missing or incomplete; cannot verify paid task state")
+    if state:
+        task = state.get("task")
+        if (task is not None and (not isinstance(task, str) or not task.strip())
+                or state.get("submission_unknown") and not task
+                or task and not state.get("terminal_failed") and not state.get("h3")
+                and not (state.get("cny") is not None and control.has_nonempty_regular_file(out_dir, "clip.mp4"))):
+            raise ValueError("single-clip paid task state is incomplete; retrieve it before downgrading")
+    return hashlib.sha256(json.dumps((state, request), ensure_ascii=True).encode("ascii")).digest()
+
+
 def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
     """Read the same downgrade inputs during scanning and under the worker lock."""
     state_path = control.safe_output_child(out_dir, "state.json")
@@ -233,6 +258,10 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     req_doc, req_bad = _safe_read_json_dict(req_path)
     if req_bad:
         raise ValueError("inputs/request.json is unreadable; inspect before downgrading")
+    if not control.valid_reset_skipped_segments(req_doc or {}):
+        raise ValueError("inputs/request.json reset_skipped_segments is unreadable")
+    if (req_doc or {}).get("reset_skipped_segments"):
+        raise ValueError("inputs/request.json reset_skipped_segments must be resolved before downgrading")
     restore_op = (req_doc or {}).get("_restore_operation")
     restore_edit_name = _drain_restore_edit_name(restore_op)
 
@@ -415,6 +444,13 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         )
                         continue
 
+            elif record.get("kind") == "one" and not record.get("demo"):
+                try:
+                    fingerprint = _inspect_one(out_dir if out_state == "dir" else None, record)
+                except ValueError as exc:
+                    blockers.append(f"job {jid}: {exc}")
+                    continue
+
             if status in ("paused", "stopped") or restore_req is not None:
                 candidates.append((path, record, out_dir if out_state == "dir" else None, fingerprint, restore_req))
 
@@ -520,9 +556,12 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         ):
                             raise ValueError("output directory changed after preflight")
                         if fingerprint is not None:
-                            current_fingerprint, _ = _inspect_film(out_dir, current)
+                            if record.get("kind") == "one":
+                                current_fingerprint = _inspect_one(out_dir, current)
+                            else:
+                                current_fingerprint, _ = _inspect_film(out_dir, current)
                             if current_fingerprint != fingerprint:
-                                raise ValueError("film state or request changed after preflight")
+                                raise ValueError("state or request changed after preflight")
                     except ValueError as exc:
                         if lock_handle is not None:
                             lock_handle.close()

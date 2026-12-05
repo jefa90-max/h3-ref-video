@@ -81,7 +81,8 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
         "operation",
         ("pipeline", "frames", "frame", "segment", "assemble", "rewrite_segment", "rewrite_prompts"),
     )
-    drain_skip = bool(job.get("drain_only") if allow_missing_images is None else allow_missing_images)
+    drain_only = bool(job.get("drain_only"))
+    drain_skip = drain_only if allow_missing_images is None else allow_missing_images
     skip_images = bool(job["demo"] or drain_skip)
     verify_images = not drain_skip
     if job["kind"] == "one":
@@ -155,7 +156,7 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
             source.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
             try:
                 loaded = film.load(source, check_images=not skip_images, normalized_times=normalized_times)
-                planned = film.plan(loaded["shots"])
+                planned = film.plan(loaded["shots"], enforce_limit=not drain_only)
             except (SystemExit, ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise InputError("film_invalid", detail=str(exc)) from exc
         job["film"] = loaded
@@ -266,7 +267,7 @@ def needed_video_providers(job, env):
     state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed") and not (
-            drain_only and out and state.get("cny") is not None and has_local_clip(out, "clip.mp4")
+            drain_only and out and film.video_download_recorded(state) and has_local_clip(out, "clip.mp4")
         ):
             return [state.get("provider") or "runninghub"]
         if drain_only:
@@ -278,7 +279,7 @@ def needed_video_providers(job, env):
     providers = []
     inflight_providers = []
     with use_lang(job.get("lang")):
-        segments = film.plan(job["film"]["shots"])
+        segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
@@ -290,7 +291,7 @@ def needed_video_providers(job, env):
             records = {**records, **invalidated_map}
         has_blocker = any(
             not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
-                 and (records.get(str(s["idx"])) or {}).get("cny") is not None)
+                 and film.video_download_recorded(records.get(str(s["idx"])) or {}))
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
                 or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -303,7 +304,7 @@ def needed_video_providers(job, env):
             clip_done = bool(
                 out and segment["idx"] not in invalidated
                 and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
-                and rec.get("cny") is not None
+                and film.video_download_recorded(rec)
             )
             if not clip_done:
                 if rec.get("task") and not rec.get("terminal_failed"):
@@ -403,7 +404,7 @@ def resumable_comfyui_state(job, env):
     state, _ = read_json_safe(state_file, {}) if state_file is not None else ({}, bool(out))
     if job["kind"] == "one":
         if state.get("task") and not state.get("terminal_failed") and not (
-            drain_only and out and state.get("cny") is not None and has_local_clip(out, "clip.mp4")
+            drain_only and out and film.video_download_recorded(state) and has_local_clip(out, "clip.mp4")
         ):
             if (state.get("provider") or "runninghub") != "comfyui":
                 return [], False
@@ -419,7 +420,7 @@ def resumable_comfyui_state(job, env):
     saved_urls = []
     needs_pool = False
     with use_lang(job.get("lang")):
-        segments = film.plan(job["film"]["shots"])
+        segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         base_records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
@@ -431,7 +432,7 @@ def resumable_comfyui_state(job, env):
             records = {**records, **invalidated_map}
         has_blocker = any(
             not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
-                 and (records.get(str(s["idx"])) or {}).get("cny") is not None)
+                 and film.video_download_recorded(records.get(str(s["idx"])) or {}))
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
                 or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -446,7 +447,7 @@ def resumable_comfyui_state(job, env):
             clip_done = bool(
                 out and segment["idx"] not in invalidated
                 and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
-                and rec.get("cny") is not None
+                and film.video_download_recorded(rec)
             )
             if clip_done:
                 continue
@@ -488,7 +489,7 @@ def has_alternate_drain_work(job, video_providers, env):
         script = job["film"]
         planned_frame_keys = {
             f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
-            for segment in film.plan(script["shots"])
+            for segment in film.plan(script["shots"], enforce_limit=False)
             for picture in film.refs(script, segment, job["frames"])
             if picture["kind"] == "frame"
         }
@@ -510,6 +511,7 @@ def preflight(job, env):
     from h3ref.rewrite import is_rewritten, strip_h3_wrappers
     drain_only = bool(job.get("drain_only"))
     required = []
+    from .segments import has_local_clip
     from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = control.safe_output_child(out, "state.json") if out else None
@@ -520,7 +522,7 @@ def preflight(job, env):
     if job["kind"] == "one":
         h3 = state.get("h3") or (strip_h3_wrappers(job["prompt"]) if is_rewritten(job["prompt"]) else "")
         needs_rewrite = (not h3) and not drain_only
-        needs_vision = config.SUBTITLE_CHECKS_ENABLED and (job.get("check", False) or any(ord(ch) > 0x2E80 for ch in h3))
+        needs_vision = not drain_only and config.SUBTITLE_CHECKS_ENABLED and (job.get("check", False) or any(ord(ch) > 0x2E80 for ch in h3))
     else:
         from h3ref import frames
         from h3ref.i18n import use_lang
@@ -529,7 +531,7 @@ def preflight(job, env):
         raw_segs = state.get("segs")
         safe_segs = {k: v for k, v in raw_segs.items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
         with use_lang(job.get("lang")):
-            segments = film.plan(job["film"]["shots"])
+            segments = film.plan(job["film"]["shots"], enforce_limit=not drain_only)
             compositions = film.saved_compositions(safe_frames, reference_versions=film.frame_reference_versions(job["film"], segments, safe_frames))
             records = dict(job["_reconciled_segs"]) if "_reconciled_segs" in job else dict(safe_segs)
             invalidated = set()
@@ -538,8 +540,8 @@ def preflight(job, env):
                 invalidated = {int(idx) for idx in invalidated_map}
                 records = {**records, **invalidated_map}
             has_blocker = operation == "pipeline" and any(
-                not (out and s["idx"] not in invalidated and (out / "clips" / f"seg{s['idx'] + 1}.mp4").exists()
-                     and (records.get(str(s["idx"])) or {}).get("cny") is not None)
+                not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
+                     and film.video_download_recorded(records.get(str(s["idx"])) or {}))
                 and (
                     (records.get(str(s["idx"])) or {}).get("terminal_failed")
                     or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -595,30 +597,31 @@ def preflight(job, env):
         check_env = env
         if provider == "comfyui":
             saved_urls, needs_pool = resumable_comfyui_state(job, env)
-            if saved_urls:
+            if drain_only:
+                check_env = config.drain_video_env(env)
+                urls = list(saved_urls)
+                if needs_pool or not urls:
+                    urls.extend(config.video_settings(check_env)["comfyui_urls"])
+                if urls:
+                    endpoint_requirements = [
+                        video_provider_missing_keys(provider, config.drain_video_env(check_env, comfyui_urls=[url]))
+                        for url in dict.fromkeys(urls)
+                    ]
+                    if any(not missing for missing in endpoint_requirements):
+                        video_ready = True
+                    else:
+                        required.extend(key for missing in endpoint_requirements for key in missing)
+                    continue
+            elif saved_urls:
                 if not needs_pool:
-                    check_env = (
-                        config.drain_video_env(env, comfyui_urls=saved_urls)
-                        if drain_only
-                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(saved_urls)}
-                    )
+                    check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(saved_urls)}
                 elif env.get("COMFYUI_URL", "").strip():
                     try:
                         parsed_urls = config.parse_endpoint_urls(env["COMFYUI_URL"], "COMFYUI_URL")
                     except ValueError:
-                        if not drain_only:
-                            invalid("COMFYUI_URL", "[URL]", "choice")
-                        parsed_urls = []
+                        invalid("COMFYUI_URL", "[URL]", "choice")
                     merged_urls = list(dict.fromkeys([*parsed_urls, *saved_urls])) if parsed_urls else []
-                    check_env = (
-                        config.drain_video_env(env, comfyui_urls=merged_urls)
-                        if drain_only
-                        else {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
-                    )
-                elif drain_only:
-                    check_env = config.drain_video_env(env)
-            elif drain_only:
-                check_env = config.drain_video_env(env)
+                    check_env = {**env, "COMFYUI_URL": config.format_endpoint_urls(merged_urls)}
         missing = video_provider_missing_keys(provider, check_env)
         video_ready |= not missing
         required.extend(missing)

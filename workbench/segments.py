@@ -79,7 +79,7 @@ def staged_clip_ready(pending, staged, *, out_dir=None):
         return True
     if not pending.get('generated') and not (
         isinstance(staged, dict) and not staged.get('terminal_failed')
-        and staged.get('file') and staged.get('cny') is not None
+        and staged.get('file') and film.video_download_recorded(staged)
     ):
         return False
     if out_dir is None:
@@ -109,7 +109,7 @@ def _staged_edit_requires_recovery(pending, staged, *, out):
 
 
 def _staged_clip_uncommitted(staged):
-    return bool(not staged.get('terminal_failed') and (staged.get('file') or staged.get('cny') is not None))
+    return bool(not staged.get('terminal_failed') and (staged.get('file') or film.video_download_recorded(staged)))
 
 
 def pending_edit_locked(request, context):
@@ -670,9 +670,9 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
             archived_numbers.add(old_num)
             changed = True
     if drain_siblings and unapplied_plan and request and request.get('film'):
-        planned = film.plan(request['film']['shots'])
+        planned = film.plan(request['film']['shots'], enforce_limit=not _is_drain_only(request))
         has_blocker = any(
-            not (has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4") and (records.get(str(s['idx'])) or {}).get('cny') is not None)
+            not (has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4") and film.video_download_recorded(records.get(str(s['idx'])) or {}))
             and (
                 (records.get(str(s['idx'])) or {}).get('terminal_failed')
                 or ((records.get(str(s['idx'])) or {}).get('submission_unknown') and not (records.get(str(s['idx'])) or {}).get('task'))
@@ -686,7 +686,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
                 idx_key = str(s['idx'])
                 rec = dict(records.get(idx_key) or {})
                 clip_name = f"clips/seg{s['idx'] + 1}.mp4"
-                clip_ok = has_local_clip(out, clip_name) and rec.get('cny') is not None
+                clip_ok = has_local_clip(out, clip_name) and film.video_download_recorded(rec)
                 if not clip_ok and not task_unresolved(rec, out_dir=out, clip_path=clip_name):
                     rec['attempt_blocked'] = True
                     rec.setdefault('error', first_err)
@@ -702,7 +702,7 @@ def reconcile_pending_prompt_rewrite(out, request=None, *, clear_number=None, cl
     plan_data = read_json(plan_path, {})
     if (not plan_data or plan_data.get('applied')) and not redo_numbers:
         if clear_all and plan_path.exists():
-            plan_path.unlink(missing_ok=True)
+            control.safe_unlink_child(plan_path.parent, plan_path.name)
         return
     completed = {int(x) for x in (plan_data.get('completed') or [])}
     targets = list(plan_data.get('targets') or [])
@@ -718,7 +718,7 @@ def reconcile_pending_prompt_rewrite(out, request=None, *, clear_number=None, cl
         _sync_reconciled_prompt_files(out, prior_segs, next_records)
     if clear_all or not plan_data or plan_data.get('applied'):
         if clear_all and plan_path.exists():
-            plan_path.unlink(missing_ok=True)
+            control.safe_unlink_child(plan_path.parent, plan_path.name)
         return
     remove_numbers = set(archived_numbers)
     if clear_number is not None:
@@ -729,7 +729,7 @@ def reconcile_pending_prompt_rewrite(out, request=None, *, clear_number=None, cl
             errors.pop(str(removed), None)
         remaining = [item for item in targets if int(item.get('number', 0)) not in completed]
         if not remaining:
-            plan_path.unlink(missing_ok=True)
+            control.safe_unlink_child(plan_path.parent, plan_path.name)
         else:
             plan_data['targets'] = targets
             plan_data['errors'] = errors
@@ -801,7 +801,7 @@ def clip_paths(request, context=None):
     out = Path(request['output_dir'])
     context = context or read_context(request)
     return [visible_file(out, f"clips/seg{s['idx'] + 1}.mp4", context) or out / f"clips/seg{s['idx'] + 1}.mp4"
-            for s in film.plan(request['film']['shots'])]
+            for s in film.plan(request['film']['shots'], enforce_limit=False)]
 
 
 def assembly_status(request, context=None):
@@ -968,7 +968,7 @@ def _pending_source_edit(single_rw: dict, pending: dict, unapplied: dict) -> str
 def automatic_inputs(request, number, context):
     if number not in context['automatic']:
         if 'planned' not in context:
-            context['planned'] = film.plan(request['film']['shots'])
+            context['planned'] = film.plan(request['film']['shots'], enforce_limit=False)
         planned = context['planned']
         segment = planned[number - 1]
         raw_frames = context['state'].get('frames')
@@ -1032,7 +1032,7 @@ def has_local_clip(out, name):
 def task_unresolved(record, *, out_dir=None, clip_path=None):
     if not record.get('task') or record.get('terminal_failed'):
         return False
-    settled = record.get('file') and record.get('cny') is not None
+    settled = record.get('file') and film.video_download_recorded(record)
     return not settled or (clip_path is not None and not has_local_clip(out_dir, clip_path))
 
 
@@ -1062,7 +1062,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
     out = Path(request['output_dir'])
     context = context or read_context(request)
     if 'planned' not in context:
-        context['planned'] = film.plan(request['film']['shots'])
+        context['planned'] = film.plan(request['film']['shots'], enforce_limit=False)
     planned = context['planned']
     urls = {a['path']: a['url'] for a in artifacts if a['kind'] == 'video'}
     cards = []
@@ -1155,7 +1155,7 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
 
 
 def selected_segment(request, number):
-    planned = film.plan(request["film"]["shots"])
+    planned = film.plan(request["film"]["shots"], enforce_limit=not _is_drain_only(request))
     if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(planned):
         raise InputError("segment_number", number=number, count=len(planned))
     return planned[number - 1]
@@ -1345,7 +1345,7 @@ def prepare_regeneration(request, number, version, *, prompt=None, prompt_format
     out = Path(request['output_dir'])
     existing = read_json(out / 'inputs' / 'segment-edit.json', {})
     if existing and not existing.get('applied') and existing.get('number') != number:
-        reconcile_pending_segment(out, keep_pending=False, supersede=False)
+        reconcile_pending_segment(out, keep_pending=False, supersede=False, defer_unlink=True)
     elif preparation['previous'] != read_json(out / 'state.json', {'segs': {}}).get('segs', {}).get(str(number - 1), {}):
         job = film.Job(out)
         if str(number - 1) in job.state['segs']:
@@ -1355,11 +1355,25 @@ def prepare_regeneration(request, number, version, *, prompt=None, prompt_format
     reconcile_pending_prompt_rewrite(out, request, clear_number=number, archive_single_except=number, clear_all=True)
     if not (out / 'inputs' / 'assembly.json').exists() and not assembly_status(request)['pending']:
         record_assembly(request)
-    write_json(out / 'inputs' / 'segment-edit.json', preparation)
-    staged_state = control.safe_staged_state_path(out, preparation['revision'])
-    if staged_state is not None and not staged_state.exists():
-        staged_state.parent.mkdir(parents=True, exist_ok=True)
-        write_json(staged_state, {'frames': {}, 'segs': {}})
+    staged_dir = control.safe_staged_dir(out, preparation['revision'])
+    if staged_dir is None:
+        raise OSError("Unsafe staged segment directory")
+    if staged_dir.exists():
+        raise FileExistsError(f"Staged segment directory already exists: {staged_dir}")
+    control.safe_mkdir_child(out / 'inputs', staged_dir.name)
+    try:
+        write_json(staged_dir / 'state.json', {'frames': {}, 'segs': {}})
+        control.fsync_directory(staged_dir)
+        control.fsync_directory(out / 'inputs')
+        write_json(out / 'inputs' / 'segment-edit.json', preparation)
+    except BaseException:
+        try:
+            control.safe_unlink_child(staged_dir, 'state.json')
+            with control._safe_child_location(out / 'inputs', staged_dir.name) as (child, dfd):
+                os.rmdir(child, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
     return preparation['revision']
 
 
@@ -1492,7 +1506,10 @@ def _regenerate(request):
                 film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
                 if has_local_clip(staged.dir, f"clips/{candidate.name}") and not has_local_clip(staged.dir, f"clips/{candidate_tail.name}"):
                     media.last_frame(candidate, candidate_tail)
-                film.stage_check(staged, request["film"], [segment])
+                if not _is_drain_only(request):
+                    pause_check = control.make_pause_checker(out)
+                    check_kw = {"should_pause": pause_check} if pause_check is not None else {}
+                    film.stage_check(staged, request["film"], [segment], **check_kw)
             already_generated = False
         if not already_generated:
             if (not has_local_clip(staged.dir, f"clips/{candidate.name}") or media.duration(candidate) <= 0
@@ -1722,7 +1739,7 @@ def _validate_rewrite_json_size(payload: dict, *, field: str = 'prompt') -> None
         )
 
 
-def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None, prompt_version=None, edited=None):
+def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None, prompt_version=None, edited=None, defer_unlink=False):
     selected_segment(request, number)
     out = Path(request['output_dir'])
     context = read_context(request)
@@ -1771,10 +1788,11 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
         'errors': {},
         'applied': False,
     }, field='prompt')
+    unlink_segment_edit = False
     existing_seg = read_json(out / 'inputs' / 'segment-edit.json', {})
     if existing_seg and not existing_seg.get('applied'):
         if existing_seg.get('number') != number:
-            reconcile_pending_segment(out, keep_pending=False, supersede=False)
+            unlink_segment_edit = reconcile_pending_segment(out, keep_pending=False, supersede=False, defer_unlink=defer_unlink)
         else:
             if not current:
                 idx_str = str(number - 1)
@@ -1798,7 +1816,9 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
                     cur_rec.pop('live_progress', None)
                     fjob.state['segs'][idx_str] = cur_rec
                     fjob.save()
-            (out / 'inputs' / 'segment-edit.json').unlink(missing_ok=True)
+            unlink_segment_edit = True
+            if not defer_unlink:
+                control.safe_unlink_child(out / 'inputs', 'segment-edit.json')
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=number, clear_all=True)
     latest_rec = read_json(out / 'state.json', {'segs': {}}).get('segs', {}).get(str(number - 1), {})
     rewrite_doc = {
@@ -1811,10 +1831,10 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     }
     _validate_rewrite_json_size(rewrite_doc, field='prompt')
     write_json(out / 'inputs' / 'prompt-rewrite.json', rewrite_doc)
-    return revision
+    return (revision, unlink_segment_edit) if defer_unlink else revision
 
 
-def prepare_rewrite_prompts(request, scope='missing'):
+def prepare_rewrite_prompts(request, scope='missing', *, defer_unlink=False):
     if scope not in ('missing', 'all'):
         raise InputError('segment_value', field='scope', value=json.dumps(scope, ensure_ascii=False)[:100],
                          expected=message('segment_expected_scope', request['lang']))
@@ -1886,10 +1906,13 @@ def prepare_rewrite_prompts(request, scope='missing'):
         for item in preview_targets
     )
     _validate_projected_state_json_size(out, batch_delta, field='prompt')
+    unlink_segment_edit = False
     if raw_pending and not raw_pending.get('applied'):
-        reconcile_pending_segment(out, keep_pending=False, supersede=False)
+        unlink_segment_edit = reconcile_pending_segment(out, keep_pending=False, supersede=False, defer_unlink=defer_unlink)
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
     context = read_context(request)
+    if unlink_segment_edit:
+        context['pending'] = {}
     rewrite_doc = {
         'mode': 'batch',
         'scope': scope,
@@ -1901,7 +1924,7 @@ def prepare_rewrite_prompts(request, scope='missing'):
     }
     _validate_rewrite_json_size(rewrite_doc, field='prompt')
     write_json(out / 'inputs' / 'prompt-rewrite.json', rewrite_doc)
-    return revision
+    return (revision, unlink_segment_edit) if defer_unlink else revision
 
 
 def _execute_rewrite_targets(request):
@@ -2017,7 +2040,7 @@ def _execute_rewrite_targets(request):
             _write_text_atomic(out / 'prompts' / f'seg{number}.zh.txt', zh_text)
             _write_text_atomic(out / 'prompts' / f'seg{number}.h3.txt', h3_text)
             if unlink_seg_edit:
-                (out / 'inputs' / 'segment-edit.json').unlink(missing_ok=True)
+                control.safe_unlink_child(out / 'inputs', 'segment-edit.json')
             completed.add(number)
             (plan_data.get('errors') or {}).pop(str(number), None)
             plan_data['completed'] = sorted(completed)

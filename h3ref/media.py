@@ -99,4 +99,4 @@ def join(paths: list[Path], out: Path):
         tmp = Path(tmp_dir) / "joined.mp4"
         ff(*args, "-filter_complex", ";".join(chains), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "18", "-preset", "fast",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp))
-        control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
+        control.publish_staged_regular_file(tmp, out)

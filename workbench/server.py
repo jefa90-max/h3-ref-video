@@ -478,6 +478,7 @@ def create_app(storage=None, env_path=None):
         return False
 
     def _write_correlation_trace(instance, endpoint_name, exc, identifier=None, number=None):
+        endpoint_name = "".join(char for char in str(endpoint_name)[:256] if char.isprintable())
         trace = "; ".join(
             f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
             for frame in traceback.extract_tb(exc.__traceback__)[-5:]
@@ -490,8 +491,17 @@ def create_app(storage=None, env_path=None):
             )
             return
         try:
-            with (storage / "server.log").open("a", encoding="utf-8") as log:
-                log.write(f"correlation={instance} endpoint={endpoint_name} error={type(exc).__name__} trace={trace}\n")
+            with control._safe_child_location(storage, "server.log") as (child, dfd):
+                flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                fd = os.open(child, flags, 0o600, dir_fd=dfd)
+                with os.fdopen(fd, "a", encoding="utf-8") as log:
+                    opened = os.fstat(log.fileno())
+                    current = os.lstat(child, dir_fd=dfd)
+                    if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(current.st_mode)
+                            or not os.path.samestat(opened, current)
+                            or (dfd is None and control._has_symlink_ancestor(Path(child)))):
+                        raise OSError("Unsafe server.log")
+                    log.write(f"correlation={instance} endpoint={endpoint_name} error={type(exc).__name__} trace={trace}\n")
         except OSError:
             app.logger.error("Cannot write trace %s", instance)
 

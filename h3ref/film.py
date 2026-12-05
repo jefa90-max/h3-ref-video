@@ -124,7 +124,7 @@ def _load_script(film, path, *, check_images=True, normalized_times=False):
     return film
 
 
-def plan(shots: list[dict], max_len: int = config.MAX_SECONDS) -> list[dict]:
+def plan(shots: list[dict], max_len: int = config.MAX_SECONDS, *, enforce_limit: bool = True) -> list[dict]:
     """Segments of at most `max_len` seconds, cut at shot boundaries, about the same length each."""
     total = float(shots[-1]["end"])
     n = max(1, math.ceil(total / max_len))
@@ -142,9 +142,10 @@ def plan(shots: list[dict], max_len: int = config.MAX_SECONDS) -> list[dict]:
         a, b = float(group[0]["start"]), float(group[-1]["end"])
         out.append({"idx": i, "start": a, "end": b, "shots": group,
                     "seconds": max(config.MIN_SECONDS, min(max_len, int(math.ceil(b - a - 0.25))))})
-    limit_segs = config.max_segments()
-    if len(out) > limit_segs:
-        raise SystemExit(f"分段数不能超过 {limit_segs}（当前 {len(out)}）")
+    if enforce_limit:
+        limit_segs = config.max_segments()
+        if len(out) > limit_segs:
+            raise SystemExit(f"分段数不能超过 {limit_segs}（当前 {len(out)}）")
     return out
 
 
@@ -343,8 +344,12 @@ class Job:
         self.lock = threading.RLock()
         self.preflight_override = None
 
-    def save(self):
+    def save(self, *, durable=False):
         with self.lock:
+            if durable:
+                control.atomic_write_text_safe(self.file, json.dumps(self.state, ensure_ascii=False, indent=1))
+                control.fsync_directory(self.dir)
+                return
             tmp = self.file.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding="utf-8")
             config.atomic_replace(tmp, self.file, sleep=time.sleep)
@@ -438,9 +443,13 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
         job.put('frames', key, error=reason, moderation_error=exc.reason if isinstance(exc, frames.ContentPolicyError) else None)
         job.log('frame failed', key, reason)
 
+    worker_paused = threading.Event()
+
     def draw(key, text, references, task):
         out = job.dir / 'frames' / f'{key}.png'
-        if not task and (drain_only or (pause_check is not None and pause_check())):
+        if not task and (drain_only or worker_paused.is_set() or (pause_check is not None and pause_check())):
+            if not drain_only:
+                worker_paused.set()
             return
         try:
             with control.admission_scope(pause_check if not task else None):
@@ -450,6 +459,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
             job.put('frames', key, file=str(out), cny=cny, error=None, moderation_error=None)
             job.log('frame', key, f'¥{cny:.3f}')
         except control.JobPaused:
+            worker_paused.set()
             return
         except config.MissingConfiguration as exc:
             if not drain_only:
@@ -596,7 +606,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
         if not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
         or frames.task_pending(job.state['frames'].get(_frame_key(i, j), {}))
     ]
-    if (paused or (pause_check is not None and pause_check())) and incomplete:
+    if (paused or worker_paused.is_set() or (pause_check is not None and pause_check())) and incomplete:
         raise control.JobPaused(control_path=control.control_file(job.dir))
     if drain_only and any(
         not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
@@ -643,7 +653,7 @@ def segment_resume_prompt(record, script, segment, pictures, count, compositions
 def frozen_segment(record: dict) -> bool:
     return bool(record.get('task') or record.get('submission_unknown') or record.get('terminal_failed')
                 or record.get('attempt_blocked')
-                or (record.get('file') and record.get('cny') is not None))
+                or (record.get('file') and video_download_recorded(record)))
 
 
 def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict, *, should_pause=None):
@@ -847,7 +857,7 @@ def _generate_segment(
     i = seg["idx"]
     out = job.dir / "clips" / f"seg{i + 1}.mp4"
     rec = job.state["segs"].get(str(i)) or {}
-    if rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
+    if video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
         return rec
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
@@ -1060,9 +1070,11 @@ def _generate_segment(
             cur.pop("clip_prompts", None)
             cur.pop("manual_rewrite", None)
             cur.update(file=str(out), cny=st["cny"], coins=st.get("coins"), run_s=st.get("run_seconds"),
+                       billing_complete=st.get("billing_complete", True),
                        wall_s=round(time.time() - float(rec.get("submitted") or time.time())), error=None, **extra_provider)
             job.save()
-        job.log("done", f"seg{i + 1}", f"¥{st['cny']:.3f}", f"{st.get('run_seconds')} s on the GPU")
+        cost_label = f"¥{st['cny']:.3f}" if st.get("billing_complete", True) and st["cny"] is not None else "—"
+        job.log("done", f"seg{i + 1}", cost_label, f"{st.get('run_seconds')} s on the GPU")
         return job.state["segs"][str(i)]
     finally:
         if node_pool is not None:
@@ -1076,14 +1088,14 @@ def _has_inflight_task(job: Job, seg: dict) -> bool:
     rec = job.state["segs"].get(str(seg["idx"])) or {}
     clip = f"clips/seg{seg['idx'] + 1}.mp4"
     return bool(rec.get("task") and not rec.get("terminal_failed")
-                and not (rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, clip)))
+                and not (video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, clip)))
 
 
 def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         clip = f"clips/seg{seg['idx'] + 1}.mp4"
-        if rec.get("cny") is not None and control.has_nonempty_regular_file(job.dir, clip):
+        if video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, clip):
             continue
         if rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")) or rec.get("attempt_blocked"):
             return seg
@@ -1094,7 +1106,7 @@ def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         clip = f"clips/seg{seg['idx'] + 1}.mp4"
-        if rec.get("cny") is None or not control.has_nonempty_regular_file(job.dir, clip):
+        if not video_download_recorded(rec) or not control.has_nonempty_regular_file(job.dir, clip):
             return False
     return True
 
@@ -1196,7 +1208,7 @@ def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mod
         if vcfg["provider"] == "comfyui" and len(vcfg["comfyui_urls"]) > 1:
             pending_new = [
                 s for s in other_segs
-                if (job.state["segs"].get(str(s["idx"])) or {}).get("cny") is None
+                if not video_download_recorded(job.state["segs"].get(str(s["idx"])) or {})
                 or not control.has_nonempty_regular_file(job.dir, f"clips/seg{s['idx'] + 1}.mp4")
             ]
             if pending_new or inflight_segs:
@@ -1330,7 +1342,7 @@ def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mod
             raise control.JobPaused(control_path=control.control_file(job.dir))
 
 
-def stage_check(job: Job, film: dict, segs: list[dict]):
+def stage_check(job: Job, film: dict, segs: list[dict], *, should_pause=None):
     """Burned-subtitle check on every segment with lines (and every segment when the film has any lines)."""
     if not config.SUBTITLE_CHECKS_ENABLED:
         return
@@ -1338,14 +1350,17 @@ def stage_check(job: Job, film: dict, segs: list[dict]):
         isinstance(s.get("line"), str) and s["line"].strip() for s in film["shots"]
     ):
         return
-    total_segments = len(plan(film["shots"]))
+    total_segments = len(plan(film["shots"], enforce_limit=False))
+    pause_kw = {"should_pause": should_pause} if should_pause is not None else {}
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         if "subtitles" in rec or not rec.get("file"):
             continue
         job.log("check", message("subtitle_check_start", number=seg["idx"] + 1, total=total_segments))
         try:
-            res = check.subtitles(Path(rec["file"]))
+            res = check.subtitles(Path(rec["file"]), **pause_kw)
+        except control.JobPaused:
+            raise
         except Exception as exc:                        # a check that can't run is reported, not fatal
             res = {"checked": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         job.put("segs", str(seg["idx"]), subtitles=res)
@@ -1506,11 +1521,14 @@ def _render_report_preflight(result, script, unknown):
 def report(job: Job, film: dict, segs: list[dict], mode: str, final: Path) -> Path:
     fr = sum(float(r.get("cny") or 0) for r in job.state["frames"].values())
     gen = sum(float(r.get("cny") or 0) for r in job.state["segs"].values())
+    billing_complete = all(r.get("billing_complete") is not False for r in job.state["segs"].values())
+    video_cost = f"¥{gen:.2f}" if billing_complete else "—"
+    total_cost = f"¥{fr + gen:.2f}" if billing_complete else "—"
     gpu = sum(float(r.get("run_s") or 0) for r in job.state["segs"].values())
     wall = time.time() - float(job.state.get("t_start") or time.time())
     lines = [f"# {film.get('title') or job.dir.name}", "",
              f"成片 `{final.name}`，{media.duration(final):.1f} 秒，{len(segs)} 段，分镜图模式 {mode}。", "",
-             f"花费：分镜图 {len(job.state['frames'])} 张 ¥{fr:.2f}，H3 生成 ¥{gen:.2f}，合计 ¥{fr + gen:.2f}；"
+             f"花费：分镜图 {len(job.state['frames'])} 张 ¥{fr:.2f}，H3 生成 {video_cost}，合计 {total_cost}；"
              f"GPU {gpu / 60:.1f} 分钟，这次运行墙钟 {wall / 60:.0f} 分钟（续跑只算这一次）。", ""]
     lines += preflight_report_lines(job, film)
     subs = [s for s in segs if (job.state["segs"].get(str(s["idx"])) or {}).get("subtitles", {}).get("burned_text")]
@@ -1521,11 +1539,16 @@ def report(job: Job, film: dict, segs: list[dict], mode: str, final: Path) -> Pa
     for s in segs:
         r = job.state["segs"].get(str(s["idx"])) or {}
         sub = r.get("subtitles") or {}
-        lines.append(f"| {s['idx'] + 1} | {_num(s['start'])}–{_num(s['end'])} | {len(r.get('pics') or [])} | ¥{float(r.get('cny') or 0):.3f} | "
+        cost = "—" if r.get("billing_complete") is False else f"¥{float(r.get('cny') or 0):.3f}"
+        lines.append(f"| {s['idx'] + 1} | {_num(s['start'])}–{_num(s['end'])} | {len(r.get('pics') or [])} | {cost} | "
                      f"{r.get('run_s') or ''} | {'烧字幕：' + sub.get('text', '') if sub.get('burned_text') else ('干净' if sub.get('checked') else '—')} |")
     p = job.dir / "report.md"
     control.atomic_write_text_safe(p, "\n".join(lines) + "\n")
     return p
+
+
+def video_download_recorded(record: dict) -> bool:
+    return record.get("cny") is not None or record.get("billing_complete") is False
 
 
 def _segment_task_unresolved(rec: dict, *, job_dir: Path | None = None, clip_path: str | None = None) -> bool:
@@ -1535,7 +1558,7 @@ def _segment_task_unresolved(rec: dict, *, job_dir: Path | None = None, clip_pat
         return True
     if not rec.get("task") or rec.get("terminal_failed"):
         return False
-    return (not (rec.get("file") and rec.get("cny") is not None)
+    return (not (rec.get("file") and video_download_recorded(rec))
             or (job_dir is not None and clip_path is not None and not control.has_nonempty_regular_file(job_dir, clip_path)))
 
 
@@ -1563,16 +1586,24 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
 
 def invalidate_segments(job: Job, mode: str, redo: list[int] | None) -> list[int]:
     """Apply --redo and return the segment numbers preserved for paid task recovery."""
+    clips = job.dir / "clips"
+    if control._has_symlink_ancestor(clips) or (clips.exists() and not clips.is_dir()):
+        raise OSError(f"Unsafe clips directory: {clips}")
     skipped = []
+    invalidated = []
     for k, rec in invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir).items():
         number = int(k) + 1
         if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{number}.mp4"):
             skipped.append(number)
             continue
-        job.state["segs"][k] = rec
-        (job.dir / "clips" / f"seg{number}.mp4").unlink(missing_ok=True)
-        (job.dir / "clips" / f"seg{number}-last.jpg").unlink(missing_ok=True)
-    job.save()
+        for filename in (f"seg{number}.mp4", f"seg{number}-last.jpg"):
+            control.safe_child_exists(clips, filename)
+        invalidated.append((k, rec, number))
+    job.state["segs"].update((key, record) for key, record, _ in invalidated)
+    job.save(durable=bool(invalidated))
+    for _, _, number in invalidated:
+        control.safe_unlink_child(clips, f"seg{number}.mp4")
+        control.safe_unlink_child(clips, f"seg{number}-last.jpg")
     return sorted(skipped)
 
 
@@ -1645,7 +1676,7 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
             rec_dict = staged_rec or {}
             if _segment_task_unresolved(rec_dict, job_dir=staged_file.parent, clip_path=f"clips/seg{number}.mp4"):
                 return pending_path
-            if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or rec_dict.get("cny") is not None):
+            if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or video_download_recorded(rec_dict)):
                 return pending_path
     frame_pending_path = job_dir / "inputs" / "frame-edit.json"
     safe_frame_pending = control.safe_inputs_child(job_dir, "frame-edit.json")
@@ -1703,7 +1734,7 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
     script = preflight.read_script(source)
     candidate = _preflight_candidate(job, source, script=script, normalized_times=normalized_times)
     film = _load_script(script, source, check_images=not drain_only, normalized_times=normalized_times)
-    segs = plan(film["shots"])
+    segs = plan(film["shots"], enforce_limit=not drain_only)
     pics = {s["idx"]: refs(film, s, mode) for s in segs}
     _publish_preflight(job, *candidate, normalized_times=normalized_times)
     paused_at_start = bool(pause_check is not None and pause_check())
@@ -1728,7 +1759,7 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
     try:
         failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize, **frame_kw)
     except control.JobPaused:
-        if (drain_only or (pause_check is not None and pause_check())) and any(_has_inflight_task(job, s) for s in segs):
+        if any(_has_inflight_task(job, s) for s in segs):
             stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
         raise
     if failures:
@@ -1775,7 +1806,8 @@ def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo:
     job.log("assemble", message("film_assembly_start", count=len(segs)))
     media.join([Path(job.state["segs"][str(s["idx"])]["file"]) for s in segs], final)
     job.log("assembled", message("film_assembly_done", path=final))
-    stage_check(job, film, segs)
+    if not drain_only:
+        stage_check(job, film, segs, **frame_kw)
     rep = report(job, film, segs, mode, final)
     job.log("film", final, "report", rep)
     return final

@@ -4,12 +4,14 @@ import json
 import shutil
 import subprocess
 import sys
-import uuid
+import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from h3ref import config, control, film, media, rewrite
+from h3ref import control, film, media, rewrite
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 
@@ -31,15 +33,28 @@ def demo_h3_prompt(n_images: int, seconds: float, aspect: str, number: int) -> s
     return "\n\n".join(f"{name}:\n{parts[name]}" for name in rewrite.SECTIONS)
 
 
-def _staged_file(target: Path, staging_dir: Path | None = None) -> Path:
-    target = Path(target)
-    suffix = target.suffix or ".bin"
-    if staging_dir is not None:
-        stage_root = Path(staging_dir)
-        stage_root.mkdir(parents=True, exist_ok=True)
-        return stage_root / f"{target.stem}-{uuid.uuid4().hex[:8]}{suffix}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    return target.with_name(f".{target.stem}-{uuid.uuid4().hex[:8]}{suffix}")
+def _ensure_directory(directory: Path) -> None:
+    if control._has_symlink_ancestor(directory):
+        raise OSError(f"Unsafe demo directory: {directory}")
+    if not directory.exists():
+        if directory.parent == directory:
+            raise OSError(f"Missing demo root directory: {directory}")
+        _ensure_directory(directory.parent)
+        control.safe_mkdir_child(directory.parent, directory.name)
+    elif not directory.is_dir():
+        raise OSError(f"Unsafe demo directory: {directory}")
+
+
+@contextmanager
+def _staged_file(target: Path, staging_dir: Path | None = None):
+    _ensure_directory(target.parent)
+    control.safe_child_exists(target.parent, target.name)
+    stage_root = Path(staging_dir) if staging_dir is not None else target.parent
+    _ensure_directory(stage_root)
+    with tempfile.TemporaryDirectory(prefix=".demo-", dir=stage_root) as temporary:
+        staged = Path(temporary) / target.name
+        yield staged
+        control.publish_staged_regular_file(staged, target)
 
 
 def placeholder(path, label, aspect, *, staging_dir: Path | None = None):
@@ -50,36 +65,34 @@ def placeholder(path, label, aspect, *, staging_dir: Path | None = None):
     draw.rectangle((16, 16, size[0] - 16, size[1] - 16), outline="#74c9ad", width=2)
     draw.text((32, size[1] // 2 - 20), "DEMO / OFFLINE", fill="white")
     draw.text((32, size[1] // 2 + 6), label, fill="#74c9ad")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = _staged_file(path, staging_dir=staging_dir)
-    try:
+    with _staged_file(path, staging_dir=staging_dir) as staged:
         image.save(staged)
-        config.atomic_replace(staged, path)
-    finally:
-        staged.unlink(missing_ok=True)
     return path
 
 
 def render_clip(output, seconds, aspect, label):
     output = Path(output)
+    _ensure_directory(output.parent)
+    control.safe_child_exists(output.parent, output.name)
     still = placeholder(output.with_suffix(".png"), label, aspect)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staged = _staged_file(output)
-    try:
+    _render_still(still, output, seconds)
+
+
+def _render_still(still, output, seconds, *, staging_dir=None):
+    control.safe_child_exists(still.parent, still.name)
+    with _staged_file(output, staging_dir=staging_dir) as staged:
         subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-i", str(still),
              "-t", str(seconds), "-r", "24", "-c:v", "libx264", "-preset", "ultrafast",
              "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(staged)],
             check=True, timeout=120,
         )
-        config.atomic_replace(staged, output)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def run(request):
     out = Path(request["output_dir"])
     staging_dir = out / "inputs" / ".staging"
+    _ensure_directory(staging_dir)
     lang = request["lang"]
     log = lambda key, **values: print(message(key, lang, **values), flush=True)
     log("demo_start")
@@ -100,22 +113,23 @@ def run(request):
         control.atomic_write_bytes_safe(source, json.dumps(script, ensure_ascii=False, indent=2).encode("utf-8"))
         with use_lang(lang):
             film.log_created_preflight(film.Job(out), out / "inputs" / "film.json")
+        from .storyboard import load_film_safe
         try:
-            script = film.load(source, normalized_times=True)
-        except (SystemExit, film.FilmValidationError) as exc:
+            script = load_film_safe(out, source.name, normalized_times=True)
+        except (OSError, SystemExit, ValueError, film.FilmValidationError) as exc:
             raise InputError("film_invalid", detail=str(exc)) from exc
         segments = film.plan(script["shots"])
         aspect = script["aspect"]
         for segment in segments:
             pics = film.refs(script, segment, mode)
             prompt = film.compile_prompt(script, segment, pics, len(segments))
-            (out / "prompts").mkdir(exist_ok=True)
-            (out / "prompts" / f"seg{segment['idx'] + 1}.zh.txt").write_text(prompt, encoding="utf-8")
+            control.safe_mkdir_child(out, "prompts")
+            control.atomic_write_text_safe(out / "prompts" / f"seg{segment['idx'] + 1}.zh.txt", prompt)
             for picture in pics:
                 if picture["kind"] == "frame":
                     name = f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
                     path = out / "frames" / f"{name}.png"
-                    if not path.exists():
+                    if not control.safe_child_exists(path.parent, path.name):
                         control.check_pause(out)
                         placeholder(path, name, aspect, staging_dir=staging_dir)
                     frames_count += 1
@@ -124,7 +138,7 @@ def run(request):
         aspect = request["aspect"]
         segments = [{"idx": 0, "seconds": request["seconds"]}]
     log("demo_plan", segments=len(segments), frames=frames_count)
-    (out / "plan.json").write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+    control.atomic_write_json_safe(out / "plan.json", segments)
     if request["kind"] == "film":
         from .storyboard import frame_records, plan
         from .jobs import _validate_json_payload_size, write_json
@@ -143,34 +157,30 @@ def run(request):
         for segment in segments:
             control.check_pause(out)
             name = f"seg{segment['idx'] + 1}"
-            frame_paths = sorted(p for p in (out / "frames").glob(f"s{segment['idx'] + 1}-*.png") if not p.name.startswith("."))
-            revision = hashlib.sha256(b"".join(p.read_bytes() for p in frame_paths)).hexdigest()[:6]
+            digest = hashlib.sha256()
+            frame_dir = out / "frames"
+            try:
+                names = control.safe_list_children(frame_dir)
+            except FileNotFoundError:
+                names = []
+            prefix = f"s{segment['idx'] + 1}-"
+            for filename in sorted(name for name in names if name.startswith(prefix) and name.endswith(".png")):
+                fd, _ = control.open_safe_regular_file(frame_dir, filename)
+                with os.fdopen(fd, "rb") as frame:
+                    for chunk in iter(lambda: frame.read(256 * 1024), b""):
+                        digest.update(chunk)
+            revision = digest.hexdigest()[:6]
             still = placeholder(out / "inputs" / f"demo-{name}.png", f"{name} / {revision}", aspect, staging_dir=staging_dir)
             clip = out / "clips" / f"{name}.mp4"
-            clip.parent.mkdir(exist_ok=True)
-            staged_clip = _staged_file(clip, staging_dir=staging_dir)
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-i", str(still),
-                     "-t", str(segment["seconds"]), "-r", "24", "-c:v", "libx264", "-preset", "ultrafast",
-                     "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(staged_clip)],
-                    check=True, timeout=120,
-                )
-                config.atomic_replace(staged_clip, clip)
-            finally:
-                staged_clip.unlink(missing_ok=True)
+            _render_still(still, clip, segment["seconds"], staging_dir=staging_dir)
             tail_target = clip.with_name(f"{name}-last.jpg")
-            staged_tail = _staged_file(tail_target, staging_dir=staging_dir)
-            try:
+            with _staged_file(tail_target, staging_dir=staging_dir) as staged_tail:
                 media.last_frame(clip, staged_tail)
-                config.atomic_replace(staged_tail, tail_target)
-            finally:
-                staged_tail.unlink(missing_ok=True)
             clips.append(clip)
             log("demo_clip", name=name)
         control.check_pause(out)
         final = out / ("film.mp4" if request["kind"] == "film" else "clip.mp4")
-        if request["kind"] == "film" and (out / "state.json").is_file():
+        if request["kind"] == "film" and control.safe_child_exists(out, "state.json"):
             fjob = film.Job(out)
             changed_demo = False
             for segment in segments:
@@ -182,12 +192,7 @@ def run(request):
             if changed_demo:
                 fjob.save()
         if len(clips) == 1:
-            staged_final = _staged_file(final, staging_dir=staging_dir)
-            try:
-                shutil.copyfile(clips[0], staged_final)
-                config.atomic_replace(staged_final, final)
-            finally:
-                staged_final.unlink(missing_ok=True)
+            control.atomic_copy_regular_file(clips[0].parent, clips[0].name, final)
         else:
             media.join(clips, final)
     else:
@@ -200,12 +205,7 @@ def run(request):
             notes = film.preflight_report_lines(film.Job(out), script)
         if notes:
             report = report.rstrip() + "\n\n" + "\n".join(notes)
-    staged_report = _staged_file(out / "report.md", staging_dir=staging_dir)
-    try:
-        staged_report.write_text(report, encoding="utf-8")
-        config.atomic_replace(staged_report, out / "report.md")
-    finally:
-        staged_report.unlink(missing_ok=True)
+    control.atomic_write_text_safe(out / "report.md", report)
     log("demo_done", path=out / "report.md")
 
 

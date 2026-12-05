@@ -63,14 +63,14 @@ def load_film_safe(out: Path, filename: str, *, check_images: bool = True, norma
     return film._load_script(raw_doc, safe_source, check_images=check_images, normalized_times=normalized_times)
 
 
-def plan(request, check_images=True, *, records=None):
+def plan(request, check_images=True, *, records=None, enforce_limit=False):
     out = Path(request["output_dir"])
     source_name = "demo-film.json" if request["demo"] else "film.json"
     try:
         script = load_film_safe(out, source_name, check_images=check_images, normalized_times=True)
     except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
-    segments = film.plan(script["shots"])
+    segments = film.plan(script["shots"], enforce_limit=enforce_limit)
     resolve_cache: dict[str, str] = {}
     pictures = {s["idx"]: film.refs(script, s, request["frames"], resolve_cache=resolve_cache) for s in segments}
     wanted = [(s["idx"], p["shot"]) for s in segments for p in pictures[s["idx"]] if p["kind"] == "frame"]
@@ -317,15 +317,28 @@ def review_state(out, *, strict: bool = False):
         request, req_bad = read_json_safe(req_path, {})
         if strict and req_bad:
             raise OSError(f"Unreadable request.json: {req_path}")
+    skipped_valid = control.valid_reset_skipped_segments(request)
+    if skipped_valid and request.get("reset_skipped_segments"):
+        try:
+            script = request.get("film")
+            if not isinstance(script, dict) or not script.get("shots"):
+                source = "demo-film.json" if request.get("demo") else "film.json"
+                script = load_film_safe(out_path, source, check_images=False, normalized_times=True)
+            total = len(film.plan(script["shots"], enforce_limit=False))
+            skipped_valid = control.valid_reset_skipped_segments(request, total)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError, SystemExit):
+            skipped_valid = False
+    if not skipped_valid:
+        if strict:
+            raise OSError(f"Invalid reset_skipped_segments in {req_path}")
+        return saved
     if request.get("operation") == "pipeline" and request.get("reset_applied"):
         raw_redo = request.get("redo")
         applied = {x for x in raw_redo if isinstance(x, int) and not isinstance(x, bool)} if isinstance(raw_redo, list) else set()
-        skipped = request.get("reset_skipped_segments")
-        dirty = [number for number in saved["dirty_segments"] if number not in applied]
-        if isinstance(skipped, list):
-            # A chained reset may skip a downstream clip that was not itself edited.
-            dirty = sorted(set(dirty).union(number for number in skipped if isinstance(number, int) and not isinstance(number, bool)))
-        saved["dirty_segments"] = dirty
+        skipped = request.get("reset_skipped_segments", [])
+        dirty = {number for number in saved["dirty_segments"] if number not in applied}
+        # A chained reset may skip a downstream clip that was not itself edited.
+        saved["dirty_segments"] = sorted(dirty.union(skipped))
     return saved
 
 
@@ -348,7 +361,7 @@ def review_status(request, descriptions):
     script = request["film"]
     signature = json.dumps([script, request["frames"], versions], ensure_ascii=False, sort_keys=True)
     version = hashlib.sha256(signature.encode()).hexdigest()
-    segments = film.plan(script["shots"])
+    segments = film.plan(script["shots"], enforce_limit=False)
     total = sum(p["kind"] == "frame" for segment in segments for p in film.refs(script, segment, request["frames"]))
     has_frames = total > 0
     ready = (not active_pending and len(descriptions) == total
@@ -497,6 +510,10 @@ def run(request):
     operation = request["operation"]
     out = Path(request["output_dir"])
     drain_only = _is_drain_only(request)
+    if not control.valid_reset_skipped_segments(request):
+        raise OSError("Invalid reset_skipped_segments in request.json")
+    if request.get("reset_skipped_segments"):
+        review_state(out, strict=True)
     drain_no_assemble = bool(
         request.get("drain_no_assemble") or os.environ.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") == "1"
     )
@@ -506,7 +523,7 @@ def run(request):
         from .demo import run as demo_run
         demo_run(request)
     elif operation == "frames":
-        script, segments, pictures, _ = plan(request, check_images=not drain_only)
+        script, segments, pictures, _ = plan(request, check_images=not drain_only, enforce_limit=not drain_only)
         job = film.Job(out)
         film.log_created_preflight(job, out / "inputs" / "film.json")
         optimize = bool(request.get("optimize_storyboard", True))
@@ -528,8 +545,8 @@ def run(request):
                 planned_count = len(film.plan(request["film"]["shots"]))
             elif (out / "inputs" / "film.json").is_file():
                 try:
-                    planned_count = len(film.plan(film.load(out / "inputs" / "film.json", check_images=False, normalized_times=True)["shots"]))
-                except (SystemExit, film.FilmValidationError) as exc:
+                    planned_count = len(film.plan(load_film_safe(out, "film.json", check_images=False, normalized_times=True)["shots"]))
+                except (OSError, SystemExit, ValueError, film.FilmValidationError) as exc:
                     raise InputError("film_invalid", detail=str(exc)) from exc
             if (
                 film.unaffected_segment_blocker(fjob, request["frames"], request.get("redo", []), planned_count=planned_count) is None

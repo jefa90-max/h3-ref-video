@@ -32,6 +32,7 @@ MIN_SLOT_LOGS = 20
 MAX_SLOT_LOGS_CEILING = 2000
 MAX_READER_LINE_BYTES = 64 * 1024
 _REDACT_OVERLAP_BYTES = 4096
+_READER_TRUNCATED = " [truncated]"
 MAX_COLLECTED_BYTES = 2 * 1024 * 1024
 DRIVE_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_TIMEOUT_SEC = 600.0
@@ -907,8 +908,8 @@ class ColabRuntimeManager:
     @_logs.setter
     def _logs(self, val):
         st = self._slots["primary"]
-        st.logs = val
-        st.logs_bytes = sum(len(line.encode("utf-8", errors="replace")) for line in val)
+        st.logs = deque(val)
+        st.logs_bytes = sum(len(line.encode("utf-8", errors="replace")) for line in st.logs)
 
     @property
     def _drive_ack_event(self):
@@ -1141,25 +1142,19 @@ class ColabRuntimeManager:
         redactor = self._redactor
         return str(redactor(text)) if callable(redactor) else text
 
-    def _redact_truncated_head(self, head: str, overlap: str, limit: int) -> str:
-        """Redact head using bounded lookahead so secrets straddling the truncation boundary never leak."""
-        if not callable(self._redactor):
-            return head[:limit]
-        redacted_head = self._redact_text(head)
-        if overlap:
-            redacted_combined = self._redact_text(head + overlap)
-            if not redacted_combined.startswith(redacted_head):
-                max_cmp = min(len(redacted_head), len(redacted_combined))
-                diff_idx = max_cmp
-                for idx in range(max_cmp):
-                    if redacted_head[idx] != redacted_combined[idx]:
-                        diff_idx = idx
-                        break
-                marker = "[REDACTED]"
-                if limit >= len(marker):
-                    return redacted_head[: min(diff_idx, limit - len(marker))] + marker
-                return marker[:limit]
-        return redacted_head[:limit]
+    def _reader_line(self, text: str, *, truncated=False, complete=True) -> str:
+        if not complete and callable(self._redactor):
+            # An opaque redactor cannot recognize a credential with a missing suffix.
+            prefix = re.match(r"\s*(ERROR:|FATAL:|CRITICAL:|WARNING:|\[ERROR\]|\[WARN\])", text, re.I)
+            text = (prefix[1] + " " if prefix else "") + "[REDACTED]"
+        else:
+            text = self._redact_text(text)
+        raw = text.rstrip("\r\n").encode("utf-8", errors="replace")
+        if not truncated and len(text.encode("utf-8", errors="replace")) <= MAX_READER_LINE_BYTES:
+            return text
+        # Keep the head, including the alert prefix, within the byte budget.
+        head = raw[:MAX_READER_LINE_BYTES - len(_READER_TRUNCATED) - 1].decode("utf-8", errors="ignore")
+        return head + _READER_TRUNCATED + "\n"
 
     def _bounded_logs_tail(self, slot: str = "primary", environ=None) -> tuple[list[str], bool]:
         st = self._slot(slot)
@@ -1180,9 +1175,11 @@ class ColabRuntimeManager:
         if not cleaned:
             return
         encoded = cleaned.encode("utf-8", errors="replace")
-        line_truncated = len(encoded) > MAX_READER_LINE_BYTES
+        alert_text = cleaned
+        line_truncated = cleaned.endswith(_READER_TRUNCATED)
         fills_status_budget = False
-        if line_truncated:
+        if len(encoded) > MAX_READER_LINE_BYTES:
+            line_truncated = True
             fills_status_budget = (
                 len(encoded) >= STATUS_LOG_SLOT_MAX_BYTES
                 or len(json.dumps(cleaned, ensure_ascii=True)) + 4 > STATUS_LOG_SLOT_MAX_BYTES
@@ -1204,7 +1201,7 @@ class ColabRuntimeManager:
             st.logs.append(cleaned)
             st.logs_bytes += len(encoded)
             st.logs_truncated |= line_truncated
-            st.log_tracker.feed_line(cleaned)
+            st.log_tracker.feed_line(alert_text)
             while len(st.logs) > cap or st.logs_bytes > STATUS_LOG_SLOT_MAX_BYTES:
                 st.logs_bytes -= len(st.logs.popleft().encode("utf-8", errors="replace"))
                 st.logs_truncated = True
@@ -1243,7 +1240,7 @@ class ColabRuntimeManager:
 
             def _handle_line(line: str) -> None:
                 nonlocal saw_rich_box_end, saw_traceback
-                collector.append(self._redact_text(line))
+                collector.append(line)
                 if record_slot:
                     self._append_log(line, slot=slot, environ=environ)
                 crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
@@ -1259,7 +1256,7 @@ class ColabRuntimeManager:
                 readline_fn = getattr(stream, "readline", None)
                 if not callable(readline_fn):
                     for line in stream:
-                        _handle_line(line)
+                        _handle_line(self._reader_line(line))
                     return
                 discarding = False
                 while True:
@@ -1275,16 +1272,11 @@ class ColabRuntimeManager:
                         reader_incomplete.set()
                         overlap = readline_fn(_REDACT_OVERLAP_BYTES)
                         overlap_ends_nl = bool(overlap) and overlap.endswith("\n")
-                        safe_head = self._redact_truncated_head(
-                            chunk,
-                            (overlap or "").rstrip("\r\n"),
-                            MAX_READER_LINE_BYTES,
-                        )
-                        _handle_line(safe_head + " [truncated]\n")
-                        if overlap and not overlap_ends_nl:
-                            discarding = True
+                        complete = not overlap or overlap_ends_nl or len(overlap) < _REDACT_OVERLAP_BYTES
+                        _handle_line(self._reader_line(chunk + (overlap or ""), truncated=True, complete=complete))
+                        discarding = not complete
                     else:
-                        _handle_line(chunk)
+                        _handle_line(self._reader_line(chunk))
             except Exception:
                 reader_incomplete.set()
 
@@ -1656,6 +1648,11 @@ class ColabRuntimeManager:
             "log_alert_seq": p_alert_seq,
             "log_alert_counts": p_alert_counts,
         }
+        fallback_logs = {"logs": p_logs, "logs_truncated": p_truncated,
+                         "log_alert_seq": p_alert_seq, "log_alert_counts": p_alert_counts}
+        if not p_logs and s_logs:
+            fallback_logs = {"logs": s_logs, "logs_truncated": s_truncated,
+                             "log_alert_seq": s_alert_seq, "log_alert_counts": s_alert_counts}
         all_devices = [d for n in online_nodes_list for d in (n.get("devices") or [])] or list(probe.get("devices") or [])
 
         if any_online:
@@ -1676,7 +1673,7 @@ class ColabRuntimeManager:
                 "auth_url": managed_primary["auth_url"] or managed_secondary["auth_url"],
                 "error": None,
                 "orphan_sessions": [],
-                "logs": p_logs or s_logs,
+                **fallback_logs,
             }
         if p_active in transitional_states:
             return {
@@ -1789,7 +1786,7 @@ class ColabRuntimeManager:
             "auth_url": None,
             "error": None,
             "orphan_sessions": [],
-            "logs": p_logs or s_logs,
+            **fallback_logs,
         }
 
     def _reset_cli_auth(self, *, kill_proc: bool = True, expected: _CliAuthState | None = None) -> None:
@@ -2210,7 +2207,7 @@ class ColabRuntimeManager:
 
             def _emit_drive_line(text: str) -> None:
                 nonlocal saw_rich_box_end, saw_traceback
-                collector.append(self._redact_text(text))
+                collector.append(text)
                 self._append_log(text, slot=slot, environ=environ)
                 crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
                     text, saw_rich_box_end, saw_traceback
@@ -2244,37 +2241,21 @@ class ColabRuntimeManager:
                     ch = proc.stdout.read(1)
                     if not ch:
                         if pending_head is not None:
-                            safe_head = self._redact_truncated_head(
-                                pending_head,
-                                "".join(overlap_parts).rstrip("\r\n"),
-                                MAX_READER_LINE_BYTES,
-                            )
-                            _emit_drive_line(safe_head + " [truncated]\n")
+                            _emit_drive_line(self._reader_line(pending_head + "".join(overlap_parts), truncated=True))
                         elif buf_parts:
-                            _emit_drive_line("".join(buf_parts))
+                            _emit_drive_line(self._reader_line("".join(buf_parts)))
                         break
                     tail_win = (tail_win + ch)[-_DRIVE_PROMPT_LEN:]
                     hit_prompt = tail_win == _DRIVE_PROMPT
                     if pending_head is not None:
                         if ch == "\n":
-                            safe_head = self._redact_truncated_head(
-                                pending_head,
-                                "".join(overlap_parts).rstrip("\r\n"),
-                                MAX_READER_LINE_BYTES,
-                            )
-                            _emit_drive_line(safe_head + " [truncated]\n")
+                            _emit_drive_line(self._reader_line(pending_head + "".join(overlap_parts), truncated=True))
                             pending_head = None
                             overlap_parts.clear()
                             overlap_len = 0
                             tail_win = ""
                         elif hit_prompt:
-                            overlap_parts.append(ch)
-                            safe_head = self._redact_truncated_head(
-                                pending_head,
-                                "".join(overlap_parts).rstrip("\r\n"),
-                                MAX_READER_LINE_BYTES,
-                            )
-                            _emit_drive_line(safe_head + " [truncated]\n")
+                            _emit_drive_line(self._reader_line(pending_head, truncated=True, complete=False))
                             _emit_drive_line(_DRIVE_PROMPT)
                             pending_head = None
                             overlap_parts.clear()
@@ -2284,12 +2265,7 @@ class ColabRuntimeManager:
                             overlap_parts.append(ch)
                             overlap_len += len(ch)
                             if overlap_len >= _REDACT_OVERLAP_BYTES:
-                                safe_head = self._redact_truncated_head(
-                                    pending_head,
-                                    "".join(overlap_parts).rstrip("\r\n"),
-                                    MAX_READER_LINE_BYTES,
-                                )
-                                _emit_drive_line(safe_head + " [truncated]\n")
+                                _emit_drive_line(self._reader_line(pending_head, truncated=True, complete=False))
                                 pending_head = None
                                 overlap_parts.clear()
                                 overlap_len = 0
@@ -2307,7 +2283,7 @@ class ColabRuntimeManager:
                     buf_parts.append(ch)
                     buf_len += len(ch)
                     if ch == "\n" or hit_prompt:
-                        _emit_drive_line("".join(buf_parts))
+                        _emit_drive_line(self._reader_line("".join(buf_parts)))
                         buf_parts.clear()
                         buf_len = 0
                         tail_win = ""
@@ -3331,9 +3307,6 @@ class ColabRuntimeManager:
                 "total_count": len(nodes_list),
                 "managed_nodes": managed_nodes,
                 "has_session": False,
-                "logs_truncated": p_truncated,
-                "log_alert_seq": p_alert_seq,
-                "log_alert_counts": dict(p_alert_counts),
             }
         else:
             p_logs, p_truncated = self._bounded_logs_tail("primary", env_copy)
