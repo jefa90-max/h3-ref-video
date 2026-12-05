@@ -9,7 +9,10 @@ import unittest
 from unittest import mock
 
 from h3ref import colab_runtime, comfy, control, film, frames, rh
-from test_job_pause_stop import _sample_film
+try:
+    from tests.test_job_pause_stop import _sample_film
+except ImportError:
+    from test_job_pause_stop import _sample_film
 from workbench import inputs, jobs, segments, storyboard
 from workbench.server import create_app
 
