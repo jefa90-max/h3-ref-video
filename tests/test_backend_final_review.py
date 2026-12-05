@@ -3,9 +3,14 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 from h3ref import colab_runtime, comfy, control, film, frames, rh
@@ -15,6 +20,10 @@ except ImportError:
     from test_job_pause_stop import _sample_film
 from workbench import inputs, jobs, segments, storyboard
 from workbench.server import create_app
+
+
+WORKBENCH_HEADERS = {"X-Workbench": "1"}
+CAN_INSPECT_PROCESS_GROUP = sys.platform == "darwin" or sys.platform.startswith("linux")
 
 
 class BackendFinalReview(unittest.TestCase):
@@ -49,6 +58,75 @@ class BackendFinalReview(unittest.TestCase):
         self.runner.records["job"] = record
         self.runner.save(record)
         return request, record
+
+    def workbench_client(self):
+        app = create_app(self.runner.storage, self.root / ".env")
+        self.addCleanup(app.extensions["jobs"].close)
+        return app.test_client()
+
+    @contextmanager
+    def external_cli_lock(self):
+        script = """
+import os, sys
+from pathlib import Path
+from h3ref import film
+
+os.environ.pop("H3_WORKBENCH_WORKER", None)
+with film.hold_posix_worker_lock(Path(sys.argv[1])):
+    print("ready", flush=True)
+    sys.stdin.read()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-c", script, str(self.out)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as cli:
+            try:
+                readable, _, _ = select.select([cli.stdout], [], [], 5)
+                self.assertTrue(readable, "CLI did not acquire the lock")
+                self.assertEqual(cli.stdout.readline(), b"ready\n")
+                yield
+            finally:
+                cli.stdin.close()
+                try:
+                    cli.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cli.kill()
+                    cli.wait(timeout=5)
+
+    def start_leaderless_group(self, *, hold_workbench_lock):
+        script = """
+import fcntl, os, subprocess, sys
+from pathlib import Path
+from h3ref import control
+
+with_lock = sys.argv[2] == "True"
+if with_lock:
+    fd = control.open_safe_posix_worker_lock(Path(sys.argv[1]), create=True)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pid = os.getpid()
+    control.write_posix_worker_lock_meta(fd, {
+        "source": "workbench", "operation_id": "operation", "pid": pid, "pgid": pid,
+    })
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                 pass_fds=(fd,) if with_lock else ())
+"""
+        leader = subprocess.Popen(
+            [sys.executable, "-c", script, str(self.out), str(hold_workbench_lock)],
+            start_new_session=True,
+        )
+
+        def stop_test_group():
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            leader.wait(timeout=5)
+
+        self.addCleanup(stop_test_group)
+        self.assertEqual(leader.wait(timeout=5), 0)
+        self.assertFalse(jobs.process_alive(leader.pid))
+        self.assertTrue(jobs._posix_group_alive(leader.pid))
+        return leader.pid
 
     def staged_segment(self, staged, *, superseded=False):
         pending = dict(number=1, revision="a" * 32, previous={"revision": "previous"}, prompt="original")
@@ -167,7 +245,8 @@ class BackendFinalReview(unittest.TestCase):
         self.addCleanup(restarted.close)
         self.assertEqual(restarted.records["job"]["status"], "interrupted")
         with mock.patch.object(jobs, "_posix_group_alive", return_value=True), \
-             mock.patch.object(jobs, "_pid_reused", return_value=False), \
+             mock.patch.object(jobs, "process_alive", return_value=True), \
+             mock.patch.object(jobs, "capture_process_identity", return_value="verified"), \
              mock.patch.object(jobs, "_terminate_verified_orphan") as terminate:
             before = restarted.snapshot("job", include_logs=False)
             status, stopped = restarted.stop("job", operation_id="operation")
@@ -175,6 +254,119 @@ class BackendFinalReview(unittest.TestCase):
         self.assertEqual((status, stopped["status"]), (200, "stopped"))
         terminate.assert_called_once_with(12345, "verified", str(self.out), expected_operation_id="operation")
         self.assertEqual(json.loads((self.out / "inputs/control.json").read_text())["action"], "stop")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX worker lock")
+    def test_stop_without_operation_id_converges_pending_stop_after_lock_release(self):
+        _, record = self.register_job(kind="one", status="interrupted")
+        record.update(stop_requested=True)
+        self.runner.save(record)
+        client = self.workbench_client()
+        with self.external_cli_lock():
+            response = client.post("/api/jobs/job/stop", headers=WORKBENCH_HEADERS, json={})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.get_json()["status"], "interrupted")
+            self.assertIs(response.get_json()["stop_requested"], True)
+            self.assertNotIn("cleanup_failed", response.get_json())
+
+        response = client.post("/api/jobs/job/stop", headers=WORKBENCH_HEADERS, json={})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["status"], "stopped")
+        self.assertNotIn("stop_requested", response.get_json())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX worker lock")
+    def test_interrupted_job_cannot_stop_external_cli(self):
+        self.register_job(kind="one", status="interrupted")
+        client = self.workbench_client()
+        with self.external_cli_lock():
+            response = client.post("/api/jobs/job/stop", headers=WORKBENCH_HEADERS, json={})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.get_json()["code"], "job_not_active")
+            snapshot = client.get("/api/jobs/job").get_json()
+            self.assertIs(snapshot["can_stop"], False)
+            self.assertEqual(snapshot["status"], "interrupted")
+            self.assertNotIn("cleanup_failed", snapshot)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX orphan process group")
+    def test_startup_defers_stopping_when_cli_holds_lock_for_leaderless_group(self):
+        _, record = self.register_job(kind="one", status="stopping")
+        pid = self.start_leaderless_group(hold_workbench_lock=False)
+        record.update(pid=pid, pid_identity="previous-leader")
+        self.runner.save(record)
+        with self.external_cli_lock():
+            restarted = jobs.Jobs(self.root, self.runner.storage)
+            self.addCleanup(restarted.close)
+            pending = restarted._run_states.get("job")
+            if pending is not None:
+                self.assertTrue(pending.event.wait(timeout=5))
+            snapshot = restarted.snapshot("job", include_logs=False)
+            self.assertEqual(snapshot["status"], "interrupted")
+            self.assertIs(snapshot["stop_requested"], True)
+            self.assertNotIn("cleanup_failed", snapshot)
+            self.assertTrue(jobs._posix_group_alive(pid))
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
+    def test_startup_preserves_stop_request_when_recovery_thread_cannot_start(self):
+        _, record = self.register_job(kind="one", status="stopping")
+        pid = self.start_leaderless_group(hold_workbench_lock=True)
+        record.update(pid=pid, pid_identity="previous-leader")
+        self.runner.save(record)
+        with mock.patch.object(jobs.Jobs, "_spawn_orphan_stop_recovery", side_effect=RuntimeError("thread unavailable")) as spawn:
+            restarted = jobs.Jobs(self.root, self.runner.storage)
+        self.addCleanup(restarted.close)
+        spawn.assert_called_once()
+        snapshot = restarted.snapshot("job", include_logs=False)
+        self.assertEqual(snapshot["status"], "interrupted")
+        self.assertIs(snapshot.get("stop_requested"), True)
+        self.assertNotIn("cleanup_failed", snapshot)
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
+    def test_startup_stops_legacy_workbench_group_without_operation_id(self):
+        _, record = self.register_job(kind="one", status="stopping")
+        pid = self.start_leaderless_group(hold_workbench_lock=True)
+        record.update(pid=pid, pid_identity="previous-leader", operation_id=None)
+        self.runner.save(record)
+        with mock.patch.object(jobs, "_terminate_verified_orphan", wraps=jobs._terminate_verified_orphan) as terminate:
+            restarted = jobs.Jobs(self.root, self.runner.storage)
+            self.addCleanup(restarted.close)
+            pending = restarted._run_states.get("job")
+            if pending is not None:
+                self.assertTrue(pending.event.wait(timeout=5))
+            terminate.assert_called_once_with(pid, "previous-leader", str(self.out), expected_operation_id=None)
+        snapshot = restarted.snapshot("job", include_logs=False)
+        self.assertEqual(snapshot["status"], "stopped")
+        self.assertNotIn("cleanup_failed", snapshot)
+        self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+
+    @unittest.skipUnless(CAN_INSPECT_PROCESS_GROUP, "requires process FD inspection")
+    def test_stop_terminates_legacy_workbench_group_without_operation_id(self):
+        _, record = self.register_job(kind="one", status="interrupted")
+        pid = self.start_leaderless_group(hold_workbench_lock=True)
+        record.update(pid=pid, operation_id=None)
+        self.runner.save(record)
+        self.assertTrue(self.runner.snapshot("job", include_logs=False)["can_stop"])
+        with mock.patch.object(jobs, "_terminate_verified_orphan", wraps=jobs._terminate_verified_orphan) as terminate:
+            status, snapshot = self.runner.stop("job", wait_seconds=5)
+            terminate.assert_called_once_with(pid, None, str(self.out), expected_operation_id=None)
+        self.assertEqual((status, snapshot["status"]), (200, "stopped"))
+        self.assertNotIn("cleanup_failed", snapshot)
+        self.assertEqual(jobs.probe_worker_lock(self.out), "unlocked")
+
+    def test_json_recursion_error_fails_closed(self):
+        self.register_job(kind="one", status="interrupted")
+        client = self.workbench_client()
+        path = self.write_json("inputs/control.json", {"operation_id": "operation", "action": "pause"})
+        with self.subTest(reader="safe_read_json"), mock.patch.object(json, "loads", side_effect=RecursionError):
+            self.assertEqual(control.safe_read_json(path), (None, True))
+        with self.subTest(reader="should_pause"), \
+             mock.patch.dict(os.environ, {"H3_WORKBENCH_WORKER": "1", "H3_WORKBENCH_OPERATION_ID": "operation"}), \
+             mock.patch.object(json, "loads", side_effect=RecursionError):
+            self.assertIs(control.should_pause(self.out), False)
+        with self.subTest(reader="request"):
+            with mock.patch.object(json, "loads", side_effect=RecursionError):
+                response = client.post("/api/jobs/job/stop", headers=WORKBENCH_HEADERS,
+                                       data="{}", content_type="application/json")
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.get_json()["code"], "request_json_invalid")
 
     def test_mixed_drain_preflight_accepts_a_ready_supplier(self):
         request, _ = self.register_job()
@@ -283,7 +475,8 @@ class BackendFinalReview(unittest.TestCase):
         record.update(pid=12345, pid_identity="verified")
         self.runner.save(record)
         with mock.patch.object(jobs, "_posix_group_alive", return_value=True), \
-             mock.patch.object(jobs, "_pid_reused", return_value=False):
+             mock.patch.object(jobs, "process_alive", return_value=True), \
+             mock.patch.object(jobs, "capture_process_identity", return_value="verified"):
             with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")):
                 with self.assertRaisesRegex(RuntimeError, "thread unavailable"):
                     self.runner.stop("job", operation_id="operation", wait_seconds=0)
