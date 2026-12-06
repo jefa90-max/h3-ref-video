@@ -1422,3 +1422,90 @@ for (const language of ["en", "zh-CN"]) {
   });
 }
 
+test("r5p2 log fallback preserves action error banners and skips repeated scrollIntoView", async () => {
+  const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", "en.json"), "utf8"));
+  const byId = new Map();
+  let scrollCalls = 0;
+  function element(tag, className = "", textContent = "") {
+    return {
+      tag, className, textContent, hidden: true, disabled: false, value: "",
+      dataset: {}, style: {}, children: [], events: {},
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      classList: { add() {}, remove() {}, toggle() {} },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      addEventListener(name, cb) { this.events[name] = cb; },
+      setAttribute() {},
+      removeAttribute() {},
+      scrollIntoView() { if (this.id === "global-error") scrollCalls += 1; },
+    };
+  }
+  function select(id) {
+    if (!byId.has(id)) {
+      const node = element("div");
+      node.id = id;
+      if (id === "results-page") node.dataset.jobId = "j-action-err";
+      byId.set(id, node);
+    }
+    return byId.get(id);
+  }
+  const fallback = {
+    id: "j-action-err", kind: "film", status: "paused", operation: "pipeline", demo: false,
+    operation_id: "op-1", created_at: "2026-12-06T00:00:00Z", output_dir: "/tmp/j-action-err",
+    logs: null, report: "", artifacts: [], segments: [], review: { total: 1, complete: true },
+    progress: { frames: 1, clips: 0 }, recovery_action: "retrieve_only", can_resume_video: false,
+  };
+  const context = vm.createContext({
+    URL,
+    localStorage: { getItem: () => "en", setItem() {} },
+    window: { location: { href: "http://127.0.0.1:7860/jobs/j-action-err" } },
+    document: {
+      documentElement: { lang: "en" }, title: "",
+      getElementById: select, createElement: element,
+      addEventListener() {}, querySelectorAll: () => [],
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch: async (url, init = {}) => {
+      if (init.method === "POST") {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ error: "APIMART_API_KEY required" }) };
+      }
+      if (url === "/api/bootstrap") return { ok: true, status: 200, text: async () => JSON.stringify({ config: {} }) };
+      if (url === "/api/jobs/j-action-err") {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ error: "log unsafe" }) };
+      }
+      if (url === "/api/jobs/j-action-err?include_logs=0") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(fallback) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+    renderResultTabs() {},
+    initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+  });
+  for (const script of ["common.js", "frame-references.js", "video-segments.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+  }
+  const state = vm.runInContext("state", context);
+  context.loadLanguage = async () => { state.messages = messages; };
+  context.renderConfig = () => {};
+  vm.runInContext(fs.readFileSync(path.join(staticDirectory, "results.js"), "utf8"), context);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const expectedLogMsg = messages.logsLoadFailed.replace("{error}", "log unsafe");
+  assert.equal(select("global-error").textContent, expectedLogMsg);
+  const initialScrolls = scrollCalls;
+
+  // Repeated polls with the same log error do not re-scroll into view.
+  await context.refreshJob();
+  await context.refreshJob();
+  assert.equal(select("global-error").textContent, expectedLogMsg);
+  assert.equal(scrollCalls, initialScrolls);
+
+  // Failed recovery action banner survives the post-error refreshJob() fallback.
+  await select("resume-job").events.click();
+  assert.equal(select("global-error").hidden, false);
+  assert.equal(select("global-error").textContent, "APIMART_API_KEY required");
+  assert.equal(state.pollError, false);
+});
+

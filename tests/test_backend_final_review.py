@@ -368,6 +368,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         if not alias.is_dir():
             # Model the same directory identity on a case-sensitive test volume.
             alias.mkdir()
+            (alias / clip.name).write_bytes(clip.read_bytes())
         client.application.extensions["jobs"].records["job"]["output_dir"] = str(alias)
         samefile = Path.samefile
 
@@ -383,6 +384,42 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, b"clip")
         response.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX artifact traversal")
+    def test_r5p2_macos_artifact_opens_the_normalized_root_without_resolving(self):
+        from workbench import server
+
+        self.register_job(kind="one", status="succeeded")
+        (self.out / "clip.mp4").write_bytes(b"clip")
+        client = self.workbench_client()
+        opened = []
+        real_open = control.open_safe_regular_file
+        real_resolve = Path.resolve
+        normalized = control._normalize_platform_root_alias(self.out)
+        # Use a distinct lexical spelling so the descriptor-opening boundary can
+        # distinguish the configured root from the result of resolve().
+        alias = self.out.parent / "alternate" / ".." / self.out.name
+        alias.parent.parent.mkdir()
+
+        def record_open(root, relative):
+            if relative == Path("clip.mp4"):
+                opened.append(root)
+            return real_open(root, relative)
+
+        def resolve(path, *args, **kwargs):
+            if path == self.out:
+                return alias
+            return real_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(server.sys, "platform", "darwin"), mock.patch.object(
+            Path, "resolve", resolve
+        ), mock.patch.object(segments, "visible_file", return_value=normalized / "clip.mp4"), mock.patch.object(
+            segments, "file_version", return_value=None
+        ), mock.patch.object(control, "open_safe_regular_file", side_effect=record_open):
+            response = client.get("/api/jobs/job/files/clip.mp4")
+        self.addCleanup(response.close)
+        self.assertEqual(opened, [normalized])
+        self.assertEqual(response.status_code, 200)
 
     def test_r5p1_cli_subtitle_and_assembly_use_confined_clips(self):
         request, _ = self.register_job(frame_mode="none")
@@ -436,6 +473,215 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         saved = job.state["frames"]["s1-1"]
         self.assertEqual(saved["cny"], 5.5)
         self.assertFalse(saved["billing_complete"])
+
+    def test_r5p2_fresh_batch_redraw_adds_charge_and_clears_manual_revision(self):
+        self.register_job()
+        planned = film.plan(self.script["shots"])
+        pictures = {segment["idx"]: film.refs(self.script, segment, "shot") for segment in planned}
+        job = film.Job(self.out)
+        job.put("frames", "s1-1", revision="manual", file="old.png", cny=5.5, billing_complete=False)
+
+        def download(prompt, references, aspect, out, **kwargs):
+            out.write_bytes(b"new frame")
+            return 0.25
+
+        with mock.patch.object(frames, "draw", side_effect=download):
+            film.stage_frames(job, self.script, planned, pictures, optimize_storyboard=False)
+        saved = film.Job(self.out).state["frames"]["s1-1"]
+        self.assertEqual(saved["cny"], 5.75)
+        self.assertFalse(saved["billing_complete"])
+        self.assertIsNone(saved.get("revision"))
+
+    def test_r5p2_drain_frame_edit_requires_valid_image_and_accepted_task(self):
+        from PIL import Image
+
+        request, _ = self.register_job(operation="frame", frame_mode="none")
+        request["drain_only"] = True
+        path = self.out / "inputs/frame-valid.png"
+        for task, valid_image in (("paid", False), (None, True)):
+            with self.subTest(task=task, valid_image=valid_image):
+                self.write_json("inputs/frame-edit.json", {"revision": "valid", "task": task})
+                if valid_image:
+                    Image.new("RGB", (1, 1)).save(path)
+                else:
+                    path.write_bytes(b"\x89PNG\r\n\x1a\n")
+                with self.assertRaisesRegex(jobs.InputError, "^keys$") as error:
+                    inputs.preflight(request, {})
+                self.assertEqual(error.exception.values["names"], "APIMART_API_KEY")
+
+    def test_r5p2_batch_drain_requires_provider_for_pending_frame_with_previous_file(self):
+        request, _ = self.register_job(operation="frames")
+        request["drain_only"] = True
+        self.write_json("state.json", {"frames": {"s1-1": {
+            "task": "paid", "file": "previous.png", "error": "interrupted",
+        }}})
+        frame = self.out / "frames/s1-1.png"
+        frame.parent.mkdir()
+        frame.write_bytes((self.root / "board.png").read_bytes())
+        with self.assertRaisesRegex(jobs.InputError, "^keys$") as error:
+            inputs.preflight(request, {})
+        self.assertEqual(error.exception.values["names"], "APIMART_API_KEY")
+
+    def test_r5p2_unlock_frame_uses_supported_locale_for_legacy_record(self):
+        _, record = self.register_job(operation="frames")
+        record["lang"] = "invalid"
+        unknown = {"submission_unknown": True}
+        self.write_json("state.json", {"frames": {"s1-1": unknown}, "segs": {}})
+        unlock = storyboard.frame_unlock_token("s1-1", state_record=unknown, pending_record={})
+        self.runner.unlock_frame("job", "s1-1", unlock)
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-1"]["error"], message("frame_submission_unlocked", "en"))
+
+    def test_r5p2_resume_failed_sibling_uses_supported_locale(self):
+        _, record = self.register_job(operation="frame")
+        record["lang"] = None
+        self.write_json("inputs/frame-edit.json", {
+            "key": "s1-1", "prompt": "Discarded frame", "task": "frame-failed", "task_failed": True,
+        })
+        self.write_json("state.json", {"frames": {}, "segs": {"1": {"task": "paid"}}})
+        with mock.patch("shutil.which", return_value="/bin/tool"), mock.patch.object(self.runner, "launch"):
+            self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test"}, intent="retrieve_only")
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-1"]["error"],
+                         message("frame_task_failed", "en", task="frame-failed", reason=""))
+
+    def test_r5p2_frame_edit_failed_sibling_uses_supported_locale(self):
+        _, record = self.register_job(operation="frames", status="succeeded")
+        record["lang"] = ""
+        self.write_json("inputs/frame-edit.json", {
+            "key": "s1-2", "prompt": "Discarded frame", "task": "frame-failed", "task_failed": True,
+        })
+        self.write_json("state.json", {"frames": {}, "segs": {}})
+        frame = self.out / "frames/s1-1.png"
+        frame.parent.mkdir()
+        frame.write_bytes((self.root / "board.png").read_bytes())
+        with mock.patch.object(jobs, "preflight"), mock.patch.object(self.runner, "launch"):
+            self.runner.edit_frame("job", "s1-1", "New prompt", {})
+        self.assertEqual(film.Job(self.out).state["frames"]["s1-2"]["error"],
+                         message("frame_task_failed", "en", task="frame-failed", reason=""))
+
+    def test_r5p2_online_snapshot_replaces_stale_summary_cost(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        record["cost_cny"] = float("inf")
+        self.write_json("state.json", {"cny": 1.25})
+        one = self.runner.snapshot("job", include_logs=False)
+        with self.subTest(kind="one"):
+            self.assertEqual(one["cost_cny"], 1.25)
+        _, record = self.register_job()
+        record["cost_cny"] = float("nan")
+        (self.out / "inputs/request.json").write_text("{", encoding="utf-8")
+        broken = self.runner.snapshot("job", include_logs=False)
+        self.assertTrue(broken["state_unreadable"])
+        with self.subTest(kind="film"):
+            self.assertEqual(broken["cost_cny"], 0.0)
+
+    def test_r5p2_film_billing_fails_closed_for_unreadable_output(self):
+        (self.out / "clips/seg1.mp4").mkdir(parents=True)
+        self.assertFalse(jobs._film_billing_complete(self.out, {}, {}))
+
+    def test_r5p2_pending_segment_billing_fails_closed_for_unreadable_output(self):
+        path = self.staged_segment({"cny": 2, "run_s": 9})
+        revision = json.loads(path.read_text(encoding="utf-8"))["revision"]
+        (self.out / "inputs" / f"segment-{revision}" / "clips/seg1.mp4").mkdir(parents=True)
+        state = json.loads((self.out / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(jobs._pending_edit_billing(self.out, state), (False, 0.0, 0.0, 0.0))
+
+    def test_r5p2_one_snapshot_and_summary_fail_closed_for_unreadable_output(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        self.write_json("state.json", {"file": "clip.mp4", "cny": 1.25})
+        (self.out / "clip.mp4").mkdir()
+        with self.subTest(surface="snapshot"):
+            self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
+        with self.subTest(surface="summary"):
+            self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
+
+    def test_r5p2_segment_publish_and_retry_keep_cumulative_cost_and_clear_phase(self):
+        request, _ = self.register_job(operation="segment", frame_mode="none")
+        previous = {"revision": "previous", "cny": 2.5, "run_s": 8.25, "coins": 10, "billing_complete": False}
+        path = self.staged_segment({"task": "paid", "file": "clips/seg1.mp4", "cny": 1.25, "run_s": 4.5,
+                                    "coins": 20, "phase": "tail", "error_code": "old", "error": "interrupted"})
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        pending["previous"] = previous
+        self.write_json("inputs/segment-edit.json", pending)
+        self.write_json("state.json", {"frames": {}, "segs": {"0": previous}})
+        request.update(segment=1, segment_revision=pending["revision"], drain_only=True)
+        self.write_json("inputs/request.json", request)
+        stage_dir = self.out / "inputs" / f"segment-{pending['revision']}"
+        (stage_dir / "clips").mkdir()
+        (stage_dir / "clips/seg1.mp4").write_bytes(b"media")
+
+        def snapshot_cost():
+            result = self.runner.snapshot("job", include_logs=False)
+            return result["cost"], result["billing_complete"]
+
+        baseline = ({"frames_cny": 0.0, "video_cny": 3.75, "total_cny": 3.75, "gpu_seconds": 12.75}, False)
+        self.assertEqual(snapshot_cost(), baseline)
+        with mock.patch.object(media, "duration", return_value=6), mock.patch.object(
+            media, "last_frame", side_effect=lambda _, tail: tail.write_bytes(b"tail")
+        ), mock.patch.object(segments, "reconcile_pending_prompt_rewrite", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                segments._regenerate(request)
+        self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["publishing"])
+        interrupted_cost = snapshot_cost()
+        segments._regenerate(request)
+        with self.subTest("cumulative cost"):
+            self.assertEqual(interrupted_cost, baseline)
+            self.assertEqual(snapshot_cost(), baseline)
+            self.assertEqual(film.Job(self.out).state["segs"]["0"]["coins"], 30)
+        for directory in (stage_dir, self.out):
+            with self.subTest(directory=directory):
+                saved = film.Job(directory).state["segs"]["0"]
+                self.assertNotIn("phase", saved)
+                self.assertNotIn("error_code", saved)
+                self.assertIsNone(saved["error"])
+
+    def test_r5p2_downgrade_requires_safe_nonempty_tail_for_live_and_staged_segments(self):
+        from scripts import prepare_downgrade as pd
+
+        record = {"status": "succeeded"}
+        segments_state = {"0": {"task": "paid", "cny": 1.25, "phase": "tail"}}
+        for staged in (False, True):
+            if staged:
+                self.write_json("state.json", {})
+                revision = "a" * 32
+                self.write_json("inputs/segment-edit.json", {"number": 1, "revision": revision})
+                state = self.write_json(f"inputs/segment-{revision}/state.json", {"segs": segments_state})
+            else:
+                state = self.write_json("state.json", {"segs": segments_state})
+            tail = state.parent / "clips/seg1-last.jpg"
+            tail.parent.mkdir()
+            for demo in (False, True):
+                with self.subTest(staged=staged, demo=demo, tail="missing"), self.assertRaisesRegex(ValueError, "seg1-last.jpg"):
+                    pd._inspect_film(self.out, {**record, "demo": demo})
+            tail.touch()
+            with self.subTest(staged=staged, tail="empty"), self.assertRaisesRegex(ValueError, "seg1-last.jpg"):
+                pd._inspect_film(self.out, record)
+            tail.unlink()
+            tail.mkdir()
+            with self.subTest(staged=staged, tail="directory"), self.assertRaisesRegex(ValueError, "seg1-last.jpg"):
+                pd._inspect_film(self.out, record)
+            tail.rmdir()
+            tail.write_bytes(b"complete")
+            pd._inspect_film(self.out, record)
+            state.write_text(json.dumps({"segs": {"０": segments_state["0"]}}), encoding="utf-8")
+            with self.subTest(staged=staged, tail="invalid index"), self.assertRaisesRegex(ValueError, "０"):
+                pd._inspect_film(self.out, record)
+
+    def test_r5p2_downgrade_staged_frame_requires_billing_for_paid_jobs_only(self):
+        from scripts import prepare_downgrade as pd
+
+        record = {"status": "succeeded"}
+        self.write_json("inputs/frame-edit.json", {"revision": "valid"})
+        (self.out / "inputs/frame-valid.png").write_bytes((self.root / "board.png").read_bytes())
+        with self.assertRaisesRegex(ValueError, "frame-edit.json"):
+            pd._inspect_film(self.out, record)
+        pd._inspect_film(self.out, {**record, "demo": True})
+
+    def test_r5p2_downgrade_wraps_unsafe_frame_revision_even_in_demo(self):
+        from scripts import prepare_downgrade as pd
+
+        self.write_json("inputs/frame-edit.json", {"revision": "../bad"})
+        for demo in (False, True):
+            with self.subTest(demo=demo), self.assertRaisesRegex(ValueError, "unsafe or unreadable PNG"):
+                pd._inspect_film(self.out, {"status": "succeeded", "demo": demo})
 
     def test_recovered_terminal_segment_releases_pending_edit_lock(self):
         request, _ = self.register_job(frame_mode="none")
