@@ -2375,7 +2375,7 @@ class DowngradeAndWindowsPackageTest(unittest.TestCase):
 
             # 2. Once frame-edit task is settled (downloaded=True), --dry-run exits 0 and modifies zero job files on disk.
             fe_path.write_text(
-                json.dumps({"key": "s1-2", "task": "t-fe-paid", "applied": False, "downloaded": True}),
+                json.dumps({"key": "s1-2", "task": "t-fe-paid", "applied": False, "downloaded": True, "cny": 0.2}),
                 encoding="utf-8",
             )
             before_snapshots = {
@@ -8932,7 +8932,7 @@ class Step11SevenCoreFixesRegressionsTest(unittest.TestCase):
             self.assertEqual(jobs_mod.probe_worker_lock(out), "unlocked")
 
             # 4. prepare_downgrade holds POSIX worker.lock WHILE rewriting paused job record to interrupted.
-            rec.update(status="paused", operation="pipeline")
+            rec.update(status="paused")
             runner.save(rec)
             runner.close()
             pd_lock_states = []
@@ -11377,7 +11377,8 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             st_a = root / "st-a"
             (st_a / "jobs").mkdir(parents=True)
             out_a = root / "out-a"
-            self._seed_two_shot_film(out_a)
+            req_a = self._seed_two_shot_film(out_a)
+            (out_a / "inputs/request.json").write_text(json.dumps(req_a | {"operation": "frame"}))
             (out_a / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             (st_a / "jobs" / "dga1.json").write_text(
                 json.dumps({
@@ -11420,7 +11421,10 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             req_c.update(operation="pipeline", drain_only=True, drain_no_assemble=True, _restore_operation="frame")
             (out_c / "inputs" / "request.json").write_text(json.dumps(req_c), encoding="utf-8")
             (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
-            (out_c / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+            (out_c / "state.json").write_text(
+                json.dumps({"frames": {"s1-1": {"cny": 0.1}, "s2-1": {"cny": 0.1}}, "segs": {}}),
+                encoding="utf-8",
+            )
             (st_c / "jobs" / "dgc1.json").write_text(
                 json.dumps({
                     "id": "dgc1", "kind": "film", "demo": False, "output_dir": str(out_c),
@@ -16772,12 +16776,11 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                     if edit_state == "submission_unknown":
                         self._stage_segment(out, 2, {"submission_unknown": True, "task": None})
                     else:
-                        self._stage_segment(out, 2, {}, **{edit_state: True})
-                        if edit_state == "generated":
-                            staged_clips = out / "inputs" / "segment-prelanding" / "clips"
-                            staged_clips.mkdir()
-                            (staged_clips / "seg2.mp4").write_bytes(b"clip")
-                            (staged_clips / "seg2-last.jpg").write_bytes(b"tail")
+                        self._stage_segment(out, 2, {"cny": 0.5}, **{edit_state: True})
+                        staged_clips = out / "inputs" / "segment-prelanding" / "clips"
+                        staged_clips.mkdir()
+                        (staged_clips / "seg2.mp4").write_bytes(b"clip")
+                        (staged_clips / "seg2-last.jpg").write_bytes(b"tail")
                     snapshot = self.jobs.snapshot(identifier)
                     self.assertTrue(snapshot["can_resume_frames"], snapshot)
                     self.assertEqual(snapshot["recovery_action"], "retrieve_only")
@@ -16929,7 +16932,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
         (out / "state.json").write_text(json.dumps({
             "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
         }), encoding="utf-8")
-        self._stage_segment(out, 1, {}, generated=True)
+        self._stage_segment(out, 1, {"cny": 0.5}, generated=True)
         pending_path = out / "inputs" / "segment-edit.json"
         before = pending_path.read_bytes()
 
@@ -17002,7 +17005,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                                            headers={"X-Workbench": "1"})
                     self.jobs.find(identifier)["status"] = "paused"
                     self.assertEqual(response.status_code, 400, response.json)
-                    self.assertEqual(response.json["code"], "comfy_offline")
+                    self.assertEqual(response.json["code"], "resume" if identifier == "pipeline-edit" else "comfy_offline")
                     launch.assert_not_called()
                     with self.assertRaisesRegex(InputError, "^keys$") as missing:
                         inputs.preflight({**request, "drain_only": True}, {})

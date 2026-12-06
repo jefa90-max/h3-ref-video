@@ -360,10 +360,10 @@ class SegmentPrompts(unittest.TestCase):
                     if suffix and Path(target).name==suffix and Path(target).parent in (self.out/'clips',self.out/'prompts'):
                         raise OSError('injected publication '+step)
                     return original_publish(source,target)
-                def save(job):
+                def save(job, **kwargs):
                     if step=='active' and job.dir==self.out and job.state['segs']['1'].get('revision')==self.request['segment_revision']:
                         raise OSError('injected active save')
-                    return original_save(job)
+                    return original_save(job, **kwargs)
                 def write(path,value):
                     if step=='applied' and path.name=='segment-edit.json' and value.get('applied'):
                         raise OSError('injected applied commit')
