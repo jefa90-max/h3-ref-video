@@ -247,6 +247,8 @@ finally:
                 job = film.Job(root / f"job-{index}")
                 legacy = film.compile_prompt(script, segments[0], [], 1)
                 job.put("segs", "0", zh=legacy, h3="existing H3 prompt")
+                (job.dir / "clips").mkdir()
+                (job.dir / "clips/seg1.mp4").write_bytes(b"clip")
                 with patch.object(film.rewrite, "rewrite") as rewrite, patch.object(film, "stage_frames", return_value=[]), \
                         patch.object(film, "stage_generate", side_effect=lambda job, *_: job.put("segs", "0", file="clip.mp4")), \
                         patch.object(film.media, "join"), patch.object(film.media, "duration", return_value=5.0), \

@@ -6543,7 +6543,9 @@ except RuntimeError:
             # 4. job_prefill and write_control_file include os.O_BINARY when platform defines it.
             out_bin = root / "bin_job"
             (out_bin / "inputs").mkdir(parents=True)
-            (out_bin / "inputs" / "request.json").write_text(json.dumps({"kind": "one", "prompt": "hi"}), encoding="utf-8")
+            (out_bin / "inputs" / "request.json").write_text(
+                json.dumps({"kind": "one", "prompt": "hi", "seconds": 6, "aspect": "9:16"}), encoding="utf-8",
+            )
             rec_b = {
                 "id": "bin1", "kind": "one", "demo": False, "output_dir": str(out_bin),
                 "created_at": "2026-11-30T00:00:00+0000", "status": "stopped", "error": None,

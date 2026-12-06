@@ -1282,3 +1282,143 @@ test("common.js rejects empty HTTP 200 responses so polling retries and segment 
   assert.deepEqual(JSON.parse(JSON.stringify(resetRes)), {});
 });
 
+for (const language of ["en", "zh-CN"]) {
+  test(`r5p1 unreadable log snapshot falls back to include_logs=0 on load and poll (${language})`, async () => {
+    const messages = JSON.parse(fs.readFileSync(path.join(staticDirectory, "messages", `${language}.json`), "utf8"));
+    const byId = new Map();
+    const nodes = [];
+    function element(tag, className = "", textContent = "") {
+      const node = {
+        tag, className, textContent, hidden: false, disabled: false, value: "",
+        dataset: {}, style: {}, children: [], events: {},
+        scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+        classList: { add() {}, remove() {}, toggle() {} },
+        append(...children) { this.children.push(...children); },
+        replaceChildren(...children) { this.children = children; },
+        addEventListener(name, cb) { this.events[name] = cb; },
+        setAttribute() {},
+        removeAttribute() {},
+        scrollIntoView() {},
+      };
+      nodes.push(node);
+      return node;
+    }
+    function select(id) {
+      if (!byId.has(id)) {
+        const node = element("div");
+        node.id = id;
+        if (id === "results-page") node.dataset.jobId = "j-bad-log";
+        byId.set(id, node);
+      }
+      return byId.get(id);
+    }
+    const requested = [];
+    const posted = [];
+    const pollDelays = [];
+    let fullLogMode = "fail-400";
+    let fallbackSnapshot = {
+      id: "j-bad-log", kind: "film", status: "paused", operation: "pipeline", demo: false,
+      operation_id: "op-r5p1", created_at: "2026-12-06T00:00:00Z", output_dir: "/tmp/j-bad-log",
+      logs: null, report: "", artifacts: [], segments: [], review: { total: 1, complete: true },
+      progress: { frames: 1, clips: 0 }, recovery_action: "retrieve_only", can_resume_video: false,
+    };
+    const context = vm.createContext({
+      URL,
+      localStorage: { getItem: () => language, setItem() {} },
+      window: { location: { href: "http://127.0.0.1:7860/jobs/j-bad-log" } },
+      document: {
+        documentElement: { lang: language },
+        title: "",
+        getElementById: select,
+        createElement: element,
+        addEventListener() {},
+        querySelectorAll: (selector) => nodes.filter((n) => n.className.split(" ").includes(selector.slice(1))),
+      },
+      setTimeout: (cb, delay) => { if (cb?.name === "refreshJob") pollDelays.push(delay); return pollDelays.length + 1; },
+      clearTimeout: () => {},
+      fetch: async (url, init = {}) => {
+        requested.push(url);
+        if (init.method === "POST") {
+          posted.push({ url, body: JSON.parse(init.body) });
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ ...fallbackSnapshot, status: "running", recovery_action: null }),
+          };
+        }
+        if (url === "/api/bootstrap") {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ config: {} }) };
+        }
+        if (url === "/api/jobs/j-bad-log") {
+          if (fullLogMode === "fail-400") {
+            return { ok: false, status: 400, text: async () => JSON.stringify({ error: "log symlink unsafe", code: "job_log_unsafe" }) };
+          }
+          if (fullLogMode === "fail-404") {
+            return { ok: false, status: 404, text: async () => JSON.stringify({ error: "missing" }) };
+          }
+          return {
+            ok: true, status: 200,
+            text: async () => JSON.stringify({ ...fallbackSnapshot, status: "succeeded", logs: "recovered log", recovery_action: null }),
+          };
+        }
+        if (url === "/api/jobs/j-bad-log?include_logs=0") {
+          return { ok: true, status: 200, text: async () => JSON.stringify(fallbackSnapshot) };
+        }
+        return { ok: true, status: 200, text: async () => "{}" };
+      },
+      renderConfig() {},
+      renderResultTabs() {},
+      initializePagination() {}, renderPagination() {}, createVideoPlayer: () => ({ destroy() {} }),
+    });
+    for (const script of ["common.js", "frame-references.js", "video-segments.js"]) {
+      vm.runInContext(fs.readFileSync(path.join(staticDirectory, script), "utf8"), context);
+    }
+    const state = vm.runInContext("state", context);
+    context.loadLanguage = async () => { state.messages = messages; };
+    context.renderConfig = () => {};
+    vm.runInContext(fs.readFileSync(path.join(staticDirectory, "results.js"), "utf8"), context);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.ok(requested.includes("/api/jobs/j-bad-log"));
+    assert.ok(requested.includes("/api/jobs/j-bad-log?include_logs=0"));
+    assert.equal(select("job-detail").hidden, false);
+    assert.equal(select("resume-job").hidden, false);
+    assert.equal(select("resume-job").textContent, messages.resumeRetrieveOnly);
+    assert.equal(select("job-logs").textContent, messages.logsUnavailable);
+    assert.equal(select("global-error").hidden, false);
+    assert.equal(select("global-error").textContent, messages.logsLoadFailed.replace("{error}", "log symlink unsafe"));
+    assert.equal(state.pollError, true);
+    assert.equal(pollDelays.length, 0);
+
+    await select("resume-job").events.click();
+    assert.deepEqual(posted, [{
+      url: "/api/jobs/j-bad-log/resume",
+      body: { operation_id: "op-r5p1", intent: "retrieve_only" },
+    }]);
+
+    // Running poll fallback keeps refreshing with backoff and clears notice once logs recover.
+    fallbackSnapshot = { ...fallbackSnapshot, status: "running", recovery_action: null, progress: { frames: 2, clips: 0 } };
+    pollDelays.length = 0;
+    await context.refreshJob();
+    assert.equal(select("frames-count").textContent, 2);
+    assert.equal(select("job-logs").textContent, messages.logsUnavailable);
+    assert.equal(state.pollError, true);
+    assert.equal(pollDelays.length, 1);
+
+    fullLogMode = "ok";
+    await context.refreshJob();
+    assert.equal(state.selectedJob.status, "succeeded");
+    assert.equal(select("job-logs").textContent, "recovered log");
+    assert.equal(state.pollError, false);
+    assert.equal(select("global-error").hidden, true);
+
+    // 404 never triggers include_logs=0 fallback or reschedules polling.
+    requested.length = 0;
+    pollDelays.length = 0;
+    fullLogMode = "fail-404";
+    await context.refreshJob();
+    assert.deepEqual(requested, ["/api/jobs/j-bad-log"]);
+    assert.equal(pollDelays.length, 0);
+  });
+}
+

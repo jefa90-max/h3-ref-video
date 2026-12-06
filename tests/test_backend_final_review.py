@@ -136,6 +136,307 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.write_json("state.json", {"segs": {"0": {"revision": "new" if superseded else "previous"}}})
         return path
 
+    def test_r5p1_pending_edit_cost_visible_until_committed(self):
+        _, record = self.register_job()
+        revision = "new"
+        path = self.staged_segment({"cny": 3.25, "run_s": 8.5})
+        frame_edit = {"key": "s1-1", "revision": revision, "cny": 0.5}
+        self.write_json("inputs/frame-edit.json", frame_edit)
+        state = {"frames": {"s1-1": {"cny": 1.0}}, "segs": {"0": {"revision": "previous", "cny": 2.0}}}
+        self.write_json("state.json", state)
+        first = self.runner.snapshot("job", include_logs=False)
+        self.assertEqual(first["cost"], {"frames_cny": 1.5, "video_cny": 5.25,
+                                         "total_cny": 6.75, "gpu_seconds": 8.5})
+        self.assertTrue(first["billing_complete"])
+        self.assertEqual(self.runner._compute_disk_summary(record)["cost_cny"], 6.75)
+        state["frames"]["s1-1"].update(revision=revision, cny=1.5)
+        state["segs"]["0"].update(revision=json.loads(path.read_text())["revision"], cny=5.25, run_s=8.5)
+        self.write_json("state.json", state)
+        self.assertEqual(self.runner.snapshot("job", include_logs=False)["cost"], first["cost"])
+        self.assertEqual(self.runner._compute_disk_summary(record)["cost_cny"], 6.75)
+
+    def test_r5p1_pending_frame_file_requires_billing(self):
+        self.write_json("state.json", {"frames": {}, "segs": {}})
+        self.write_json("inputs/frame-edit.json", {"revision": "file-rev", "key": "s1-1"})
+        self.assertTrue(jobs._pending_edits_billing_complete(self.out, {}))
+        (self.out / "inputs/frame-file-rev.png").write_bytes(b"pixels")
+        self.assertFalse(jobs._pending_edits_billing_complete(self.out, {}))
+        self.write_json("inputs/frame-edit.json", {"revision": "../invalid", "cny": 1})
+        self.assertFalse(jobs._pending_edits_billing_complete(self.out, {}))
+
+    def test_r5p1_offline_snapshot_preserves_and_validates_cost(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        record.update(output_dir=str(self.root / "offline"), has_unsettled_tasks=False, state_unreadable=False,
+                      billing_complete=True, cost_cny=4.5)
+        result = self.runner.snapshot("job", include_logs=False)
+        self.assertEqual((result["cost_cny"], result["cost"]["total_cny"], result["cost"]["video_cny"]), (4.5, 4.5, 4.5))
+        for raw in (True, "bad", -3, float("nan")):
+            with self.subTest(raw=raw):
+                record["cost_cny"] = raw
+                result = self.runner.snapshot("job", include_logs=False)
+                self.assertTrue(result["state_unreadable"])
+                self.assertFalse(result["billing_complete"])
+                self.assertEqual(result["cost_cny"], 0)
+
+    def test_r5p1_offline_delete_rejects_corrupt_cost(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        record.update(output_dir=str(self.root / "offline"), has_unsettled_tasks=False, state_unreadable=False, cost_cny=True)
+        with self.assertRaises(jobs.DeleteBlockedError):
+            self.runner.delete("job")
+
+    def test_r5p1_corrupt_progress_does_not_crash_summaries(self):
+        _, record = self.register_job(kind="one", status="succeeded")
+        record.update(output_dir=str(self.root / "offline"), title="job", has_unsettled_tasks=False,
+                      state_unreadable=False, billing_complete=True, frames_total=[], progress_summary={"clips": "bad"})
+        self.assertIsNone(self.runner._persisted_summary_from_record(record))
+        item, = self.runner.summaries()
+        self.assertTrue(item["state_unreadable"])
+        self.assertEqual(item["progress"]["clips"], 0)
+        self.assertTrue(self.runner.snapshot("job", include_logs=False)["state_unreadable"])
+
+    def test_r5p1_drifted_locked_frame_blocks_unrelated_retrieval(self):
+        request, record = self.register_job(operation="frames")
+        self.write_json("state.json", {"frames": {"s1-1": {"task": "paid-batch"}}, "segs": {}})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-2", "task": "paid-manual"})
+        result = self.runner.snapshot("job", include_logs=False)
+        self.assertNotEqual(result["recovery_action"], "retrieve_only")
+        self.assertEqual(result["blocking_target"], {"kind": "frame", "key_or_number": "s1-2"})
+        record["operation"] = "frame"
+        self.write_json("inputs/request.json", request | {"operation": "frame"})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-2", "task": "paid-manual", "submission_unlocked": True})
+        self.assertNotEqual(self.runner.snapshot("job", include_logs=False)["recovery_action"], "retrieve_only")
+
+    def test_r5p1_taskless_staged_clip_can_be_retrieved(self):
+        request, _ = self.register_job(operation="segment")
+        path = self.staged_segment({"cny": 1})
+        revision = json.loads(path.read_text())["revision"]
+        clip = self.out / "inputs" / f"segment-{revision}" / "clips" / "seg1.mp4"
+        clip.parent.mkdir()
+        clip.write_bytes(b"downloaded")
+        request.update(segment=1, segment_revision=revision)
+        self.assertTrue(segments.edit_retrievable(request, segments.read_context(request)))
+
+    def test_r5p1_locked_frame_disables_segment_resume_button(self):
+        request, _ = self.register_job(operation="segment")
+        path = self.staged_segment({"task": "paid-segment"})
+        request.update(segment=1, segment_revision=json.loads(path.read_text())["revision"])
+        self.write_json("inputs/request.json", request)
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "downloaded": True})
+        result = self.runner.snapshot("job", include_logs=False)
+        self.assertFalse(result["can_resume_video"])
+        self.assertEqual(result["recovery_action"], "retrieve_only")
+
+    def test_r5p1_unreadable_segment_cards_disable_mutations(self):
+        self.register_job(frame_mode="none")
+        self.write_json("state.json", {"segs": {"0": {"cny": -1}}})
+        review = self.runner.snapshot("job", include_logs=False)["review"]
+        self.write_json("inputs/review.json", {"confirmed_version": review["version"]})
+        result = self.runner.snapshot("job", include_logs=False)
+        self.assertTrue(result["state_unreadable"])
+        self.assertTrue(result["segments"])
+        for card in result["segments"]:
+            self.assertFalse(card["can_regenerate"])
+            self.assertFalse(card["can_rewrite"])
+
+    def test_r5p1_same_operation_restart_keeps_companion_state(self):
+        request, record = self.register_job(operation="frames")
+        prior_id = record["operation_id"]
+        prior_request = (self.out / "inputs/request.json").read_bytes()
+        write = control.atomic_write_bytes_safe
+
+        def fail_restore(path, content):
+            if Path(path).name == "request.json" and content == prior_request:
+                raise OSError("rollback failed")
+            return write(path, content)
+
+        with mock.patch.object(control, "atomic_write_bytes_safe", side_effect=fail_restore), mock.patch.object(
+            control, "safe_unlink_child", side_effect=OSError("publication failed")
+        ):
+            with self.assertRaisesRegex(OSError, "publication failed"):
+                self.runner.restart(record, request | {"frames": "none"}, {}, unlink_inputs=("unused.json",))
+        self.assertNotEqual(record["operation_id"], prior_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(json.loads((self.out / "inputs/request.json").read_text())["frames"], "none")
+        self.assertTrue((self.out / "state.json").exists())
+
+    def test_r5p1_uncertain_restart_settles_only_memory(self):
+        request, record = self.register_job()
+        publication_failed = False
+        read, write = control.safe_read_child_bytes, control.atomic_write_bytes_safe
+
+        def fail_publish(*_):
+            nonlocal publication_failed
+            publication_failed = True
+            raise OSError("publication failed")
+
+        def fail_restore(path, content):
+            if publication_failed and Path(path).name == "request.json":
+                raise OSError("rollback failed")
+            return write(path, content)
+
+        def fail_verify(parent, name, **kwargs):
+            if publication_failed and name == "request.json":
+                raise OSError("read failed")
+            return read(parent, name, **kwargs)
+
+        with mock.patch.object(control, "safe_unlink_child", side_effect=fail_publish), mock.patch.object(
+            control, "atomic_write_bytes_safe", side_effect=fail_restore
+        ), mock.patch.object(control, "safe_read_child_bytes", side_effect=fail_verify):
+            with self.assertRaisesRegex(OSError, "publication failed"):
+                self.runner.restart(record, request | {"operation": "frames"}, {}, unlink_inputs=("unused.json",))
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record["state_unreadable"])
+        self.assertFalse(self.runner.has_active_work())
+        self.runner.available()
+        with self.assertRaises(jobs.JobControlStateError):
+            self.runner.pause("job")
+        with self.assertRaises(jobs.JobControlStateError):
+            self.runner.stop("job")
+        saved = json.loads((self.runner.storage / "jobs/job.json").read_text())
+        self.assertEqual(saved["status"], "queued")
+        self.assertEqual(saved["restart_prev_operation"], "pipeline")
+
+    def test_r5p1_prefill_rejects_missing_or_invalid_saved_fields(self):
+        request, _ = self.register_job(kind="one")
+        client = self.workbench_client()
+        for candidate in ({}, {"prompt": None}, {"seconds": 16}, {"seconds": 6.5}, {"aspect": "bad"}):
+            with self.subTest(candidate=candidate):
+                self.write_json("inputs/request.json", request | candidate if candidate else {})
+                response = client.get("/api/jobs/job/prefill")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json["code"], "job_prefill_corrupt")
+
+    def test_r5p1_downgrade_rejects_unknown_status(self):
+        from scripts import prepare_downgrade
+
+        _, record = self.register_job(kind="one", status="succeeded")
+        for status in (None, [], {}, "unknown"):
+            with self.subTest(status=status):
+                record["status"] = status
+                self.runner.save(record)
+                _, _, blockers = prepare_downgrade.prepare_downgrade(self.runner.storage, dry_run=True)
+                self.assertTrue(any("invalid status" in blocker for blocker in blockers), blockers)
+
+    def test_r5p1_downgrade_uses_confined_worker_lock_probe(self):
+        from scripts import prepare_downgrade
+
+        self.register_job(kind="one", status="succeeded")
+        self.write_json("state.json", {})
+        lock_path = self.out / "inputs/worker.lock"
+        lock_path.touch()
+        exists = Path.exists
+
+        def reject_raw_lock_probe(path):
+            if path == lock_path:
+                raise AssertionError("worker.lock requires a confined probe")
+            return exists(path)
+
+        with mock.patch.object(Path, "exists", reject_raw_lock_probe):
+            _, _, blockers = prepare_downgrade.prepare_downgrade(self.runner.storage, dry_run=True)
+        self.assertEqual(blockers, [])
+
+    def test_r5p1_log_cursor_updates_only_for_successful_append(self):
+        _, record = self.register_job(kind="one")
+        log = self.runner.storage / "jobs/job.log"
+        self.runner.append_job_log("job", "[WARN] first\n")
+        self.assertEqual(record["log_alert_offset"], log.stat().st_size)
+        offset = record["log_alert_offset"]
+        seq = record["log_alert_seq"]
+        self.runner.append_job_log("job", "")
+        self.assertEqual(record["log_alert_offset"], offset)
+        with mock.patch.object(self.runner, "_open_safe_log_fd", side_effect=OSError("disk unavailable")):
+            self.runner.append_job_log("job", "[ERROR] lost\n")
+        self.assertEqual((record["log_alert_offset"], record["log_alert_seq"]), (offset, seq))
+
+    def test_r5p1_film_reference_nesting_uses_dialogue_problem(self):
+        from workbench import server
+
+        client = self.workbench_client()
+        with mock.patch.object(server.DefaultJSONProvider, "loads", side_effect=RecursionError):
+            response = client.post("/api/film/references", json={"film": {}}, headers=WORKBENCH_HEADERS)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json["code"], "dialogue_request_json")
+
+    def test_r5p1_macos_artifact_uses_canonical_root(self):
+        from workbench import server
+
+        self.register_job(kind="one", status="succeeded")
+        clip = self.out / "clip.mp4"
+        clip.write_bytes(b"clip")
+        client = self.workbench_client()
+        alias = self.out.with_name(self.out.name.upper())
+        if not alias.is_dir():
+            # Model the same directory identity on a case-sensitive test volume.
+            alias.mkdir()
+        client.application.extensions["jobs"].records["job"]["output_dir"] = str(alias)
+        samefile = Path.samefile
+
+        def same_directory(path, other):
+            return (path == self.out.resolve() and Path(other) == alias.resolve()) or samefile(path, other)
+
+        with mock.patch.object(server.sys, "platform", "darwin"), mock.patch.object(
+            Path, "samefile", same_directory
+        ), mock.patch.object(segments, "visible_file", return_value=clip.resolve()), mock.patch.object(
+            segments, "file_version", return_value=None
+        ):
+            response = client.get("/api/jobs/job/files/clip.mp4")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, b"clip")
+        response.close()
+
+    def test_r5p1_cli_subtitle_and_assembly_use_confined_clips(self):
+        request, _ = self.register_job(frame_mode="none")
+        job = film.Job(self.out)
+        (self.out / "clips").mkdir()
+        clips = []
+        for segment in film.plan(self.script["shots"]):
+            idx = segment["idx"]
+            clip = job.dir / "clips" / f"seg{idx + 1}.mp4"
+            clip.write_bytes(b"clip")
+            clips.append(clip)
+            job.put("segs", str(idx), file="stale-record-path", cny=1)
+        with mock.patch.object(film, "stage_frames", return_value=[]), mock.patch.object(
+            film.media, "join"
+        ) as join, mock.patch.object(film, "report"):
+            film.run(self.out, self.out / "inputs/film.json", request["frames"], drain_only=True)
+        self.assertEqual(join.call_args.args[0], clips)
+        script = {**self.script, "speech": "en"}
+        script["shots"][0]["line"] = "Hello."
+        with mock.patch.object(film.config, "SUBTITLE_CHECKS_ENABLED", True), mock.patch.object(
+            film.check, "subtitles", return_value={"checked": True}
+        ) as subtitles:
+            film.stage_check(job, script, film.plan(script["shots"]))
+        self.assertEqual([call.args[0] for call in subtitles.call_args_list], clips)
+
+    def test_r5p1_locale_fallback_handles_legacy_frame_edit(self):
+        request, record = self.register_job(operation="frame")
+        request.pop("lang")
+        record.pop("lang")
+        self.write_json("inputs/request.json", request)
+        self.write_json("state.json", {"frames": {}, "segs": {}})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": "draft", "submission_unlocked": True})
+        with mock.patch.object(jobs, "preflight"), mock.patch.object(self.runner, "launch"):
+            self.runner.resume("job", {})
+        state = json.loads((self.out / "state.json").read_text())
+        self.assertEqual(state["frames"]["s1-1"]["error"], message("frame_submission_unlocked", "en"))
+
+    def test_r5p1_redownload_preserves_cumulative_manual_frame_billing(self):
+        self.register_job()
+        planned = film.plan(self.script["shots"])
+        pictures = {segment["idx"]: film.refs(self.script, segment, "shot") for segment in planned}
+        job = film.Job(self.out)
+        job.put("frames", "s1-1", revision="edit", file="prior.png", task="paid", cny=5.5, billing_complete=False)
+
+        def download(prompt, references, aspect, out, **kwargs):
+            out.write_bytes(b"frame")
+            return 0.25
+
+        with mock.patch.object(frames, "draw", side_effect=download), self.assertRaises(control.JobPaused):
+            film.stage_frames(job, self.script, planned, pictures, drain_only=True, resume_tasks=True)
+        saved = job.state["frames"]["s1-1"]
+        self.assertEqual(saved["cny"], 5.5)
+        self.assertFalse(saved["billing_complete"])
+
     def test_recovered_terminal_segment_releases_pending_edit_lock(self):
         request, _ = self.register_job(frame_mode="none")
         self.staged_segment({"submission_unknown": True, "task": "recovered", "terminal_failed": True, "cny": 0})
@@ -843,7 +1144,8 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                  mock.patch.object(Path, "read_bytes", side_effect=AssertionError("copy must stream")), \
                  mock.patch.object(control.os, "fsync", wraps=os.fsync) as flush:
                 segments.publish_file(source, target)
-                flush.assert_called_once()
+                expected_syncs = 2 if control._supports_posix_dir_fd_ops() else 1
+                self.assertEqual(flush.call_count, expected_syncs)
             self.assertEqual(target.read_bytes(), payload)
             self.assertEqual(list(self.out.glob(".film.mp4.*.tmp")), [])
 
@@ -1955,6 +2257,9 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
 
         request, _ = self.register_job(frame_mode="none")
         self.write_json("state.json", {"frames": {}, "segs": {"0": {"file": "seg1.mp4"}, "1": {"file": "seg2.mp4"}}})
+        (self.out / "clips").mkdir()
+        for number in (1, 2):
+            (self.out / "clips" / f"seg{number}.mp4").write_bytes(b"clip")
         with mock.patch.object(film.config, "SUBTITLE_CHECKS_ENABLED", True), \
              mock.patch.object(film, "_all_segments_complete", return_value=True), \
              mock.patch.object(film, "stage_check") as stage_check, \
