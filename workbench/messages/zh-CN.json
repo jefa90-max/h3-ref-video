@@ -132,6 +132,7 @@
   "downgrade_offline_billing": "输出目录已离线，账单不完整或无法验证",
   "downgrade_invalid_cost": "{location} 的 cny 不是有限的非负数",
   "downgrade_incomplete_billing": "{location} 的账单不完整，旧版本无法核算已完成的产物",
+  "downgrade_request_mismatch": "inputs/request.json 与任务元数据不一致",
   "downgrade_changed_lock": "取得 worker.lock 后锁文件发生变化",
   "downgrade_changed_inputs": "预检后 {path} 下的 inputs 目录发生变化",
   "downgrade_revalidation_failed": "无法复验待转换任务（{detail}）",

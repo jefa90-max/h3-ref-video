@@ -878,14 +878,44 @@ def _safe_finite_float(value) -> tuple[float, bool]:
 
 
 def _record_billing_complete(record, *, has_output: bool | None = None) -> bool:
-    if not isinstance(record, dict) or record.get("billing_complete") is False:
+    if not isinstance(record, dict) or record.get("billing_complete", True) is not True:
         return False
     cny = record.get("cny")
     if cny is None:
         if has_output is None:
-            has_output = bool(record.get("file"))
-        return not has_output or bool(record.get("terminal_failed") or record.get("task_failed"))
+            has_output = bool(record.get("file") or record.get("downloaded"))
+        return not has_output
     return frames.finite_nonnegative_number(cny) is not None
+
+
+def _film_billing_complete(out, frame_records, segment_records, *, demo=False) -> bool:
+    for directory, records in (("frames", frame_records), ("clips", segment_records)):
+        output_ids = set()
+        if not demo:
+            try:
+                names = control.safe_list_children(out / directory)
+            except FileNotFoundError:
+                names = []
+            except OSError:
+                return False
+            for name in names:
+                if directory == "frames":
+                    if name.startswith(".") or not name.endswith(".png"):
+                        continue
+                    identifier = name[:-4]
+                else:
+                    match = re.fullmatch(r"seg([1-9][0-9]*)\.mp4", name)
+                    if match is None:
+                        continue
+                    identifier = str(int(match[1]) - 1)
+                if control.has_nonempty_regular_file(out, Path(directory) / name):
+                    output_ids.add(identifier)
+        if not output_ids.issubset(records) or not all(
+            _record_billing_complete(rec, has_output=True if identifier in output_ids else None)
+            for identifier, rec in records.items()
+        ):
+            return False
+    return True
 
 
 def _pending_edits_billing_complete(out, state) -> bool:
@@ -895,8 +925,8 @@ def _pending_edits_billing_complete(out, state) -> bool:
     frame_edit, bad = _safe_read_json_dict(frame_path) if frame_path is not None else (None, True)
     if bad:
         return False
-    if frame_edit and not frame_edit.get("applied") and not frame_edit.get("task_failed"):
-        if not _record_billing_complete(frame_edit, has_output=bool(frame_edit.get("downloaded"))):
+    if frame_edit and not frame_edit.get("applied"):
+        if not _record_billing_complete(frame_edit):
             return False
 
     edit_path = control.safe_inputs_child(out, "segment-edit.json")
@@ -913,17 +943,25 @@ def _pending_edits_billing_complete(out, state) -> bool:
     if bad:
         return False
     staged_records = (staged or {}).get("segs")
+    edit_has_output = bool(edit.get("generated") or edit.get("publishing")
+                           or segments.has_local_clip(staged_path.parent, f"clips/seg{number}.mp4"))
     if staged_records is None:
-        return True
+        return not edit_has_output
     if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
         return False
     try:
         live = segments._live_segment_record(state, number)
     except InputError:
         return False
-    if segments.pending_superseded(live, edit, staged_records.get(str(number - 1), {}), out=out, number=number):
+    target = str(number - 1)
+    if edit_has_output and target not in staged_records:
+        return False
+    if not edit_has_output and segments.pending_superseded(live, edit, staged_records.get(target, {}), out=out, number=number):
         return True
-    return all(rec.get("terminal_failed") or _record_billing_complete(rec) for rec in staged_records.values())
+    return all(
+        _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None)
+        for identifier, rec in staged_records.items()
+    )
 
 
 def _windows_final_path(fd: int) -> Path:
@@ -1878,7 +1916,7 @@ class Jobs:
         try:
             windows_base = _windows_dos_path(jobs_base.resolve(strict=True)) if sys.platform == "win32" else None
             with control._safe_child_location(jobs_base, raw_path.name) as (child, dir_fd):
-                fd = os.open(child, flags, 0o666, dir_fd=dir_fd)
+                fd = os.open(child, flags, 0o600, dir_fd=dir_fd)
         except FileNotFoundError:
             return None
         except IsADirectoryError as exc:
@@ -2794,10 +2832,8 @@ class Jobs:
                     frames_sum += val
                 else:
                     result["state_unreadable"] = True
-            billing_complete = all(
-                _record_billing_complete(rec)
-                for records in (raw_frames_state, raw_segs_state)
-                for rec in (records or {}).values()
+            billing_complete = _film_billing_complete(
+                out, raw_frames_state or {}, raw_segs_state or {}, demo=bool(saved.get("demo")),
             ) and (saved.get("demo") or _pending_edits_billing_complete(out, context["state"]))
             video_sum = 0.0
             gpu_sum = 0.0
@@ -2962,21 +2998,21 @@ class Jobs:
                     result["can_resume_video"] = False
                 result["can_continue"] = False
                 result["review_needed"] = False
+            if not _frame_edit_safe_to_route_away(active_frame, False):
+                operation = saved.get("operation")
+                if not (
+                    (operation == "frame" and _retrievable_frame_edit(active_frame))
+                    or (operation == "segment" and segments.edit_retrievable(saved, context))
+                ):
+                    result.update(can_resume_video=False, can_resume_frames=False, can_resume_pipeline=False)
+                result.update(can_continue=False, review_needed=False)
             if result["can_continue"]:
-                has_locked_frame_edit = bool(
-                    active_frame
-                    and (
-                        frame_edit_task_pending(active_frame)
-                        or active_frame.get("downloaded")
-                        or (active_frame.get("submission_unknown") and not active_frame.get("task"))
-                    )
-                )
                 has_locked_affected = any(
                     (card["number"] in affected_dirty)
                     and (card["task_pending"] or card["submission_unknown"] or card["publishing"])
                     for card in result["segments"]
                 )
-                if has_locked_frame_edit or has_locked_affected:
+                if has_locked_affected:
                     result["can_continue"] = False
                     result["review_needed"] = False
             try:
@@ -3137,11 +3173,7 @@ class Jobs:
                         val, bad = _safe_finite_float(r.get("cny"))
                         cost_bad = cost_bad or bad
                         vid += val
-                billing_complete = all(
-                    _record_billing_complete(rec)
-                    for records in (raw_fr, raw_sg)
-                    for rec in (records or {}).values()
-                ) and _pending_edits_billing_complete(out, state)
+                billing_complete = _film_billing_complete(out, raw_fr or {}, raw_sg or {}) and _pending_edits_billing_complete(out, state)
                 cost_cny, sum_ovf = _finalize_finite_sum(fr + vid, 4)
                 cost_bad = cost_bad or sum_ovf
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
@@ -3173,7 +3205,7 @@ class Jobs:
             persisted = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
             frames_done = int(persisted.get("frames", persisted.get("frames_done", 0)) or 0)
             clips_done = int(persisted.get("clips", persisted.get("clips_done", 0)) or 0)
-            cost_cny = float(record.get("cost_cny") or 0.0)
+            cost_cny, cost_bad = _safe_finite_float(record.get("cost_cny"))
             billing_complete = record.get("billing_complete", bool(record.get("demo"))) is True
             has_unsettled = bool(record.get("has_unsettled_tasks", False))
             missing_flags = (
@@ -3185,6 +3217,7 @@ class Jobs:
                 or dir_bad
                 or missing_flags
                 or (not record.get("demo") and has_unsettled)
+                or cost_bad
             )
 
         warn, error, seq = self._saved_log_alert_totals(record) or (0, 0, 0)
@@ -3233,6 +3266,9 @@ class Jobs:
             or ("billing_complete" not in record and not record.get("demo"))
         ):
             return None
+        cost_cny, cost_bad = _safe_finite_float(record.get("cost_cny"))
+        if cost_bad:
+            return None
         prog = record["progress_summary"]
         base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary", "state_seeded")}
         warn, error, seq = self._saved_log_alert_totals(record) or (0, 0, 0)
@@ -3244,7 +3280,7 @@ class Jobs:
                 "clips": int(prog.get("clips", prog.get("clips_done", 0)) or 0),
                 "clips_total": int(prog.get("clips_total", record.get("clips_total", 1 if record["kind"] == "one" else 0)) or 0),
             },
-            cost_cny=float(record.get("cost_cny") or 0.0),
+            cost_cny=cost_cny,
             billing_complete=(record.get("billing_complete", bool(record.get("demo"))) is True
                               and not record.get("state_unreadable")),
             has_unsettled_tasks=bool(record.get("has_unsettled_tasks")),
@@ -3685,6 +3721,8 @@ class Jobs:
                 if fe_bad:
                     raise InputError("frame_operation")
                 active_pending = pending_frame if pending_frame and not pending_frame.get("applied") else {}
+                if active_pending.get("downloaded"):
+                    raise InputError("frame_operation")
                 if active_pending.get("submission_unknown") and not active_pending.get("task"):
                     raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
                 if frame_edit_task_pending(active_pending):
@@ -3747,6 +3785,8 @@ class Jobs:
                 request.pop("_restore_operation", None)
                 request.pop("_reconciled_segs", None)
                 request.pop("_segment_preparation", None)
+                for field in ("redo", "reset_applied", "reset_skipped_segments", "segment", "segment_revision", "rewrite_scope"):
+                    request.pop(field, None)
                 pending = {"key": key, "prompt": prompt, "revision": uuid.uuid4().hex,
                            "character_reference_paths": characters, "reference_paths": reference_paths,
                            "previous": previous, "task": None, "applied": False}
@@ -4212,8 +4252,10 @@ class Jobs:
             # Startup may restore the old operation until its new request is durable.
             for name in unlink_inputs:
                 control.safe_unlink_child(out_dir / "inputs", name)
-        except BaseException:
+        except BaseException as exc:
             rollback_files = []
+            request_rollback_failed = False
+            request_matches_candidate = False
             if request_write_attempted:
                 rollback_files.append((out_dir / "inputs", "request.json", prior_req_bytes if prior_req_existed else None))
             if review_write_attempted:
@@ -4232,16 +4274,45 @@ class Jobs:
                     self.append_job_log(
                         record["id"],
                         f"[WARN] Failed to roll back {name} after restart write error: {type(rb_exc).__name__}: {rb_exc}\n",
-                        record=prior_record,
+                        record=record,
                     )
-            try:
-                self.save(prior_record)
-            except OSError as rb_exc:
-                self.append_job_log(
-                    record["id"],
-                    f"[WARN] Failed to roll back job record after restart write error: {type(rb_exc).__name__}: {rb_exc}\n",
-                    record=prior_record,
-                )
+                    if name == "request.json":
+                        try:
+                            exists, current_request = control.safe_read_child_bytes(
+                                parent, name, max_bytes=control.SAFE_JSON_MAX_BYTES,
+                            )
+                        except OSError:
+                            request_rollback_failed = True
+                        else:
+                            request_rollback_failed = (exists, current_request) != (prior_req_existed, prior_req_bytes)
+                            request_matches_candidate = current_request == json.dumps(
+                                request, ensure_ascii=False, indent=2,
+                            ).encode("utf-8")
+                        if request_rollback_failed and candidate["operation"] != prior_record.get("operation"):
+                            break  # Retain companions while the new request may still be authoritative.
+            preserve_candidate = request_rollback_failed and candidate["operation"] != prior_record.get("operation")
+            settled_record = candidate if preserve_candidate else prior_record
+            for field in ("log_alert_seq", "log_alert_counts", "log_alert_offset", "log_alert_in_traceback"):
+                if field in record:
+                    settled_record[field] = record[field]
+            if preserve_candidate:
+                if request_matches_candidate:
+                    candidate.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
+                    for field in ("restart_prev_operation", "restart_prev_status", "restart_prev_error", "restart_staged_frame_revision"):
+                        candidate.pop(field, None)
+                record.clear()
+                record.update(candidate)
+                self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
+                self.invalidate_summary_cache(record["id"])
+            if not preserve_candidate or request_matches_candidate:
+                try:
+                    self.save(settled_record)
+                except OSError as rb_exc:
+                    self.append_job_log(
+                        record["id"],
+                        f"[WARN] Failed to persist job record after restart write error: {type(rb_exc).__name__}: {rb_exc}\n",
+                        record=record,
+                    )
             raise
         self._release_uncleaned_worker_lock(record["id"])
         popped_uncleaned = self._uncleaned_children.pop(record["id"], None)
@@ -4947,9 +5018,14 @@ class Jobs:
             if intent != "retrieve_only":
                 request.pop("_restore_operation", None)
             original_operation = request.get("operation", "pipeline")
-            has_locked_seg_edit = False
+            has_locked_seg_edit = has_locked_frame_edit = False
+            pending_frame = None
             if request["kind"] == "film":
                 from . import segments
+                pending_frame, frame_bad = _safe_read_json_dict(fe_resume_path) if fe_resume_path is not None else (None, True)
+                if frame_bad:
+                    raise InputError("resume")
+                has_locked_frame_edit = not _frame_edit_safe_to_route_away(pending_frame, False)
                 seg_context = segments.read_context(request)
                 has_locked_seg_edit = segments.pending_edit_locked(request, seg_context)
                 if seg_context.get("state_unreadable"):
@@ -4965,7 +5041,13 @@ class Jobs:
             preserve_frame_edit_draft = False
             restore_segment_operation = None
             if intent == "retrieve_only":
-                has_retrievable_frame = any(f.get("task_pending") for f in (snapshot.get("storyboard") or []))
+                if request["kind"] == "film":
+                    from .storyboard import frame_records
+                    saved_frames = frame_records(request)
+                    has_retrievable_frame = any(
+                        frames.task_pending(saved_frames.get(card["key"], {}))
+                        for card in (snapshot.get("storyboard") or [])
+                    )
                 has_retrievable_seg = not has_locked_seg_edit and any(
                     c.get("task_pending") for c in (snapshot.get("segments") or [])
                 )
@@ -4978,13 +5060,11 @@ class Jobs:
                         and not (_has_safe_one_clip(out_dir) and film.video_download_recorded(one_st))
                     )
                 if request.get("operation") == "frame":
-                    fe_ret_path = control.safe_inputs_child(out_dir, "frame-edit.json")
-                    fe, fe_bad_ret = _safe_read_json_dict(fe_ret_path) if fe_ret_path is not None else (None, True)
-                    frame_edit_retrievable = not fe_bad_ret and _retrievable_frame_edit(fe)
+                    frame_edit_retrievable = _retrievable_frame_edit(pending_frame)
                 if request.get("operation") == "segment":
                     seg_edit_retrievable = segments.edit_retrievable(request, seg_context)
                 if not (has_retrievable_frame or has_retrievable_seg or one_retrievable or frame_edit_retrievable or seg_edit_retrievable):
-                    raise InputError("resume" if has_locked_seg_edit else "resume_retrieve_none")
+                    raise InputError("resume" if has_locked_seg_edit or has_locked_frame_edit else "resume_retrieve_none")
                 request["drain_only"] = True
                 drain_routed_to_pipeline = False
 
@@ -5086,7 +5166,7 @@ class Jobs:
             ):
                 request["operation"] = "frames"
                 if restore_segment_operation is None:
-                    for key in ("segment", "segment_revision", "rewrite_scope"):
+                    for key in ("segment", "segment_revision", "rewrite_scope", "redo", "reset_applied", "reset_skipped_segments"):
                         request.pop(key, None)
             if request["kind"] == "film" and (request.get("operation") in ("segment", "assemble", "rewrite_segment", "rewrite_prompts") or remaining_pipeline):
                 total_segs = len(snapshot["review"]["plan"]["segments"])
@@ -5158,10 +5238,12 @@ class Jobs:
             if request["kind"] == "one" and snapshot.get("can_resume_video") is False and not retrieve_safe:
                 raise InputError("resume")
             resolved_op = request.get("operation", "pipeline")
-            if resolved_op == "frame":
-                pending, bad = _safe_read_json_dict(fe_resume_path) if fe_resume_path is not None else (None, True)
-                if bad or (pending and not pending.get("applied") and pending.get("submission_unlocked")):
-                    raise InputError("resume")
+            if has_locked_frame_edit and resolved_op != "frame" and not (
+                intent == "retrieve_only" and resolved_op == "segment" and seg_edit_retrievable
+            ):
+                raise InputError("resume")
+            if resolved_op == "frame" and pending_frame and not pending_frame.get("applied") and pending_frame.get("submission_unlocked"):
+                raise InputError("resume")
             retrieve_op_ok = False
             if intent == "retrieve_only" and request["kind"] == "film":
                 if resolved_op == "pipeline":
@@ -5449,6 +5531,11 @@ class Jobs:
                 if self._run_states.get(record["id"]) is run_state:
                     self._run_states.pop(record["id"], None)
                 record.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
+                for field in ("restart_prev_operation", "restart_prev_status", "restart_prev_error", "restart_staged_frame_revision"):
+                    record.pop(field, None)
+                if record.get("output_dir"):
+                    self._restore_drain_operation_if_needed(record["output_dir"], record, persist_record=self.save)
+                self._persist_settled_summary_fields(record)
                 self.save(record)
                 self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
                 self.invalidate_summary_cache(record["id"])
@@ -5575,7 +5662,7 @@ class Jobs:
                         raise OSError("Unreadable state.json")
                     amount = frames.finite_nonnegative_number(state.get("cny"))
                     gpu_seconds = frames.finite_nonnegative_number(state.get("run_s"))
-                    cost_label = f"¥{amount}" if amount is not None and state.get("billing_complete") is not False else "—"
+                    cost_label = f"¥{amount}" if amount is not None and state.get("billing_complete", True) is True else "—"
                     rep_text = message("one_report", lang, path=out / "clip.mp4", cost=cost_label, gpu=gpu_seconds if gpu_seconds is not None else "—",
                                        checks=json.dumps(state.get("subtitles", message("unchecked", lang)), ensure_ascii=False, indent=2))
                     safe_rep = segments.is_safe_output_artifact_path(out, "report.md")
@@ -5948,12 +6035,21 @@ class Jobs:
         with self.lock:
             self.closing = True
             self._log_cursor_anchors.clear()
-            children = list({id(c): c for c in (*self.children.values(), *self._uncleaned_children.values())}.values())
+            children = {id(child): (child, None) for child in self.children.values()}
+            for identifier, child in self._uncleaned_children.items():
+                children.setdefault(id(child), (child, dict(self.records.get(identifier) or {})))
             lock_handles = list(self._uncleaned_worker_locks.values()) + list(self._pending_worker_locks.values())
             self._uncleaned_worker_locks.clear()
             self._pending_worker_locks.clear()
-        for child in children:
+        for child, record in children.values():
             try:
+                if record is not None and os.name != "nt" and child.poll() is not None and not (
+                    _pid_identity_matches(child.pid, record.get("pid_identity"))
+                    or _verify_posix_lock_group_ownership(
+                        record.get("output_dir"), child.pid, _expected_orphan_lock_op(record),
+                    )
+                ):
+                    continue
                 stop_child(child)
             except Exception:
                 pass

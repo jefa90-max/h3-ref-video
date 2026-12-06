@@ -90,8 +90,7 @@ def _remove_join_staging(entry: Path) -> None:
     """Remove a marked staging directory containing only files created by join."""
     try:
         info = entry.lstat()
-        reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        if not stat.S_ISDIR(info.st_mode) or reparse or control._has_symlink_ancestor(entry):
+        if not stat.S_ISDIR(info.st_mode) or control.stat_is_reparse_or_symlink(info) or control._has_symlink_ancestor(entry):
             return
         with ExitStack() as opened:
             parent_fd = entry_fd = None
@@ -116,8 +115,7 @@ def _remove_join_staging(entry: Path) -> None:
             for name in names:
                 child = name if entry_fd is not None else entry / name
                 child_info = os.lstat(child, dir_fd=entry_fd)
-                reparse = getattr(child_info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-                if not stat.S_ISREG(child_info.st_mode) or reparse:
+                if not stat.S_ISREG(child_info.st_mode) or control.stat_is_reparse_or_symlink(child_info):
                     return
                 children[name] = child_info
             if entry_fd is None:

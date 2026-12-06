@@ -446,10 +446,10 @@ def _published_frame(path: Path) -> bool:
     try:
         fd, _ = control.open_safe_regular_file(path.parent, path.name)
         with os.fdopen(fd, "rb") as source:
-            with Image.open(source, formats=["PNG"]) as image:
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
                 image.verify()
             source.seek(0)
-            with Image.open(source, formats=["PNG"]) as image:
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
                 if image.width <= 0 or image.height <= 0:
                     return False
                 image.load()
@@ -906,6 +906,10 @@ def _generate_segment(
         return rec
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
+    if not rec.get("task"):
+        if _is_drain_only():
+            raise control.JobPaused(control_path=control.control_file(ctrl_dir))
+        control.check_pause(ctrl_dir, should_pause=pause_check)
     provider_name = _video_provider_name(rec)
     backend = comfy if provider_name == "comfyui" else rh
     extra_provider = {"provider": provider_name}
@@ -915,9 +919,6 @@ def _generate_segment(
     multi_node = bool(node_pool is not None and len(node_pool.urls) > 1)
     try:
         if not rec.get("task"):
-            if _is_drain_only():
-                raise control.JobPaused(control_path=control.control_file(ctrl_dir))
-            control.check_pause(ctrl_dir, should_pause=pause_check)
             if rec.get("submission_unknown"):
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
                 raise RuntimeError(message(unknown_key, number=i + 1, path=str(job.file)))
@@ -1715,6 +1716,16 @@ def hold_posix_worker_lock(job_dir: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (BlockingIOError, OSError) as exc:
             raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+        if control._supports_posix_dir_fd_ops():
+            dfd = control._open_safe_inputs_dir_fd(job_dir, create_inputs=False)
+            try:
+                lock_stat = os.lstat("worker.lock", dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        else:
+            lock_stat = lock_path.lstat()
+        if not os.path.samestat(os.fstat(handle.fileno()), lock_stat):
+            raise OSError(message("segment_publication_pending", path=lock_path))
         control.write_posix_worker_lock_meta(handle.fileno(), {
             "source": "cli", "pgid": os.getpgrp(), "pid": os.getpid(),
         })

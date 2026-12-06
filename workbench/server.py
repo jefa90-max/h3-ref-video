@@ -100,6 +100,8 @@ def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path
     if not isinstance(raw_target, str) or not raw_target:
         return None
     norm = raw_target.replace("/", "\\")
+    if ".." in norm.split("\\"):
+        return None
     local_verbatim = _WINDOWS_LOCAL_VERBATIM_DRIVE_RE.match(norm)
     if local_verbatim:
         drive, rest = local_verbatim.group(1), local_verbatim.group(2) or ""
@@ -1767,7 +1769,9 @@ def create_app(storage=None, env_path=None):
             try:
                 # Artifact publication returns absolute paths. Normalize only known
                 # platform aliases for the root instead of following job symlinks.
-                root = control._normalize_platform_root_alias(Path(os.path.abspath(out)))
+                if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(control._normalize_platform_root_alias(out)):
+                    break
+                root = out.resolve() if os.name == "nt" else control._normalize_platform_root_alias(out)
                 fd, file_stat = control.open_safe_regular_file(root, source.relative_to(root))
                 stream = os.fdopen(fd, 'rb')
                 fd = -1

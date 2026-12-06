@@ -29,12 +29,16 @@ from workbench.jobs import (  # noqa: E402
     ACTIVE_STATUSES,
     _DEFAULT_WORKER_LOCKED,
     _acquire_posix_worker_lock,
+    _allow_frame_failure_downgrade,
     _drain_restore_edit_name,
+    _film_billing_complete,
+    _pending_edits_billing_complete,
     _pid_reused,
     _posix_group_alive,
     _probe_output_dir_state,
     _safe_read_json_dict,
     _safe_read_state_json_dict,
+    _validate_and_pin_request,
     probe_worker_lock,
     process_alive,
     worker_locked,
@@ -49,7 +53,7 @@ def _downgrade_message(name, **values):
 
 def _probe_dir_writable_safe(directory: Path) -> bool:
     """Verify directory is not symlinked and supports atomic create+unlink without modifying existing files."""
-    if control._has_symlink_ancestor(directory) or control.is_reparse_or_symlink(directory):
+    if control._has_symlink_ancestor(directory) or control.is_reparse_or_symlink(control._normalize_platform_root_alias(directory)):
         return False
     probe_name = f".downgrade-probe.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     flags = (
@@ -130,7 +134,7 @@ def _safe_read_backup_text(
     else:
         if (
             control._has_symlink_ancestor(path.parent)
-            or control.is_reparse_or_symlink(path.parent)
+            or control.is_reparse_or_symlink(control._normalize_platform_root_alias(path.parent))
             or control.is_reparse_or_symlink(path)
         ):
             raise OSError(f"Refusing symlinked backup target: {path}")
@@ -222,17 +226,23 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     request, req_bad = _safe_read_json_dict(req_path) if req_path is not None else (None, True)
     if state_bad or req_bad:
         raise ValueError("single-clip state.json or inputs/request.json is unreadable; cannot verify paid task state")
+    if request is not None:
+        identity = {"kind": "one", "output_dir": str(out_dir), **record}
+        pinned, invalid = _validate_and_pin_request(request, identity)
+        if invalid or pinned is None:
+            raise ValueError(_downgrade_message("downgrade_request_mismatch"))
     if (state is None and (unsettled or request is not None or record.get("state_seeded"))
             or unsettled and not (state or {}).get("task")):
         raise ValueError("single-clip state.json is missing or incomplete; cannot verify paid task state")
+    has_output = control.has_nonempty_regular_file(out_dir, "clip.mp4")
+    _check_record_billing(state or {}, "state.json", has_output=has_output)
     if state:
         task = state.get("task")
         cny = state.get("cny")
-        _check_record_billing(state, "state.json")
         if (task is not None and (not isinstance(task, str) or not task.strip())
                 or state.get("submission_unknown") and not task
                 or task and not state.get("terminal_failed") and not state.get("h3")
-                and not (cny is not None and control.has_nonempty_regular_file(out_dir, "clip.mp4"))):
+                and not (cny is not None and has_output)):
             raise ValueError("single-clip paid task state is incomplete; retrieve it before downgrading")
     return hashlib.sha256(json.dumps((state, request), ensure_ascii=True).encode("ascii")).digest()
 
@@ -248,11 +258,13 @@ def _check_downgrade_billing(records, location: str) -> None:
         _check_record_billing(rec, f"{location}.{key}")
 
 
-def _check_record_billing(record: dict, location: str) -> None:
+def _check_record_billing(record: dict, location: str, *, has_output: bool = False) -> None:
     cny = record.get("cny")
     if cny is not None and frames.finite_nonnegative_number(cny) is None:
         raise ValueError(_downgrade_message("downgrade_invalid_cost", location=location))
-    if record.get("billing_complete") is False and not (record.get("terminal_failed") or record.get("task_failed")):
+    if record.get("billing_complete", True) is not True or (
+        cny is None and (has_output or record.get("file") or record.get("downloaded"))
+    ):
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
 
 
@@ -296,6 +308,15 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     req_doc, req_bad = _safe_read_json_dict(req_path)
     if req_bad:
         raise ValueError("inputs/request.json is unreadable; inspect before downgrading")
+    pinned = None
+    if req_doc is not None:
+        identity = {"kind": "film", "output_dir": str(out_dir), **record}
+        pinned, invalid = _validate_and_pin_request(
+            req_doc, identity,
+            allow_frame_failure_downgrade=_allow_frame_failure_downgrade(out_dir, req_doc, identity),
+        )
+        if invalid or pinned is None:
+            raise ValueError(_downgrade_message("downgrade_request_mismatch"))
     if not control.valid_reset_skipped_segments(req_doc or {}):
         raise ValueError("inputs/request.json reset_skipped_segments is unreadable")
     if (req_doc or {}).get("reset_skipped_segments"):
@@ -332,11 +353,18 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
 
     if staged is not None:
         _check_downgrade_billing(staged.get("segs"), f"inputs/segment-{rev}/state.json:segs")
+    if not record.get("demo"):
+        if not _film_billing_complete(
+            out_dir, (state or {}).get("frames") or {}, (state or {}).get("segs") or {},
+        ):
+            raise ValueError(_downgrade_message("downgrade_incomplete_billing", location="state.json"))
+        if segment_edit and not segment_edit.get("applied") and not _pending_edits_billing_complete(out_dir, state or {}):
+            raise ValueError(_downgrade_message("downgrade_incomplete_billing", location="inputs/segment-edit.json"))
 
     restore_req = None
     if restore_edit_name is not None:
         restore_edit = frame_edit if restore_edit_name == "frame-edit.json" else segment_edit
-        restore_req = (req_path, req_doc, restore_op if restore_edit and not restore_edit.get("applied") else None)
+        restore_req = (req_path, pinned, restore_op if restore_edit and not restore_edit.get("applied") else None)
     fingerprint = hashlib.sha256(
         json.dumps((state, frame_edit, segment_edit, staged, req_doc), ensure_ascii=True).encode("ascii")
     ).digest()
@@ -357,8 +385,20 @@ def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
             return None
         os.close(fd)
         raise
+    if handle is None:
+        raise FileNotFoundError(_downgrade_message("downgrade_changed_inputs", path=out_dir))
     try:
-        if not os.path.samestat(os.fstat(handle.fileno()), (out_dir / "inputs" / "worker.lock").lstat()):
+        if control._supports_posix_dir_fd_ops():
+            dfd = control._open_safe_inputs_dir_fd(out_dir, create_inputs=False)
+            if dfd is None:
+                raise FileNotFoundError(_downgrade_message("downgrade_changed_inputs", path=out_dir))
+            try:
+                lock_stat = os.lstat("worker.lock", dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        else:
+            lock_stat = (out_dir / "inputs" / "worker.lock").lstat()
+        if not os.path.samestat(os.fstat(handle.fileno()), lock_stat):
             raise OSError(_downgrade_message("downgrade_changed_lock"))
     except BaseException:
         handle.close()
@@ -375,8 +415,7 @@ def _inputs_signature(out_dir: Path) -> tuple[str, tuple[int, int] | None]:
         info = inputs.lstat()
     except OSError:
         return "unreadable", None
-    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not stat.S_ISDIR(info.st_mode) or reparse:
+    if not stat.S_ISDIR(info.st_mode) or control.stat_is_reparse_or_symlink(info):
         return "unreadable", None
     return state, (info.st_dev, info.st_ino)
 
@@ -435,6 +474,7 @@ def _rollback_written(written_jobs, *, reacquire_locks: bool) -> list[str]:
                     control.atomic_write_text_safe(path, original)
             except (OSError, UnicodeError):
                 failed_restore = True
+                break
         if failed_restore:
             unrolled.append(jid)
     return list(reversed(unrolled))

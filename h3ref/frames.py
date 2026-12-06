@@ -419,6 +419,8 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
     for _ in range(MAX_POLL_ATTEMPTS):
         try:
             st = poll(task)
+        except ContentPolicyError:
+            raise
         except (RuntimeError, config.MissingConfiguration):
             if published:
                 return None
@@ -431,15 +433,16 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 http.download(st["url"], out)
             return cny
         if st["state"] == "failed":
-            if published:
-                return None
             if st.get("moderation_failed") or is_moderation_error(st.get("error")):
                 error = ContentPolicyError(st.get("error"))
                 record(task_failed=True, moderation_error=error.reason, error=str(error))
                 raise error
+            if published:
+                return None
             error = "frame failed: " + str(st.get("error"))
             record(task_failed=True, moderation_error=None, error=error)
             raise RuntimeError(error)
+        published = False
         time.sleep(6)
     if published:
         return None

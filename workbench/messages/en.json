@@ -132,6 +132,7 @@
   "downgrade_offline_billing": "output directory is offline; billing is incomplete or unverifiable",
   "downgrade_invalid_cost": "{location} cny is not a finite non-negative number",
   "downgrade_incomplete_billing": "{location} has incomplete billing; older releases cannot account for the completed output",
+  "downgrade_request_mismatch": "inputs/request.json does not match job metadata",
   "downgrade_changed_lock": "worker.lock changed after acquisition",
   "downgrade_changed_inputs": "inputs directory changed after preflight in {path}",
   "downgrade_revalidation_failed": "cannot revalidate candidate ({detail})",

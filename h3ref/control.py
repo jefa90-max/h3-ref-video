@@ -152,6 +152,12 @@ def is_reparse_or_symlink(path: Path | str) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
+    return stat_is_reparse_or_symlink(st)
+
+
+def stat_is_reparse_or_symlink(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(getattr(st, "st_mode", 0)):
+        return True
     attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     if attrs & reparse_flag:
@@ -210,7 +216,7 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     if _has_symlink_ancestor(root):
         raise OSError(f"Refusing symlinked lock ancestor: {root}")
     inputs_dir = root / "inputs"
-    if is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+    if is_reparse_or_symlink(_normalize_platform_root_alias(root)) or is_reparse_or_symlink(inputs_dir):
         raise OSError(f"Refusing symlinked lock parent: {inputs_dir}")
     lock_path = inputs_dir / "worker.lock"
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -412,7 +418,7 @@ def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
     if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
         return None
     root = Path(out_dir)
-    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)):
         return None
     try:
         root_resolved = root.resolve()
@@ -688,7 +694,7 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
         raise OSError(f"Refusing invalid write target: {target_str}")
     if (
         _has_symlink_ancestor(path_cls(parent_str))
-        or is_reparse_or_symlink(path_cls(parent_str))
+        or is_reparse_or_symlink(_normalize_platform_root_alias(path_cls(parent_str)))
         or is_reparse_or_symlink(path_cls(target_str))
     ):
         raise OSError(f"Refusing symlink or reparse write target: {target_str}")
@@ -794,7 +800,7 @@ def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
         return None
     root = Path(out_dir)
     inputs_dir = root / "inputs"
-    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)) or is_reparse_or_symlink(inputs_dir):
         return None
     try:
         root_resolved = root.resolve()
@@ -837,7 +843,7 @@ def _fsync_dir_fd(dfd: int) -> None:
     except AttributeError:
         return
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EROFS):
             raise
 
 
@@ -861,7 +867,7 @@ def _open_safe_inputs_dir_fd(out_dir: Path | str, *, create_inputs: bool = False
     if "\x00" in raw_root or ".." in Path(raw_root).parts:
         raise PermissionError("unsafe output_dir traversal")
     root = Path(raw_root)
-    if is_reparse_or_symlink(root) or is_reparse_or_symlink(root / "inputs"):
+    if is_reparse_or_symlink(_normalize_platform_root_alias(root)) or is_reparse_or_symlink(root / "inputs"):
         raise PermissionError(f"unsafe symlink or junction under {root}")
     norm = _normalize_platform_root_alias(root)
     parts = norm.parts
@@ -980,7 +986,7 @@ def safe_staged_state_path(out_dir: Path | str, revision) -> Path | None:
 
 def _assert_safe_control_parent(job_dir: Path | str) -> tuple[Path, Path]:
     root = Path(job_dir)
-    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)):
         raise OSError(f"Refusing symlinked job directory: {root}")
     root_resolved = root.resolve()
     inputs_dir = root / "inputs"
@@ -1010,7 +1016,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
     )
     if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
         root = Path(job_dir)
-        if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+        if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)):
             raise OSError(f"Refusing symlinked job directory: {root}")
         ctrl_path = root / "inputs" / "control.json"
         inputs_dfd = _open_safe_inputs_dir_fd(root, create_inputs=True)
@@ -1085,7 +1091,7 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
 def unlink_control_file(job_dir: Path | str) -> None:
     root = Path(job_dir)
     if _supports_posix_dir_fd_ops():
-        if _has_symlink_ancestor(root) or is_reparse_or_symlink(root):
+        if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)):
             return
         try:
             inputs_dfd = _open_safe_inputs_dir_fd(root, create_inputs=False)
@@ -1112,7 +1118,7 @@ def unlink_control_file(job_dir: Path | str) -> None:
         return
 
     inputs_dir = root / "inputs"
-    if _has_symlink_ancestor(root) or is_reparse_or_symlink(root) or is_reparse_or_symlink(inputs_dir):
+    if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)) or is_reparse_or_symlink(inputs_dir):
         return
     try:
         root_resolved = root.resolve()

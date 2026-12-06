@@ -200,17 +200,22 @@ def frame_edit_task_pending(pending: dict) -> bool:
 
 
 def can_edit_frames(request, status):
-    if status == "succeeded":
-        return True
-    if status not in ("failed", "interrupted", "paused", "stopped"):
+    if status not in ("succeeded", "failed", "interrupted", "paused", "stopped"):
         return False
     fe_path = control.safe_inputs_child(Path(request["output_dir"]), "frame-edit.json")
     if fe_path is None:
         return False
     pending, bad = read_json_safe(fe_path, {})
-    if bad:
+    if bad or (
+        pending and not pending.get("applied")
+        and (
+            pending.get("downloaded")
+            or frame_edit_task_pending(pending)
+            or (pending.get("submission_unknown") and not pending.get("task"))
+        )
+    ):
         return False
-    return request.get("operation") != "frame" or bool(
+    return status == "succeeded" or request.get("operation") != "frame" or bool(
         pending.get("moderation_error") or pending.get("task_failed") or pending.get("submission_unlocked")
         or unsubmitted_frame_pending(pending)
     )
@@ -271,7 +276,8 @@ def view(request, artifacts, editable, identifier=None, failed_only=False, *, re
         submission_unknown = any(
             saved.get("submission_unknown") and not saved.get("task") for saved in (rec, pending_for_key)
         )
-        can_edit = editable and available and not task_pending and not submission_unknown and (not failed_only or bool(error) or unsubmitted)
+        can_edit = (editable and available and not task_pending and not submission_unknown
+                    and not active_pending.get("downloaded") and (not failed_only or bool(error) or unsubmitted))
         raw_prompt = pending_for_key.get("prompt") or rec.get("failed_prompt") or rec.get("prompt", description["prompt"])
         description.update(prompt=frames.without_anchor_reference(raw_prompt),
                            url=urls.get(description["path"]), error=error,
@@ -491,8 +497,8 @@ def regenerate(request):
         if total_cny is not None:
             total_cny = round(total_cny, 4)
     billing_complete = (
-        total_cny is not None and pend_cny is not None and pending.get("billing_complete") is not False
-        and previous.get("billing_complete") is not False
+        total_cny is not None and pend_cny is not None and pending.get("billing_complete", True) is True
+        and previous.get("billing_complete", True) is True
         and (prev_cny is not None or (previous.get("cny") is None and not previous.get("file")))
     )
     updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
@@ -527,6 +533,12 @@ def run(request):
     drain_no_assemble = bool(
         request.get("drain_no_assemble") or os.environ.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") == "1"
     )
+    if operation == "frames":
+        from .jobs import _frame_edit_safe_to_route_away
+        pending_path = control.safe_inputs_child(out, "frame-edit.json")
+        pending, bad = read_json_safe(pending_path, {}) if pending_path is not None else ({}, True)
+        if not _frame_edit_safe_to_route_away(pending, bad):
+            raise InputError("resume")
     if operation == "frame":
         regenerate(request)
     elif request["demo"]:

@@ -59,12 +59,12 @@ def _cmd_one_locked(a, out: Path):
     if drain_only and not st.get("task"):
         raise control.JobPaused(control_path=control.control_file(out))
     images = [Path(p).expanduser().resolve() for p in a.image]
-    if not st.get("task") or (not st.get("h3") and not drain_only):
+    if not st.get("task"):
         for p in images:
             if not p.is_file():
                 raise SystemExit(f"找不到参考图：{p}")
     t0 = time.time()
-    if not st.get("h3") and not (drain_only and st.get("task")):
+    if not st.get("h3") and not st.get("task"):
         control.check_pause(out, should_pause=pause_check)
         text = Path(a.prompt).read_text(encoding="utf-8")
         if rewrite.is_rewritten(text):
@@ -156,6 +156,10 @@ def _cmd_one_locked(a, out: Path):
     backend = comfy if provider_name == "comfyui" else rh
     if provider_name == "comfyui" and not endpoint_url:
         endpoint_url = str(st.get("comfyui_url") or "").strip() or (film._safe_video_settings(drain_only=drain_only)["comfyui_url"] or None)
+    if drain_only and provider_name == "comfyui" and (
+        not endpoint_url or (config.comfy_requires_api_key(endpoint_url) and not config.comfy_key())
+    ):
+        raise control.JobPaused(control_path=control.control_file(out))
     ep_kw = film._comfy_endpoint_kwargs(endpoint_url, drain_only=drain_only) if provider_name == "comfyui" else {}
     multi_node = provider_name == "comfyui" and len(film._safe_video_settings(drain_only=drain_only)["comfyui_urls"]) > 1
     poll_interval = 5 if provider_name == "comfyui" else 20
@@ -164,7 +168,12 @@ def _cmd_one_locked(a, out: Path):
     last_progress_log = 0.0
     last_progress_save = 0.0
     for _ in range(poll_limit):
-        res = backend.poll(st["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(st["task"])
+        try:
+            res = backend.poll(st["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(st["task"])
+        except config.MissingConfiguration as exc:
+            if not drain_only:
+                raise
+            raise control.JobPaused(control_path=control.control_file(out)) from exc
         if res["state"] != "running":
             break
         if provider_name == "comfyui":
@@ -189,7 +198,7 @@ def _cmd_one_locked(a, out: Path):
         st.pop("live_progress", None)
         save()
     if res["state"] == "failed":
-        st.update(terminal_failed=True, error=res.get("error"))
+        st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"))
         save()
         raise RuntimeError(message("one_terminal_failed", path=state_file))
     if provider_name == "comfyui":

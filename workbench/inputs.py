@@ -176,7 +176,8 @@ def validate(payload, root, *, normalized_times=False, allow_missing_images=None
                 raise InputError("film_invalid", detail=str(exc)) from exc
         if job["frames"] != "none":
             saved_frames = {}
-            if job["output_dir"]:
+            if (job["output_dir"] and "\x00" not in job["output_dir"]
+                    and ".." not in Path(job["output_dir"]).parts):
                 out_base = Path(os.path.normpath(str(root)))
                 raw_out = Path(job["output_dir"]).expanduser()
                 out_cand = Path(os.path.normpath(str(raw_out if raw_out.is_absolute() else (out_base / raw_out))))
@@ -263,7 +264,8 @@ def needed_video_providers(job, env):
             if out and pending
             else ({}, False)
         )
-        if not staged_bad and seg_mod.staged_clip_ready(pending, staged, out_dir=out):
+        if not staged_bad and (seg_mod.staged_clip_ready(pending, staged, out_dir=out)
+                               or seg_mod.staged_download_available(out, pending, staged, segment_num)):
             return []
         if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             return [staged.get("provider") or "runninghub"]
@@ -396,7 +398,8 @@ def resumable_comfyui_state(job, env):
             if out and pending
             else ({}, False)
         )
-        if not staged_bad and seg_mod.staged_clip_ready(pending, staged, out_dir=out):
+        if not staged_bad and (seg_mod.staged_clip_ready(pending, staged, out_dir=out)
+                               or seg_mod.staged_download_available(out, pending, staged, segment_num)):
             return [], False
         if not staged_bad and staged.get("task") and not staged.get("terminal_failed"):
             if (staged.get("provider") or "runninghub") != "comfyui":
