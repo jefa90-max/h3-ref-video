@@ -969,6 +969,17 @@ def _record_billing_complete(record, *, has_output: bool | None = None) -> bool:
     return frames.finite_nonnegative_number(cny) is not None
 
 
+def _probe_nonempty_regular_file(root: Path | str, relative_path: Path | str) -> bool | None:
+    try:
+        fd, st = control.open_safe_regular_file(root, relative_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    os.close(fd)
+    return st.st_size > 0
+
+
 def _film_billing_complete(out, frame_records, segment_records, *, demo=False) -> bool:
     for directory, records in (("frames", frame_records), ("clips", segment_records)):
         output_ids = set()
@@ -989,7 +1000,10 @@ def _film_billing_complete(out, frame_records, segment_records, *, demo=False) -
                     if match is None:
                         continue
                     identifier = str(int(match[1]) - 1)
-                if control.has_nonempty_regular_file(out, Path(directory) / name):
+                present = _probe_nonempty_regular_file(out, Path(directory) / name)
+                if present is None:
+                    return False
+                if present:
                     output_ids.add(identifier)
         if not output_ids.issubset(records) or not all(
             _record_billing_complete(rec, has_output=True if identifier in output_ids else None)
@@ -1055,8 +1069,10 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     if bad:
         return False, frame_cny, 0.0, 0.0
     staged_records = (staged or {}).get("segs")
-    edit_has_output = bool(edit.get("generated") or edit.get("publishing")
-                           or segments.has_local_clip(staged_path.parent, f"clips/seg{number}.mp4"))
+    clip_present = _probe_nonempty_regular_file(staged_path.parent, f"clips/seg{number}.mp4")
+    if clip_present is None:
+        return False, frame_cny, 0.0, 0.0
+    edit_has_output = bool(edit.get("generated") or edit.get("publishing") or clip_present)
     if staged_records is None:
         return complete and not edit_has_output, frame_cny, 0.0, 0.0
     if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
@@ -2749,7 +2765,7 @@ class Jobs:
             segments=[], assembly=None, pending_assembly=False, can_assemble=False, can_rewrite_prompts=False, missing_h3_count=0,
             live_progress=None, can_resume_frames=False, can_resume_pipeline=False, active_tasks=[],
             recovery_action=None, blocking_target=None,
-            cost={"frames_cny": 0.0, "video_cny": 0.0, "total_cny": 0.0, "gpu_seconds": 0.0},
+            cost={"frames_cny": 0.0, "video_cny": 0.0, "total_cny": 0.0, "gpu_seconds": 0.0}, cost_cny=0.0,
         )
         saved = None
         active_frame = {}
@@ -2772,9 +2788,13 @@ class Jobs:
                 json_corrupt = True
                 result["state_unreadable"] = True
             if out_is_dir:
-                billing_complete = True if record.get("demo") else _record_billing_complete(
-                    one_state, has_output=bool(one_state.get("file") or _has_safe_one_clip(out)),
-                )
+                if record.get("demo"):
+                    billing_complete = True
+                else:
+                    one_clip = _probe_nonempty_regular_file(out, "clip.mp4")
+                    billing_complete = one_clip is not None and _record_billing_complete(
+                        one_state, has_output=bool(one_state.get("file") or one_clip),
+                    )
             raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
             raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
             billing_unreadable |= bad_cny or bad_run_s
@@ -2792,6 +2812,7 @@ class Jobs:
             gpu_s = round(raw_run_s, 2)
             if out_is_dir:
                 result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
+                result["cost_cny"] = video_cny
         if record["kind"] == "film":
             from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, review_state, review_status, view
             req_path = control.safe_inputs_child(out, "request.json") if out_is_dir else None
@@ -3278,9 +3299,13 @@ class Jobs:
                 val, bad = _safe_finite_float(state.get("cny"))
                 cost_bad = cost_bad or bad
                 cost_cny = round(val, 4)
-                billing_complete = True if record.get("demo") else _record_billing_complete(
-                    state, has_output=bool(state.get("file") or _has_safe_one_clip(out)),
-                )
+                if record.get("demo"):
+                    billing_complete = True
+                else:
+                    one_clip = _probe_nonempty_regular_file(out, "clip.mp4")
+                    billing_complete = one_clip is not None and _record_billing_complete(
+                        state, has_output=bool(state.get("file") or one_clip),
+                    )
             elif not record.get("demo"):
                 raw_fr = state.get("frames")
                 raw_sg = state.get("segs")
@@ -3939,7 +3964,7 @@ class Jobs:
                             mod_err = active_pending.get("moderation_error")
                             err_text = active_pending.get("error") or (
                                 str(frames.ContentPolicyError(mod_err)) if mod_err
-                                else message("frame_task_failed", record.get("lang", "en"), task=active_pending.get("task"), reason="")
+                                else message("frame_task_failed", _job_locale(record, request), task=active_pending.get("task"), reason="")
                             )
                             save_frame_failure(request, dict(active_pending), err_text, mod_err)
                         elif (active_pending.get("error") or active_pending.get("submission_unlocked")) and not active_pending.get("task"):
@@ -4024,7 +4049,7 @@ class Jobs:
                 expected_token = frame_unlock_token(key, state_record=previous, pending_record=active_pending)
                 if not unlock_token or unlock_token != expected_token:
                     raise InputError("frame_unlock_stale", frame=key)
-                lang = record.get("lang") or request.get("lang") or "en"
+                lang = _job_locale(record, request if isinstance(request, dict) else {})
                 fallback_error = message("frame_submission_unlocked", lang)
                 pending_bytes = state_bytes = None
                 if pending_unknown:
@@ -5501,7 +5526,7 @@ class Jobs:
                                 mod_err = pending_frame.get("moderation_error")
                                 err_text = pending_frame.get("error") or (
                                     str(frames.ContentPolicyError(mod_err)) if mod_err
-                                    else message("frame_task_failed", record.get("lang", "en"), task=pending_frame.get("task"), reason="")
+                                    else message("frame_task_failed", _job_locale(record, request), task=pending_frame.get("task"), reason="")
                                 )
                                 save_frame_failure(request, {**pending_frame, "prompt": pending_frame.get("prompt", "")}, err_text, mod_err)
                             elif (pending_frame.get("error") or pending_frame.get("submission_unlocked")) and not pending_frame.get("task"):

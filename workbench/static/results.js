@@ -459,8 +459,12 @@ async function refreshJob() {
     state.selectedJob = job;
     renderJob(job);
     if (logError) {
-      showError(t("logsLoadFailed", { error: logError.message }));
-      state.pollError = true;
+      const msg = t("logsLoadFailed", { error: logError.message });
+      const banner = $("global-error");
+      if (banner.hidden || state.pollError) {
+        if (banner.hidden || banner.textContent !== msg) showError(msg);
+        state.pollError = true;
+      }
       if (running(job)) {
         const delay = Math.min(1400 * 2 ** state.pollFailures, 30000);
         state.pollFailures = Math.min(state.pollFailures + 1, 6);

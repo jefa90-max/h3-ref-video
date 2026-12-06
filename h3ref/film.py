@@ -497,12 +497,24 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                                   task=task, **draw_options)
             if not out.is_file():
                 raise RuntimeError(message('frame_output_missing', path=out))
+            cny = frames.finite_nonnegative_number(cny)
             billing_complete = cny is not None
-            if rec.get("revision") and rec.get("file"):
+            if task and rec.get("revision") and rec.get("file"):
                 cny = frames.finite_nonnegative_number(rec.get("cny"))
                 billing_complete = cny is not None and rec.get("billing_complete", True) is True
+            elif not task and (rec.get("file") or rec.get("cny") is not None):
+                new_cny = cny
+                prev_cny = frames.finite_nonnegative_number(rec.get("cny"))
+                cny = prev_cny if new_cny is None else new_cny
+                if prev_cny is not None and new_cny is not None:
+                    cny = frames.finite_nonnegative_number(prev_cny + new_cny)
+                    if cny is not None:
+                        cny = round(cny, 4)
+                billing_complete = (cny is not None and new_cny is not None and prev_cny is not None
+                                    and rec.get("billing_complete", True) is True)
             job.put('frames', key, file=str(out), cny=cny, billing_complete=billing_complete,
-                    error=None, moderation_error=None)
+                    error=None, moderation_error=None,
+                    **({"revision": None} if not task and "revision" in rec else {}))
             job.log('frame', key, f'¥{cny:.3f}' if billing_complete and cny is not None else '—')
         except control.JobPaused:
             worker_paused.set()
@@ -890,6 +902,17 @@ def _terminal_failed_message(number: int, path: Path, error: object = None) -> s
     return message("segment_terminal_failed", number=number, path=path)
 
 
+def _segment_needs_tail(job_dir: Path, idx: int, rec: dict) -> bool:
+    if rec.get("phase") != "tail":
+        return False
+    try:
+        fd, st = control.open_safe_regular_file(job_dir, f"clips/seg{idx + 1}-last.jpg")
+    except OSError:
+        return True
+    os.close(fd)
+    return st.st_size == 0
+
+
 def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path) -> None:
     media.last_frame(clip, tail)
     with job.lock:
@@ -918,13 +941,25 @@ def _generate_segment(
     out = job.dir / "clips" / f"seg{i + 1}.mp4"
     tail = out.with_name(f"seg{i + 1}-last.jpg")
     rec = job.state["segs"].get(str(i)) or {}
-    if video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
-        if rec.get("phase") == "tail":
-            _finish_segment_tail(job, i, out, tail)
-        return rec
+    resumed_task = bool(rec.get("task"))
+    prior_phase = rec.get("phase")
+    local_tail_failed = False
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
-    if not rec.get("task"):
+    if video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
+        if not _segment_needs_tail(job.dir, i, rec):
+            return rec
+        try:
+            _finish_segment_tail(job, i, out, tail)
+        except control.JobPaused:
+            raise
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if not resumed_task:
+                raise
+            local_tail_failed = True
+        else:
+            return rec
+    if not resumed_task:
         if _is_drain_only():
             raise control.JobPaused(control_path=control.control_file(ctrl_dir))
         control.check_pause(ctrl_dir, should_pause=pause_check)
@@ -936,7 +971,7 @@ def _generate_segment(
     endpoint_url: str | None = str(rec.get("comfyui_url") or "").strip() or None
     multi_node = bool(node_pool is not None and len(node_pool.urls) > 1)
     try:
-        if not rec.get("task"):
+        if not resumed_task:
             if rec.get("submission_unknown"):
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
                 raise RuntimeError(message(unknown_key, number=i + 1, path=str(job.file)))
@@ -944,6 +979,8 @@ def _generate_segment(
             missing = [str(p) for p in paths if not p.exists()]
             if missing:
                 raise SystemExit(f"第 {i + 1} 段缺参考图：{missing}")
+            for leftover in (out, tail):
+                control.safe_unlink_child(leftover.parent, leftover.name)
             seed = int(rec["seed"] if rec.get("seed") is not None else random.randrange(10 ** 14, 10 ** 15))
             if provider_name == "comfyui" and node_pool is not None:
                 tried: set[str] = set()
@@ -1069,7 +1106,8 @@ def _generate_segment(
                 raise config.MissingConfiguration("ComfyUI: missing COMFYUI_API_KEY")
         ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
         extra_provider = {"provider": provider_name, **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {})}
-        job.put("segs", str(i), phase="poll")
+        if not resumed_task or prior_phase not in ("download", "tail"):
+            job.put("segs", str(i), phase="poll")
         poll_interval = 5 if provider_name == "comfyui" else 20
         poll_limit = 1440 if provider_name == "comfyui" else 360
         started_at = float(rec.get("submitted") or time.time())
@@ -1114,7 +1152,8 @@ def _generate_segment(
                 job.save()
         if st["state"] == "failed":
             err = st.get("error")
-            if control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
+            if (resumed_task and prior_phase in (None, "download", "tail") and not local_tail_failed
+                    and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
                 try:
                     media.last_frame(out, tail)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -1162,10 +1201,11 @@ def _generate_segment(
 
 
 def _has_inflight_task(job: Job, seg: dict) -> bool:
-    rec = job.state["segs"].get(str(seg["idx"])) or {}
-    clip = f"clips/seg{seg['idx'] + 1}.mp4"
+    idx = seg["idx"]
+    rec = job.state["segs"].get(str(idx)) or {}
+    clip = f"clips/seg{idx + 1}.mp4"
     return bool(rec.get("task") and not rec.get("terminal_failed")
-                and (rec.get("phase") == "tail" or not (
+                and (_segment_needs_tail(job.dir, idx, rec) or not (
                     video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, clip)
                 )))
 
@@ -1174,7 +1214,8 @@ def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         clip = f"clips/seg{seg['idx'] + 1}.mp4"
-        if video_download_recorded(rec) and control.has_nonempty_regular_file(job.dir, clip):
+        if (not rec.get("terminal_failed") and video_download_recorded(rec)
+                and control.has_nonempty_regular_file(job.dir, clip)):
             continue
         if rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")) or rec.get("attempt_blocked"):
             return seg
@@ -1185,7 +1226,9 @@ def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         clip = f"clips/seg{seg['idx'] + 1}.mp4"
-        if not video_download_recorded(rec) or not control.has_nonempty_regular_file(job.dir, clip):
+        if (rec.get("terminal_failed") or not video_download_recorded(rec)
+                or not control.has_nonempty_regular_file(job.dir, clip)
+                or _segment_needs_tail(job.dir, seg["idx"], rec)):
             return False
     return True
 
@@ -1365,7 +1408,7 @@ def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mod
                 if node_pool is not None:
                     rec_s = job.state["segs"].get(str(s["idx"])) or {}
                     clip = f"clips/seg{s['idx'] + 1}.mp4"
-                    local_tail = (rec_s.get("phase") == "tail" and video_download_recorded(rec_s)
+                    local_tail = (_segment_needs_tail(job.dir, s["idx"], rec_s) and video_download_recorded(rec_s)
                                   and control.has_nonempty_regular_file(job.dir, clip))
                     if not local_tail and _video_provider_name(rec_s) == "comfyui":
                         ep_s = str(rec_s.get("comfyui_url") or "").strip() or (vcfg["comfyui_url"] or "")

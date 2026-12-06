@@ -1527,6 +1527,10 @@ def _regenerate(request):
         if staged_download_available(out, pending, staged_rec, number):
             if not has_local_clip(staged.dir, f"clips/{candidate_tail.name}"):
                 media.last_frame(candidate, candidate_tail)
+                staged_rec.pop("phase", None)
+                staged_rec.pop("error_code", None)
+                staged_rec["error"] = None
+                already_generated = False
         else:
             has_accepted_task = bool(staged_rec.get("task"))
             if (already_generated or pending.get("publishing")) and not has_accepted_task:
@@ -1581,6 +1585,7 @@ def _regenerate(request):
             group.append((prompt, out / 'prompts' / prompt.name))
     if len(group) > 2:
         control.safe_mkdir_child(out, 'prompts')
+    previous = pending.get("previous") if isinstance(pending.get("previous"), dict) else {}
     if not pending.get('publishing'):
         files = {}
         for source, path in group:
@@ -1589,13 +1594,44 @@ def _regenerate(request):
             if has_previous:
                 publish_file(path, backup)
             files[path.relative_to(out).as_posix()] = {'previous': str(backup) if has_previous else None, 'next': str(source)}
-        write_json(staged.dir / 'previous.json', pending['previous'])
+        write_json(staged.dir / 'previous.json', previous)
         pending.update(publishing=True, files=files)
         write_json(pending_path, pending)
     for source, path in group:
         publish_file(source, path)
     active = film.Job(out)
-    active.state["segs"][index] = {**staged.state["segs"][index], "file": str(target), "revision": pending["revision"]}
+    staged_rec = staged.state["segs"][index]
+    prev_cny = frames.finite_nonnegative_number(previous.get("cny"))
+    pend_cny = frames.finite_nonnegative_number(staged_rec.get("cny"))
+    total_cny = prev_cny if pend_cny is None else pend_cny
+    if prev_cny is not None and pend_cny is not None:
+        total_cny = frames.finite_nonnegative_number(prev_cny + pend_cny)
+        if total_cny is not None:
+            total_cny = round(total_cny, 4)
+    prev_run_s = frames.finite_nonnegative_number(previous.get("run_s"))
+    pend_run_s = frames.finite_nonnegative_number(staged_rec.get("run_s"))
+    total_run_s = prev_run_s if pend_run_s is None else pend_run_s
+    if prev_run_s is not None and pend_run_s is not None:
+        total_run_s = frames.finite_nonnegative_number(prev_run_s + pend_run_s)
+        if total_run_s is not None:
+            total_run_s = round(total_run_s, 2)
+    prev_coins = frames.finite_nonnegative_number(previous.get("coins"))
+    pend_coins = frames.finite_nonnegative_number(staged_rec.get("coins"))
+    prev_unbilled = previous.get("cny") is None and not previous.get("file")
+    total_coins = None
+    if prev_coins is not None and pend_coins is not None:
+        total_coins = frames.finite_nonnegative_number(prev_coins + pend_coins)
+    elif prev_unbilled and previous.get("coins") is None:
+        total_coins = pend_coins
+    billing_complete = bool(request.get("demo")) or (
+        total_cny is not None and pend_cny is not None and staged_rec.get("billing_complete", True) is True
+        and previous.get("billing_complete", True) is True and (prev_cny is not None or prev_unbilled)
+    )
+    published = {**staged_rec, "file": str(target), "revision": pending["revision"], "error": None,
+                 "cny": total_cny, "run_s": total_run_s, "coins": total_coins, "billing_complete": billing_complete}
+    published.pop("phase", None)
+    published.pop("error_code", None)
+    active.state["segs"][index] = published
     active.save(durable=True)
     reconcile_pending_prompt_rewrite(out, clear_number=number)
     pending.update(

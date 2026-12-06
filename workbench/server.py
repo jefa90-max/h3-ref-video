@@ -204,8 +204,8 @@ def _open_pinned_windows_explorer(resolved_str: str, kernel) -> None:
         for directory in reversed((target, *target.parents)):
             if directory == directory.parent and directory != target:
                 continue
-            # FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING, backup/reparse flags.
-            handle = create_file(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+            # FILE_READ_ATTRIBUTES | FILE_TRAVERSE makes Windows enforce share read/write only.
+            handle = create_file(str(directory), 0xA0, 3, None, 3, 0x02200000, None)
             if not handle or handle == ctypes.c_void_p(-1).value:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
@@ -1872,7 +1872,7 @@ def create_app(storage=None, env_path=None):
                 # before resolving platform aliases and casing differences.
                 if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(control._normalize_platform_root_alias(out)):
                     break
-                root = out.resolve() if os.name == "nt" or sys.platform == "darwin" else control._normalize_platform_root_alias(out)
+                root = out.resolve() if os.name == "nt" else control._normalize_platform_root_alias(out)
                 fd, file_stat = control.open_safe_regular_file(root, _artifact_relative_path(source, root))
                 stream = os.fdopen(fd, 'rb')
                 fd = -1

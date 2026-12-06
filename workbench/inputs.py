@@ -569,7 +569,7 @@ def preflight(job, env):
                             fcached = safe_frames.get(fkey) or {}
                             if drain_only:
                                 needs_frames |= frames.task_pending(fcached) and not (
-                                    out and film._published_frame(out / "frames" / f"{fkey}.png")
+                                    not fcached.get("file") and out and film._published_frame(out / "frames" / f"{fkey}.png")
                                 )
                             else:
                                 needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
@@ -602,7 +602,8 @@ def preflight(job, env):
                     revision = fe_doc.get("revision")
                     frame_downloaded = bool(fe_doc.get("downloaded")) or (
                         control.valid_revision(revision)
-                        and control.has_nonempty_regular_file(out, f"inputs/frame-{revision}.png")
+                        and bool(fe_doc.get("task"))
+                        and film._published_frame(out / "inputs" / f"frame-{revision}.png")
                     )
             if not frame_downloaded:
                 needs_frames = True

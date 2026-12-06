@@ -278,6 +278,29 @@ def _check_record_billing(record: dict, location: str, *, has_output: bool = Fal
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
 
 
+def _check_downgrade_segment_tails(root: Path, records: dict | None, location: str) -> None:
+    if records is None:
+        return
+    if not isinstance(records, dict) or any(
+        not isinstance(key, str) or not isinstance(rec, dict) for key, rec in records.items()
+    ):
+        raise ValueError(f"{location} is unreadable; inspect before downgrading")
+    for idx, rec in records.items():
+        if (rec.get("terminal_failed") or rec.get("phase") != "tail"
+                or not (rec.get("file") or rec.get("cny") is not None)):
+            continue
+        if not idx.isascii() or not idx.isdecimal():
+            raise ValueError(f"{location} has an invalid segment index {idx!r}; inspect before downgrading")
+        tail = f"clips/seg{int(idx) + 1}-last.jpg"
+        try:
+            fd, st = control.open_safe_regular_file(root, tail)
+        except OSError as exc:
+            raise ValueError(_downgrade_message("segment_media", path=root / tail)) from exc
+        os.close(fd)
+        if st.st_size == 0:
+            raise ValueError(_downgrade_message("segment_media", path=root / tail))
+
+
 def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
     """Read the same downgrade inputs during scanning and under the worker lock."""
     state_path = control.safe_output_child(out_dir, "state.json")
@@ -293,13 +316,16 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
         )
     _check_downgrade_billing((state or {}).get("frames"), "state.json:frames")
-    _check_downgrade_billing((state or {}).get("segs"), "state.json:segs")
+    live_segments = (state or {}).get("segs")
+    _check_downgrade_billing(live_segments, "state.json:segs")
+    _check_downgrade_segment_tails(out_dir, live_segments, "state.json:segs")
     if frame_edit and not frame_edit.get("applied"):
         try:
             frame_has_output = _pending_frame_has_output(out_dir, frame_edit.get("revision"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"inputs/frame-edit.json references an unsafe or unreadable PNG: {exc}") from exc
-        _check_record_billing(frame_edit, "inputs/frame-edit.json", has_output=frame_has_output is True)
+        if not record.get("demo"):
+            _check_record_billing(frame_edit, "inputs/frame-edit.json", has_output=frame_has_output is True)
     unknown_frames = [
         f"state.json:frames.{key}"
         for key, frame in ((state or {}).get("frames") or {}).items()
@@ -338,35 +364,38 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     restore_op = (req_doc or {}).get("_restore_operation")
     restore_edit_name = _drain_restore_edit_name(restore_op)
 
-    segment_edit = staged = None
-    if not record.get("demo") or restore_edit_name == "segment-edit.json":
-        legacy_untracked = record.get("status") != "succeeded" and (
-            "has_unsettled_tasks" not in record or "state_unreadable" not in record
-        )
-        check_ops = not record.get("demo") and (
-            record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked
-        )
-        se_path = control.safe_inputs_child(out_dir, "segment-edit.json")
-        segment_edit, se_bad = _safe_read_json_dict(se_path) if se_path else (None, True)
-        if se_bad:
-            raise ValueError("inputs/segment-edit.json is unreadable; inspect before downgrading")
-        if check_ops and state is None:
-            raise ValueError("state.json is missing while record flags unsettled or unreadable state")
-        if check_ops and record.get("operation") == "frame" and frame_edit is None:
-            raise ValueError("inputs/frame-edit.json is missing while record flags unsettled or unreadable frame state")
-        if check_ops and record.get("operation") == "segment" and segment_edit is None:
-            raise ValueError("inputs/segment-edit.json is missing while record flags unsettled or unreadable segment state")
-        if segment_edit and not segment_edit.get("applied"):
-            rev = segment_edit.get("revision")
-            staged_path = control.safe_staged_state_path(out_dir, rev)
-            if staged_path is None:
-                raise ValueError("staged state.json path is unsafe; inspect before downgrading")
-            staged, staged_bad = _safe_read_state_json_dict(staged_path)
-            if staged_bad or (check_ops and staged is None):
-                raise ValueError(f"inputs/segment-{rev}/state.json is unreadable or missing; inspect before downgrading")
+    legacy_untracked = record.get("status") != "succeeded" and (
+        "has_unsettled_tasks" not in record or "state_unreadable" not in record
+    )
+    check_ops = not record.get("demo") and (
+        record.get("has_unsettled_tasks") or record.get("state_unreadable") or legacy_untracked
+    )
+    se_path = control.safe_inputs_child(out_dir, "segment-edit.json")
+    segment_edit, se_bad = _safe_read_json_dict(se_path) if se_path else (None, True)
+    if se_bad:
+        raise ValueError("inputs/segment-edit.json is unreadable; inspect before downgrading")
+    if check_ops and state is None:
+        raise ValueError("state.json is missing while record flags unsettled or unreadable state")
+    if check_ops and record.get("operation") == "frame" and frame_edit is None:
+        raise ValueError("inputs/frame-edit.json is missing while record flags unsettled or unreadable frame state")
+    if check_ops and record.get("operation") == "segment" and segment_edit is None:
+        raise ValueError("inputs/segment-edit.json is missing while record flags unsettled or unreadable segment state")
 
-    if staged is not None:
-        _check_downgrade_billing(staged.get("segs"), f"inputs/segment-{rev}/state.json:segs")
+    staged = None
+    if segment_edit and not segment_edit.get("applied"):
+        rev = segment_edit.get("revision")
+        staged_path = control.safe_staged_state_path(out_dir, rev)
+        if staged_path is None:
+            raise ValueError("staged state.json path is unsafe; inspect before downgrading")
+        staged, staged_bad = _safe_read_state_json_dict(staged_path)
+        if staged_bad or (check_ops and staged is None):
+            raise ValueError(f"inputs/segment-{rev}/state.json is unreadable or missing; inspect before downgrading")
+        if staged is not None:
+            staged_segments = staged.get("segs")
+            staged_location = f"inputs/segment-{rev}/state.json:segs"
+            if not record.get("demo"):
+                _check_downgrade_billing(staged_segments, staged_location)
+            _check_downgrade_segment_tails(staged_path.parent, staged_segments, staged_location)
     if not record.get("demo"):
         if not _film_billing_complete(
             out_dir, (state or {}).get("frames") or {}, (state or {}).get("segs") or {},
