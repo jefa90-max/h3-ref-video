@@ -54,7 +54,12 @@ def _open_lock_file(storage: Path, *, create: bool) -> int:
     else:
         dir_fd = None
         if create:
-            storage.mkdir(parents=True, exist_ok=True)
+            for directory in reversed((storage, *storage.parents)):
+                if control._has_symlink_ancestor(directory):
+                    raise OSError(f"Refusing symlinked or unsafe storage: {directory}")
+                directory.mkdir(exist_ok=True)
+                if control._has_symlink_ancestor(directory):
+                    raise OSError(f"Refusing symlinked or unsafe storage: {directory}")
         validate_instance_path(storage)
     lock_name = lock_path.name if dir_fd is not None else os.fspath(lock_path)
     try:
@@ -81,9 +86,10 @@ def _open_lock_file(storage: Path, *, create: bool) -> int:
         if dir_fd is not None:
             os.close(dir_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or (
-            dir_fd is None and control.is_reparse_or_symlink(lock_path)
-        ):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (dir_fd is None and (
+            control._has_symlink_ancestor(lock_path) or not os.path.samestat(st, os.lstat(lock_path))
+        )):
             raise OSError(f"Refusing unsafe server.lock: {lock_path}")
     except BaseException:
         os.close(fd)

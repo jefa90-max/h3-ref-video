@@ -1,5 +1,7 @@
 """Loopback-only Flask endpoints with optional private, local .env persistence."""
+import ctypes
 import json
+import ntpath
 import math
 import os
 import platform
@@ -37,7 +39,7 @@ from .jobs import (
     OperationMismatchError,
 )
 from .settings import save_env
-from .references import bind_references, describe_references, project_prefill
+from .references import bind_references, describe_references, project_prefill, valid_prefill_request
 from .directories import choose_output_folder, saved_output_root, save_output_root
 
 
@@ -157,6 +159,93 @@ def _has_unsafe_windows_reparse_ancestor(raw_out: Path, max_hops: int = 16) -> b
             break
         if not rewritten:
             return False
+
+
+class _UnsafeExplorerPath(PermissionError):
+    pass
+
+
+def _open_windows_explorer(resolved_str: str) -> None:
+    if os.name != "nt":  # Existing route tests simulate Windows on POSIX.
+        os.startfile(resolved_str, "explore")
+        return
+    _open_pinned_windows_explorer(resolved_str, ctypes.WinDLL("kernel32", use_last_error=True))
+
+
+def _open_pinned_windows_explorer(resolved_str: str, kernel) -> None:
+    from ctypes import wintypes
+
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    file_info = kernel.GetFileInformationByHandleEx
+    file_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    file_info.restype = wintypes.BOOL
+    final_path = kernel.GetFinalPathNameByHandleW
+    final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    final_path.restype = wintypes.DWORD
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = [wintypes.LPCWSTR]
+    drive_type.restype = wintypes.UINT
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    if not re.match(r"^[A-Za-z]:\\", resolved_str):
+        raise _UnsafeExplorerPath(resolved_str)
+    handles = []
+    try:
+        from pathlib import PureWindowsPath
+
+        target = PureWindowsPath(resolved_str)
+        for directory in reversed((target, *target.parents)):
+            if directory == directory.parent and directory != target:
+                continue
+            # FILE_READ_ATTRIBUTES, share read/write only, OPEN_EXISTING, backup/reparse flags.
+            handle = create_file(str(directory), 0x80, 3, None, 3, 0x02200000, None)
+            if not handle or handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
+            attributes_and_tag = (wintypes.DWORD * 2)()
+            if not file_info(handle, 9, attributes_and_tag, ctypes.sizeof(attributes_and_tag)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attributes = attributes_and_tag[0]
+            if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise _UnsafeExplorerPath(str(directory))
+        path_buffer = ctypes.create_unicode_buffer(32768)
+        size = final_path(handles[-1], path_buffer, len(path_buffer), 0)
+        if not 0 < size < len(path_buffer):
+            raise _UnsafeExplorerPath(resolved_str)
+        full_path = path_buffer.value
+        if not re.match(r"^\\\\\?\\[A-Za-z]:\\", full_path):
+            raise _UnsafeExplorerPath(full_path)
+        canonical = full_path[4:]
+        if drive_type(canonical[:3]) == 4 or ntpath.normcase(canonical) != ntpath.normcase(str(target)):
+            raise _UnsafeExplorerPath(canonical)
+        # Explorer dispatch is asynchronous. Handles protect the path through startfile's return.
+        os.startfile(canonical, "explore")
+    finally:
+        for handle in reversed(handles):
+            close_handle(handle)
+
+
+def _artifact_relative_path(source: Path, root: Path) -> Path:
+    try:
+        return source.relative_to(root)
+    except ValueError:
+        if sys.platform != "darwin":
+            raise
+        # On a case-insensitive volume realpath may preserve the caller's casing.
+        root_parts = len(root.parts)
+        if len(source.parts) <= root_parts:
+            raise
+        parent = source.parents[len(source.parts) - root_parts - 1]
+        if control._has_symlink_ancestor(parent) or not parent.samefile(root):
+            raise
+        return source.relative_to(parent)
 
 
 def create_app(storage=None, env_path=None):
@@ -714,6 +803,9 @@ def create_app(storage=None, env_path=None):
 
     @app.errorhandler(JSONNestingError)
     def json_nesting_error(exc):
+        if request.endpoint == "film_references":
+            code = "dialogue_request_json"
+            return film_problem(code, message(code, language()), 400, field="request")
         detail = message("request_json_invalid", language())
         return job_problem("request_json_invalid", detail, 400, field="request",
                            fix=detail, recovery={"action": "fix_input", "side_effects": "none"})
@@ -1348,7 +1440,7 @@ def create_app(storage=None, env_path=None):
                 )
         try:
             if is_win:
-                os.startfile(resolved_str, "explore")
+                _open_windows_explorer(resolved_str)
                 return jsonify(opened=True, dispatched=True, path=resolved_str)
             if sys.platform == "darwin":
                 proc = subprocess.run(
@@ -1414,6 +1506,15 @@ def create_app(storage=None, env_path=None):
             else:
                 threading.Thread(target=proc.wait, daemon=True).start()
             return jsonify(dispatched=True, opened=True, path=resolved_str)
+        except _UnsafeExplorerPath:
+            return job_problem(
+                "open_folder_unsafe_target",
+                message("open_folder_unsafe_target", lang, path=resolved_str),
+                400,
+                fix=message("open_folder_manual_fix", lang, path=resolved_str),
+                context={"path": resolved_str},
+                recovery={"action": "ask_human", "side_effects": "none"},
+            )
         except (subprocess.TimeoutExpired, OSError) as exc:
             instance = uuid.uuid4().hex
             _write_correlation_trace(instance, "open_job_folder", exc, identifier=identifier)
@@ -1513,7 +1614,7 @@ def create_app(storage=None, env_path=None):
                     pass
         from .jobs import _validate_and_pin_request
         pinned, pin_bad = _validate_and_pin_request(saved, record, check_output_dir=False, check_operation=False)
-        if pin_bad or pinned is None:
+        if pin_bad or pinned is None or not valid_prefill_request(saved, record["kind"]):
             return job_problem(
                 "job_prefill_corrupt",
                 message("job_prefill_corrupt", lang, detail="request.json does not match job record"),
@@ -1767,12 +1868,12 @@ def create_app(storage=None, env_path=None):
                 break
             fd = -1
             try:
-                # Artifact publication returns absolute paths. Normalize only known
-                # platform aliases for the root instead of following job symlinks.
+                # Artifact publication returns absolute paths. Check the job root
+                # before resolving platform aliases and casing differences.
                 if control._has_symlink_ancestor(out) or control.is_reparse_or_symlink(control._normalize_platform_root_alias(out)):
                     break
-                root = out.resolve() if os.name == "nt" else control._normalize_platform_root_alias(out)
-                fd, file_stat = control.open_safe_regular_file(root, source.relative_to(root))
+                root = out.resolve() if os.name == "nt" or sys.platform == "darwin" else control._normalize_platform_root_alias(out)
+                fd, file_stat = control.open_safe_regular_file(root, _artifact_relative_path(source, root))
                 stream = os.fdopen(fd, 'rb')
                 fd = -1
             except FileNotFoundError:

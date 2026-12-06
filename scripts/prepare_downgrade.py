@@ -27,12 +27,14 @@ from workbench.i18n import message  # noqa: E402
 from workbench.instance import single_instance, validate_instance_path  # noqa: E402
 from workbench.jobs import (  # noqa: E402
     ACTIVE_STATUSES,
+    SETTLED_STATUSES,
     _DEFAULT_WORKER_LOCKED,
     _acquire_posix_worker_lock,
     _allow_frame_failure_downgrade,
     _drain_restore_edit_name,
     _film_billing_complete,
     _pending_edits_billing_complete,
+    _pending_frame_has_output,
     _pid_reused,
     _posix_group_alive,
     _probe_output_dir_state,
@@ -234,7 +236,15 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if (state is None and (unsettled or request is not None or record.get("state_seeded"))
             or unsettled and not (state or {}).get("task")):
         raise ValueError("single-clip state.json is missing or incomplete; cannot verify paid task state")
-    has_output = control.has_nonempty_regular_file(out_dir, "clip.mp4")
+    try:
+        fd, st = control.open_safe_regular_file(out_dir, "clip.mp4")
+    except FileNotFoundError:
+        has_output = False
+    except OSError as exc:
+        raise ValueError(f"clip.mp4 is unreadable: {exc}") from exc
+    else:
+        os.close(fd)
+        has_output = st.st_size > 0
     _check_record_billing(state or {}, "state.json", has_output=has_output)
     if state:
         task = state.get("task")
@@ -285,7 +295,11 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     _check_downgrade_billing((state or {}).get("frames"), "state.json:frames")
     _check_downgrade_billing((state or {}).get("segs"), "state.json:segs")
     if frame_edit and not frame_edit.get("applied"):
-        _check_record_billing(frame_edit, "inputs/frame-edit.json")
+        try:
+            frame_has_output = _pending_frame_has_output(out_dir, frame_edit.get("revision"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"inputs/frame-edit.json references an unsafe or unreadable PNG: {exc}") from exc
+        _check_record_billing(frame_edit, "inputs/frame-edit.json", has_output=frame_has_output is True)
     unknown_frames = [
         f"state.json:frames.{key}"
         for key, frame in ((state or {}).get("frames") or {}).items()
@@ -539,6 +553,9 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     f"job {jid}: still active (status={status}); pause/stop and wait for settlement first"
                 )
                 continue
+            if not isinstance(status, str) or status not in SETTLED_STATUSES:
+                blockers.append(f"job {jid}: invalid status={status!r}; inspect before downgrading")
+                continue
             if record.get("cleanup_failed"):
                 blockers.append(
                     f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
@@ -552,23 +569,24 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     f"job {jid}: output_dir is unreadable or symlinked ({out_raw or ''}); inspect before downgrading"
                 )
                 continue
-            had_posix_lock = bool(
-                os.name != "nt"
-                and out_dir
-                and out_state == "dir"
-                and (out_dir / "inputs" / "worker.lock").exists()
-            )
+            had_posix_lock = False
             if out_dir and os.name != "nt":
+                if out_state == "dir":
+                    inputs_dir = out_dir / "inputs"
+                    inputs_state = _probe_output_dir_state(inputs_dir)
+                    if inputs_state == "unreadable":
+                        blockers.append(f"job {jid}: inputs directory is unreadable or symlinked in {out_dir}")
+                        continue
+                    try:
+                        had_posix_lock = control.safe_child_exists(inputs_dir, "worker.lock")
+                    except OSError:
+                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                        continue
                 if worker_locked is not _DEFAULT_WORKER_LOCKED:
                     if worker_locked(str(out_dir)):
                         blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
                         continue
                 else:
-                    if out_state == "dir":
-                        inputs_state = _probe_output_dir_state(out_dir / "inputs")
-                        if inputs_state == "unreadable":
-                            blockers.append(f"job {jid}: inputs directory is unreadable or symlinked in {out_dir}")
-                            continue
                     lock_state = probe_worker_lock(str(out_dir))
                     if lock_state == "held":
                         blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")

@@ -486,6 +486,7 @@ def regenerate(request):
             record(backup_ready=True)
         control.atomic_copy_regular_file(out, Path("inputs") / temporary.name, target)
         control.safe_unlink_child(temporary.parent, temporary.name)
+        control.fsync_directory(temporary.parent)
     if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]

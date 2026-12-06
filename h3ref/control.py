@@ -554,6 +554,10 @@ def safe_read_child_bytes(parent_dir: Path | str, name: str, *, max_bytes: int) 
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing non-regular child: {parent_dir}/{name}")
+        if dfd is None and (
+            _has_symlink_ancestor(child) or not os.path.samestat(st, os.lstat(child))
+        ):
+            raise PermissionError(f"Unsafe file replacement: {child}")
         if st.st_size > max_bytes:
             raise OSError(f"Child {parent_dir}/{name} exceeds {max_bytes} bytes")
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -636,10 +640,11 @@ def atomic_copy_regular_file(source_root: Path | str, source_path: Path | str, t
             def copy_to(handle):
                 shutil.copyfileobj(source, handle, length=256 * 1024)
                 handle.flush()
-                os.fsync(handle.fileno())
 
             # Artifact URLs include mtime and size, including during backup visibility.
-            _atomic_write_safe(target, copy_to, timestamps=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            _atomic_write_safe(
+                target, copy_to, timestamps=(source_stat.st_atime_ns, source_stat.st_mtime_ns), durable=True,
+            )
     finally:
         os.close(source_fd)
 
@@ -657,7 +662,7 @@ def publish_staged_regular_file(source: Path, target: Path) -> None:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode):
                         raise OSError(f"Refusing non-regular staged file: {source}")
-                    os.fsync(fd)
+                    _fsync_fd(fd)
                     if not os.path.samestat(st, os.lstat(source.name, dir_fd=src_dfd)):
                         raise OSError(f"Staged file changed: {source}")
                     try:
@@ -683,14 +688,16 @@ def publish_staged_regular_file(source: Path, target: Path) -> None:
     atomic_copy_regular_file(source.parent, source.name, target)
 
 
-def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] | None = None) -> None:
+def _atomic_write_safe(
+    path: Path | str, write, *, timestamps: tuple[int, int] | None = None, durable: bool = False,
+) -> None:
     path_cls = type(path) if isinstance(path, Path) else Path
     target_str = os.fspath(path)
     if "\x00" in target_str or ".." in path_cls(target_str).parts:
         raise OSError(f"Refusing unsafe write target: {target_str}")
     parent_str = os.path.dirname(target_str) or "."
     base_name = os.path.basename(target_str)
-    if base_name in ("", ".", ".."):
+    if base_name in ("", ".", "..") or (os.name == "nt" and ":" in base_name):
         raise OSError(f"Refusing invalid write target: {target_str}")
     if (
         _has_symlink_ancestor(path_cls(parent_str))
@@ -707,7 +714,7 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
         | getattr(os, "O_BINARY", 0)
     )
     if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
-        parent_dfd = _open_safe_dir_fd(parent_str)
+        parent_dfd = _open_safe_dir_fd(parent_str, readable=durable)
         fd = -1
         created_tmp = False
         try:
@@ -724,6 +731,9 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
                 write(handle)
                 if timestamps is not None and os.utime in os.supports_fd:
                     os.utime(handle.fileno(), ns=timestamps)
+                if durable:
+                    handle.flush()
+                    _fsync_fd(handle.fileno())
             try:
                 st = os.lstat(base_name, dir_fd=parent_dfd)
                 if not stat.S_ISREG(st.st_mode):
@@ -732,6 +742,8 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
                 pass
             _replace_at(tmp_name, base_name, parent_dfd)
             created_tmp = False
+            if durable:
+                _fsync_dir_fd(parent_dfd)
         except BaseException:
             if fd >= 0:
                 try:
@@ -760,6 +772,9 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
         with os.fdopen(fd, "wb") as handle:
             fd = -1
             write(handle)
+            if durable:
+                handle.flush()
+                _fsync_fd(handle.fileno())
         if (_has_symlink_ancestor(path_cls(target_str)) or is_reparse_or_symlink(path_cls(tmp_str))
                 or not os.path.samestat(temp_stat, os.lstat(tmp_str))):
             raise OSError(f"Unsafe path replacement: {target_str}")
@@ -775,6 +790,9 @@ def _atomic_write_safe(path: Path | str, write, *, timestamps: tuple[int, int] |
         except FileNotFoundError:
             pass
         config.atomic_replace(path_cls(tmp_str), path_cls(target_str))
+        created_tmp = False
+        if durable:
+            fsync_directory(path_cls(parent_str))
     except BaseException:
         if fd >= 0:
             try:
@@ -837,14 +855,16 @@ def _replace_at(source: str, destination: str, dfd: int, *, dst_dfd: int | None 
     replace(source, destination, src_dir_fd=dfd, dst_dir_fd=dfd if dst_dfd is None else dst_dfd)
 
 
-def _fsync_dir_fd(dfd: int) -> None:
+def _fsync_fd(fd: int) -> None:
     try:
-        os.fsync(dfd)
-    except AttributeError:
-        return
+        os.fsync(fd)
     except OSError as exc:
         if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EROFS):
             raise
+
+
+def _fsync_dir_fd(dfd: int) -> None:
+    _fsync_fd(dfd)
 
 
 def fsync_directory(directory: Path | str) -> None:
@@ -957,7 +977,14 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    return os.open(str(req_path), flags)
+    fd = os.open(str(req_path), flags)
+    try:
+        if _has_symlink_ancestor(req_path) or not os.path.samestat(os.fstat(fd), os.lstat(req_path)):
+            raise PermissionError(f"Unsafe file replacement: {req_path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def safe_staged_dir(out_dir: Path | str, revision) -> Path | None:
@@ -1223,7 +1250,7 @@ def should_pause(
         sys.stderr.flush()
         return True
     try:
-        raw = (raw_bytes or b"").decode("utf-8")
+        raw = (raw_bytes or b"").decode("utf-8-sig")
         payload = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         sys.stderr.write(f"[WARN] corrupt control file {path}: {type(exc).__name__}\n")

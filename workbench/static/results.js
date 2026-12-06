@@ -412,8 +412,9 @@ function renderJob(job) {
   $("job-output").textContent = job.output_dir;
   const logs = $("job-logs");
   const atBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 35;
-  if (logs.textContent !== (job.logs || t("logsEmpty"))) {
-    logs.textContent = job.logs || t("logsEmpty");
+  const logText = job.logs === null ? t("logsUnavailable") : (job.logs || t("logsEmpty"));
+  if (logs.textContent !== logText) {
+    logs.textContent = logText;
     if (atBottom) logs.scrollTop = logs.scrollHeight;
   }
   $("log-live").hidden = !running(job);
@@ -426,6 +427,24 @@ function renderJob(job) {
   renderResultActions();
 }
 
+async function fetchJobSnapshot(jobId) {
+  const baseUrl = `/api/jobs/${encodeURIComponent(jobId)}`;
+  try {
+    return { job: await request(baseUrl), logError: null };
+  } catch (error) {
+    if (!(error?.status >= 400) || error.status === 404) throw error;
+    try {
+      const fallback = await request(`${baseUrl}?include_logs=0`);
+      if (fallback && typeof fallback === "object" && fallback.id) {
+        return { job: fallback, logError: error };
+      }
+    } catch {
+      // Keep the primary snapshot error when the log-free fallback also fails.
+    }
+    throw error;
+  }
+}
+
 function schedulePoll(delayMs = 1400) {
   clearTimeout(state.pollTimer);
   state.pollTimer = setTimeout(refreshJob, delayMs);
@@ -435,13 +454,23 @@ async function refreshJob() {
   if (state.submitting) return;
   const revision = ++state.jobRevision;
   try {
-    const job = await request(`/api/jobs/${encodeURIComponent(state.jobId)}`);
+    const { job, logError } = await fetchJobSnapshot(state.jobId);
     if (revision !== state.jobRevision) return;
-    state.pollFailures = 0;
     state.selectedJob = job;
     renderJob(job);
-    if (state.pollError) clearNotices();
-    if (running(job)) schedulePoll();
+    if (logError) {
+      showError(t("logsLoadFailed", { error: logError.message }));
+      state.pollError = true;
+      if (running(job)) {
+        const delay = Math.min(1400 * 2 ** state.pollFailures, 30000);
+        state.pollFailures = Math.min(state.pollFailures + 1, 6);
+        schedulePoll(delay);
+      }
+    } else {
+      state.pollFailures = 0;
+      if (state.pollError) clearNotices();
+      if (running(job)) schedulePoll();
+    }
   } catch (error) {
     if (revision !== state.jobRevision) return;
     showError(t("pollError", { error: error.message }));
@@ -529,7 +558,7 @@ async function initializeResults() {
     const revision = ++state.jobRevision;
     const langPromise = loadLanguage(state.language);
     const bootstrapPromise = typeof request === "function" ? request("/api/bootstrap") : null;
-    const jobPromise = typeof request === "function" && state.jobId ? request(`/api/jobs/${encodeURIComponent(state.jobId)}`) : null;
+    const jobPromise = typeof request === "function" && state.jobId ? fetchJobSnapshot(state.jobId) : null;
     bootstrapPromise?.catch(() => {});
     jobPromise?.catch(() => {});
     await langPromise;
@@ -540,10 +569,14 @@ async function initializeResults() {
     }
     if (!jobPromise) return;
     try {
-      const job = await jobPromise;
+      const { job, logError } = await jobPromise;
       if (revision === state.jobRevision) {
         state.selectedJob = job;
         renderJob(job);
+        if (logError) {
+          if (typeof showError === "function") showError(t("logsLoadFailed", { error: logError.message }));
+          state.pollError = true;
+        }
         if (running(job)) schedulePoll();
       }
     } catch (error) {

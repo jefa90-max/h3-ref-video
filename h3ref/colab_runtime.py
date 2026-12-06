@@ -244,6 +244,7 @@ class _BoundedTextCollector:
         self._pinned: deque[str] = deque(maxlen=4)
         self._pinned_errors: deque[str] = deque(maxlen=24)
         self._capturing_traceback = False
+        self._pinned_tb_header: str | None = None
         self._dropped = False
 
     def _capture_traceback_lines(self, text: str) -> None:
@@ -253,7 +254,10 @@ class _BoundedTextCollector:
             if "Traceback (most recent call last)" in raw_line:
                 self._capturing_traceback = True
                 snippet = raw_line[:512]
-                self._pinned_errors.append(snippet if snippet.endswith("\n") else snippet + "\n")
+                if "Traceback (most recent call last)" not in snippet:
+                    snippet = "Traceback (most recent call last):"
+                self._pinned_tb_header = snippet.rstrip("\n") + "\n"
+                self._pinned_errors.append(self._pinned_tb_header)
                 continue
             if self._capturing_traceback:
                 snippet = raw_line[:512]
@@ -297,6 +301,10 @@ class _BoundedTextCollector:
             pinned_err_str = "".join(
                 m for m in self._pinned_errors if m not in tail_str and m not in head_str
             )
+            if self._pinned_tb_header and all(
+                "Traceback (most recent call last)" not in part for part in (head_str, pinned_err_str, tail_str)
+            ):
+                pinned_err_str = self._pinned_tb_header + pinned_err_str
             return head_str + _OUTPUT_TRUNCATED + pinned_err_str + pinned_str + tail_str
 
 
@@ -616,10 +624,10 @@ def _probe_single_node(url: str, shared_key: str, *, timeout: float = 12.0, incl
     key = comfy.key_for_endpoint(url, shared_key)
     label = comfy.endpoint_label(url)
     status_code, payload = _probe_json(f"{url}/system_stats", key, timeout=timeout)
-    if status_code == 200 and isinstance(payload, dict):
+    if status_code == 200 and comfy.valid_system_stats(payload):
         devices = [
             {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-            for d in (payload.get("devices") or []) if isinstance(d, dict)
+            for d in payload["devices"]
         ]
         version = (payload.get("system") or {}).get("comfyui_version") if isinstance(payload.get("system"), dict) else None
         queue_running = 0
@@ -667,6 +675,15 @@ def _probe_single_node(url: str, shared_key: str, *, timeout: float = 12.0, incl
     }
 
 
+def _probe_node_or_offline(url, shared_key, *, timeout, include_queue):
+    try:
+        return _probe_single_node(url, shared_key, timeout=timeout, include_queue=include_queue)
+    except Exception:
+        return {"url": url, "label": comfy.endpoint_label(url), "online": False,
+                "auth_failed": False, "status_code": None, "devices": [], "comfyui_version": None,
+                "queue_running": 0, "queue_pending": 0}
+
+
 def probe_comfyui_nodes(environ=None, *, timeout: float = 12.0, include_queue: bool = False) -> list[dict]:
     settings = config.video_settings(environ)
     urls = settings["comfyui_urls"]
@@ -674,10 +691,10 @@ def probe_comfyui_nodes(environ=None, *, timeout: float = 12.0, include_queue: b
         return []
     key = settings["comfyui_api_key"]
     if len(urls) == 1:
-        return [_probe_single_node(urls[0], key, timeout=timeout, include_queue=include_queue)]
+        return [_probe_node_or_offline(urls[0], key, timeout=timeout, include_queue=include_queue)]
     workers = max(1, min(8, len(urls)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_probe_single_node, u, key, timeout=timeout, include_queue=include_queue) for u in urls]
+        futures = [pool.submit(_probe_node_or_offline, u, key, timeout=timeout, include_queue=include_queue) for u in urls]
         return [fut.result() for fut in futures]
 
 
@@ -1396,6 +1413,10 @@ class ColabRuntimeManager:
             return res
         if raw_size == 0:
             parse_line(out)
+            if raw_size > MAX_COLLECTED_BYTES:
+                with self._lock:
+                    self._sessions_cache = None
+                return {"named": [], "orphans": [], "ok": False, "auth_required": False}
         parsed.update(ok=True, auth_required=False, _name_digests=name_digests)
         with self._lock:
             self._cli_auth_required_hint = False

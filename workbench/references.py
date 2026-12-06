@@ -144,6 +144,20 @@ def _finite_number(value):
     return val
 
 
+def valid_prefill_request(saved, expected_kind) -> bool:
+    if not isinstance(saved, dict) or expected_kind not in ("one", "film") or saved.get("kind") != expected_kind:
+        return False
+    if expected_kind == "film":
+        return True
+    seconds = _finite_number(saved.get("seconds"))
+    aspect = saved.get("aspect")
+    return (
+        isinstance(saved.get("prompt"), str)
+        and seconds is not None and 5 <= seconds <= 15 and int(seconds) == seconds
+        and isinstance(aspect, str) and aspect in config.SIZES
+    )
+
+
 def project_prefill(saved, *, lang="zh-CN"):
     """Recursively project supported clone fields, strip all local paths, and emit valid raw timelines."""
     if not isinstance(saved, dict):

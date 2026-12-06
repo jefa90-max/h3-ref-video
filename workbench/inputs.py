@@ -568,7 +568,9 @@ def preflight(job, env):
                             fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
                             fcached = safe_frames.get(fkey) or {}
                             if drain_only:
-                                needs_frames |= frames.task_pending(fcached)
+                                needs_frames |= frames.task_pending(fcached) and not (
+                                    out and film._published_frame(out / "frames" / f"{fkey}.png")
+                                )
                             else:
                                 needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
                 if not drain_only and operation != "frame" and job.get("optimize_storyboard", True):
@@ -596,9 +598,12 @@ def preflight(job, env):
             if drain_only and out is not None:
                 fe_path = control.safe_inputs_child(out, "frame-edit.json")
                 fe_doc, fe_bad = read_json_safe(fe_path, {}) if fe_path is not None else ({}, True)
-                frame_downloaded = bool(
-                    not fe_bad and fe_doc and not fe_doc.get("applied") and fe_doc.get("downloaded")
-                )
+                if not fe_bad and fe_doc and not fe_doc.get("applied"):
+                    revision = fe_doc.get("revision")
+                    frame_downloaded = bool(fe_doc.get("downloaded")) or (
+                        control.valid_revision(revision)
+                        and control.has_nonempty_regular_file(out, f"inputs/frame-{revision}.png")
+                    )
             if not frame_downloaded:
                 needs_frames = True
         # film.stage_check catches missing vision configuration and records it,

@@ -117,6 +117,8 @@
   "logsTitle": "Run log",
   "liveLog": "Auto-refresh",
   "logsEmpty": "Job created. Waiting for the first log entry…",
+  "logsUnavailable": "Run log is currently unavailable. Job status and recovery actions remain active.",
+  "logsLoadFailed": "Log unavailable ({error}). Showing job status without logs so recovery remains available.",
   "resumeJob": "Resume with original inputs",
   "resumeHint": "Reuses the original inputs, mode, directory and saved state. Keep the local server running during generation.",
   "resumeBlockedHint": "Automatic resume is disabled because the remote submission status is unknown or the task reached terminal failure. Start a new generation or repair the target card manually to avoid duplicate charges.",

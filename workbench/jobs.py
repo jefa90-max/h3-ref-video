@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 from h3ref import comfy, config, control, film, frames
 from h3ref.preflight import FilmValidationError, inspect_automatic
-from .i18n import InputError, message
+from .i18n import MESSAGES, InputError, message
 from .inputs import preflight, validate
 from .directories import create_output_directory
 
@@ -400,6 +400,61 @@ def _linux_pgid_only_zombies(pgid: int, *, proc_root: Path | None = None) -> boo
     return found_member
 
 
+def _darwin_pgid_only_zombies_or_exiting(pgid: int) -> bool:
+    if sys.platform != "darwin" or pgid <= 0:
+        return False
+    import ctypes
+    import struct
+
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        members = (ctypes.c_int * 1024)()
+        ctypes.set_errno(0)
+        count = lib.proc_listpgrppids(pgid, members, ctypes.sizeof(members))
+        if not 0 <= count < len(members) or (count == 0 and ctypes.get_errno() not in (0, errno.ESRCH)):
+            return False
+        uid = os.geteuid()
+        # sys/proc_info.h: PROC_PIDTBSDINFO returns struct proc_bsdinfo (136 bytes).
+        # Its first six uint32_t fields end with pbi_uid. PROC_FLAG_INEXIT is 4.
+        info = ctypes.create_string_buffer(136)
+        for member in members[:count]:
+            ctypes.set_errno(0)
+            size = lib.proc_pidinfo(member, 3, 0, info, len(info))
+            if size == 0 and ctypes.get_errno() == errno.ESRCH:
+                continue  # XNU lists zombie PIDs but doesn't return their BSD info.
+            if size != len(info):
+                return False
+            flags, status, _, pid, _, member_uid = struct.unpack_from("=6I", info)
+            if pid != member or member_uid != uid or (status != 5 and not flags & 4):
+                return False
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def _signal_posix_group(pgid, sig, *, reap_leader=None):
+    try:
+        os.killpg(pgid, sig)
+    except PermissionError as denied:
+        if sys.platform != "darwin":
+            raise
+        if reap_leader is not None:
+            reap_leader()
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except PermissionError:
+                if not _darwin_pgid_only_zombies_or_exiting(pgid):
+                    raise denied
+                if time.monotonic() >= deadline:
+                    raise ProcessLookupError(errno.ESRCH, f"Process group {pgid} has exited") from denied
+                time.sleep(0.01)
+
+
 def _posix_group_alive(pid):
     if os.name == "nt":
         return False
@@ -417,7 +472,7 @@ def _posix_group_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _darwin_pgid_only_zombies_or_exiting(pid)
     if _linux_pgid_only_zombies(pid):
         return False
     return True
@@ -715,8 +770,15 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
             group_verified = True
         try:
-            if can_killpg:
-                os.killpg(pid, sig)
+            if can_killpg and group_alive:
+                try:
+                    _signal_posix_group(pid, sig)
+                except ProcessLookupError:
+                    if not process_alive(pid):
+                        raise
+                    if not _pid_identity_matches(pid, expected_identity):
+                        raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
+                    os.kill(pid, sig)
             else:
                 os.kill(pid, sig)
         except ProcessLookupError:
@@ -834,11 +896,11 @@ def stop_posix_group(child):
             _wait_child_bounded(child, timeout=5)
         return
     try:
-        os.killpg(pid, signal.SIGTERM)
+        _signal_posix_group(pid, signal.SIGTERM, reap_leader=getattr(child, "poll", None))
         child.wait(timeout=5)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(pid, signal.SIGKILL)
+            _signal_posix_group(pid, signal.SIGKILL, reap_leader=getattr(child, "poll", None))
         except ProcessLookupError:
             pass
         _wait_child_bounded(child, timeout=5)
@@ -846,12 +908,11 @@ def stop_posix_group(child):
         _wait_child_bounded(child, timeout=5)
         return
     # The group can outlive its leader, including descendants that ignore TERM.
-    # PermissionError is NOT treated as ProcessLookupError: cleanup stays unverified.
     try:
-        os.killpg(pid, signal.SIGKILL)
+        _signal_posix_group(pid, signal.SIGKILL, reap_leader=getattr(child, "poll", None))
         deadline = time.monotonic() + 5
         while True:
-            os.killpg(pid, 0)
+            _signal_posix_group(pid, 0, reap_leader=getattr(child, "poll", None))
             if _linux_pgid_only_zombies(pid):
                 return
             if time.monotonic() >= deadline:
@@ -875,6 +936,26 @@ def _safe_finite_float(value) -> tuple[float, bool]:
         return 0.0, False
     num = frames.finite_nonnegative_number(value)
     return (0.0, True) if num is None else (num, False)
+
+
+def _safe_nonnegative_int(value) -> tuple[int, bool]:
+    if value is None:
+        return 0, False
+    if type(value) is int and value >= 0:
+        return value, False
+    if type(value) is float and value >= 0 and value.is_integer():
+        return int(value), False
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        try:
+            return int(value), False
+        except ValueError:
+            pass
+    return 0, True
+
+
+def _job_locale(record, request) -> str:
+    lang = record.get("lang") or request.get("lang") or "en"
+    return lang if isinstance(lang, str) and lang in MESSAGES else "en"
 
 
 def _record_billing_complete(record, *, has_output: bool | None = None) -> bool:
@@ -918,50 +999,88 @@ def _film_billing_complete(out, frame_records, segment_records, *, demo=False) -
     return True
 
 
+def _pending_frame_has_output(out, revision) -> bool | None:
+    if revision is None:
+        return None
+    if not control.valid_revision(revision):
+        raise ValueError(f"Invalid frame revision: {revision!r}")
+    path = control.safe_inputs_child(out, f"frame-{revision}.png")
+    if path is None:
+        raise ValueError(f"Unsafe staged frame path for revision {revision!r}")
+    try:
+        fd, st = control.open_safe_regular_file(out, f"inputs/{path.name}")
+    except FileNotFoundError:
+        return None
+    os.close(fd)
+    return True if st.st_size > 0 else None
+
+
 def _pending_edits_billing_complete(out, state) -> bool:
+    return _pending_edit_billing(out, state)[0]
+
+
+def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
+    """Return completeness and uncommitted frame, clip, and GPU charges."""
     from . import segments
 
     frame_path = control.safe_inputs_child(out, "frame-edit.json")
     frame_edit, bad = _safe_read_json_dict(frame_path) if frame_path is not None else (None, True)
-    if bad:
-        return False
+    complete = not bad
+    frame_cny = 0.0
     if frame_edit and not frame_edit.get("applied"):
-        if not _record_billing_complete(frame_edit):
-            return False
+        revision = frame_edit.get("revision")
+        try:
+            has_output = _pending_frame_has_output(out, revision)
+        except (OSError, ValueError):
+            complete = False
+        else:
+            complete = _record_billing_complete(frame_edit, has_output=has_output)
+            frame_records = state.get("frames")
+            frame_name = frame_edit.get("key")
+            live = frame_records.get(frame_name) if isinstance(frame_records, dict) and isinstance(frame_name, str) else None
+            if not (revision is not None and isinstance(live, dict) and live.get("revision") == revision):
+                frame_cny, cost_bad = _safe_finite_float(frame_edit.get("cny"))
+                complete &= not cost_bad
+        complete &= not _safe_finite_float(frame_edit.get("run_s"))[1]
 
     edit_path = control.safe_inputs_child(out, "segment-edit.json")
     edit, bad = _safe_read_json_dict(edit_path) if edit_path is not None else (None, True)
-    if bad:
-        return False
-    if not edit or edit.get("applied"):
-        return True
+    if bad or not edit or edit.get("applied"):
+        return complete and not bad, frame_cny, 0.0, 0.0
     number = edit.get("number")
     staged_path = control.safe_staged_state_path(out, edit.get("revision"))
     if not segments._valid_segment_number(number) or staged_path is None:
-        return False
+        return False, frame_cny, 0.0, 0.0
     staged, bad = _safe_read_state_json_dict(staged_path)
     if bad:
-        return False
+        return False, frame_cny, 0.0, 0.0
     staged_records = (staged or {}).get("segs")
     edit_has_output = bool(edit.get("generated") or edit.get("publishing")
                            or segments.has_local_clip(staged_path.parent, f"clips/seg{number}.mp4"))
     if staged_records is None:
-        return not edit_has_output
+        return complete and not edit_has_output, frame_cny, 0.0, 0.0
     if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
-        return False
+        return False, frame_cny, 0.0, 0.0
     try:
         live = segments._live_segment_record(state, number)
     except InputError:
-        return False
+        return False, frame_cny, 0.0, 0.0
     target = str(number - 1)
+    pending = staged_records.get(target, {})
     if edit_has_output and target not in staged_records:
-        return False
-    if not edit_has_output and segments.pending_superseded(live, edit, staged_records.get(target, {}), out=out, number=number):
-        return True
-    return all(
+        return False, frame_cny, 0.0, 0.0
+    if not edit_has_output and segments.pending_superseded(live, edit, pending, out=out, number=number):
+        return complete, frame_cny, 0.0, 0.0
+    complete &= all(
         _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None)
+        and not _safe_finite_float(rec.get("run_s"))[1]
         for identifier, rec in staged_records.items()
     )
+    if live.get("revision") == edit["revision"]:
+        return complete, frame_cny, 0.0, 0.0
+    video_cny, _ = _safe_finite_float(pending.get("cny"))
+    gpu_seconds, _ = _safe_finite_float(pending.get("run_s"))
+    return complete, frame_cny, video_cny, gpu_seconds
 
 
 def _windows_final_path(fd: int) -> Path:
@@ -1830,7 +1949,7 @@ class Jobs:
                     position = saved_offset
                     discard_tail = False
                     while position < file_size:
-                        raw = stream.readline(min(65536, file_size - position))
+                        raw = stream.readline(min(65536 * 4, file_size - position))
                         if not raw:
                             break
                         position += len(raw)
@@ -1959,28 +2078,29 @@ class Jobs:
     def append_job_log(self, identifier, text, *, record=None):
         """Append redacted text to <id>.log and update alert counters atomically."""
         redacted = self.redact(str(text))
+        if not redacted:
+            return
         with self.lock:
             live_rec = self.records.get(identifier)
             if live_rec is None:
                 return
             rec = record if (record is not None and record is live_rec) else live_rec
-            log_offset = None
             try:
                 fd = self._open_safe_log_fd(identifier, for_append=True)
-                if fd is not None:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(redacted.encode("utf-8"))
-                        handle.flush()
-                        log_offset = handle.tell()
+                if fd is None:
+                    return
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(redacted.encode("utf-8"))
+                    handle.flush()
+                    log_offset = os.fstat(handle.fileno()).st_size
             except (OSError, InputError):
-                pass
+                return
             tracker = self._log_tracker_for(identifier, rec)
             tracker.feed_text(redacted)
             rec["log_alert_seq"] = tracker.seq
             rec["log_alert_counts"] = tracker.counts
-            if log_offset is not None:
-                rec["log_alert_offset"] = log_offset
-                rec["log_alert_in_traceback"] = tracker.in_traceback
+            rec["log_alert_offset"] = log_offset
+            rec["log_alert_in_traceback"] = tracker.in_traceback
             self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
             if rec.get("status") in SETTLED_STATUSES:
                 self.invalidate_summary_cache(identifier)
@@ -2436,8 +2556,11 @@ class Jobs:
         from . import segments as seg_mod
         seg_request = saved or {"output_dir": record["output_dir"]}
         has_locked_seg_edit = seg_mod.pending_edit_locked(seg_request, context)
+        has_locked_frame_edit = not _frame_edit_safe_to_route_away(active_frame, False)
         if blocking_target is None and has_locked_seg_edit and not result.get("state_unreadable"):
             blocking_target = {"kind": "segment", "key_or_number": context["pending"]["number"]}
+        if blocking_target is None and has_locked_frame_edit and active_frame.get("key") and not result.get("state_unreadable"):
+            blocking_target = {"kind": "frame", "key_or_number": active_frame["key"]}
         if (
             op == "frame"
             and active_frame
@@ -2461,10 +2584,7 @@ class Jobs:
         if (
             has_inflight_frame
             and (has_unknown_frame or result.get("can_resume_video") is False)
-            and not (
-                op == "frame"
-                and ((active_frame.get("submission_unknown") and not active_frame.get("task")) or active_frame.get("downloaded"))
-            )
+            and not has_locked_frame_edit
             and can_retrieve
             and record["status"] in SETTLED_STATUSES
         ):
@@ -2472,10 +2592,7 @@ class Jobs:
         if (
             has_inflight_seg
             and not has_locked_seg_edit
-            and not (
-                op == "frame"
-                and ((active_frame.get("submission_unknown") and not active_frame.get("task")) or active_frame.get("downloaded"))
-            )
+            and not has_locked_frame_edit
             and can_retrieve
             and (result.get("can_resume_pipeline") or record["status"] in SETTLED_STATUSES)
         ):
@@ -2567,8 +2684,9 @@ class Jobs:
         if record["kind"] == "one" and any(a["name"] == "clip.mp4" for a in artifacts):
             clips_done = 1
         persisted_prog = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
-        frames_total = int(record.get("frames_total", persisted_prog.get("frames_total", 0)) or 0)
-        clips_total = int(record.get("clips_total", persisted_prog.get("clips_total", 1 if record["kind"] == "one" else 0)) or 0)
+        frames_total, frames_bad = _safe_nonnegative_int(record.get("frames_total", persisted_prog.get("frames_total", 0)))
+        clips_total, clips_bad = _safe_nonnegative_int(record.get("clips_total", persisted_prog.get("clips_total", 1 if record["kind"] == "one" else 0)))
+        progress_bad = frames_bad or clips_bad
         result["progress"] = {
             "frames": frames_done,
             "frames_total": frames_total,
@@ -2581,7 +2699,7 @@ class Jobs:
         billing_unreadable = False
         if out_is_dir:
             blocking_items, state_unreadable, billing_unreadable = _scan_unsettled_tasks(out, record["kind"])
-            json_corrupt = bool(state_unreadable or context.get("state_unreadable"))
+            json_corrupt = bool(state_unreadable or context.get("state_unreadable") or progress_bad)
             has_unsettled = bool(blocking_items)
             legacy_untracked = (
                 record.get("status") in RESUMABLE_STATUSES
@@ -2613,7 +2731,10 @@ class Jobs:
                 and ("has_unsettled_tasks" not in record or "state_unreadable" not in record)
             )
             has_unsettled = bool(record.get("has_unsettled_tasks", False))
+            offline_cost, cost_bad = _safe_finite_float(record.get("cost_cny"))
             json_corrupt = bool(
+                cost_bad or progress_bad
+                or
                 record.get("state_unreadable", False)
                 or dir_bad
                 or missing_flags
@@ -2633,6 +2754,10 @@ class Jobs:
         saved = None
         active_frame = {}
         billing_complete = not out_is_dir and record.get("billing_complete", bool(record.get("demo"))) is True
+        if not out_is_dir:
+            result["cost_cny"] = result["cost"]["total_cny"] = offline_cost
+            if record["kind"] == "one":
+                result["cost"]["video_cny"] = offline_cost
         if record["kind"] == "one":
             one_state = context["state"] if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
@@ -2665,7 +2790,8 @@ class Jobs:
             )
             video_cny = round(raw_cny, 4)
             gpu_s = round(raw_run_s, 2)
-            result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
+            if out_is_dir:
+                result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
         if record["kind"] == "film":
             from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, review_state, review_status, view
             req_path = control.safe_inputs_child(out, "request.json") if out_is_dir else None
@@ -2832,9 +2958,12 @@ class Jobs:
                     frames_sum += val
                 else:
                     result["state_unreadable"] = True
-            billing_complete = _film_billing_complete(
+            edit_complete, edit_frames, edit_video, edit_gpu = (
+                (True, 0.0, 0.0, 0.0) if saved.get("demo") else _pending_edit_billing(out, context["state"])
+            )
+            billing_complete = edit_complete and _film_billing_complete(
                 out, raw_frames_state or {}, raw_segs_state or {}, demo=bool(saved.get("demo")),
-            ) and (saved.get("demo") or _pending_edits_billing_complete(out, context["state"]))
+            )
             video_sum = 0.0
             gpu_sum = 0.0
             for r in (raw_segs_state or {}).values():
@@ -2846,10 +2975,10 @@ class Jobs:
                     gpu_sum += val_gpu
                 else:
                     result["state_unreadable"] = True
-            frames_cny, f_ovf = _finalize_finite_sum(frames_sum, 4)
-            video_cny, v_ovf = _finalize_finite_sum(video_sum, 4)
+            frames_cny, f_ovf = _finalize_finite_sum(frames_sum + edit_frames, 4)
+            video_cny, v_ovf = _finalize_finite_sum(video_sum + edit_video, 4)
             total_cny, t_ovf = _finalize_finite_sum(frames_cny + video_cny, 4)
-            gpu_seconds, g_ovf = _finalize_finite_sum(gpu_sum, 2)
+            gpu_seconds, g_ovf = _finalize_finite_sum(gpu_sum + edit_gpu, 2)
             billing_unreadable |= f_ovf or v_ovf or t_ovf or g_ovf
             result["cost"] = {
                 "frames_cny": frames_cny,
@@ -2857,6 +2986,7 @@ class Jobs:
                 "total_cny": total_cny,
                 "gpu_seconds": gpu_seconds,
             }
+            result["cost_cny"] = total_cny
             result["segment_number"] = saved.get("segment") if saved.get("operation") in ("segment", "rewrite_segment") else None
             unfinished = [card for card in result['segments'] if not card['url'] or card['task_pending']]
             raw_pending_seg = context['pending']
@@ -3000,10 +3130,7 @@ class Jobs:
                 result["review_needed"] = False
             if not _frame_edit_safe_to_route_away(active_frame, False):
                 operation = saved.get("operation")
-                if not (
-                    (operation == "frame" and _retrievable_frame_edit(active_frame))
-                    or (operation == "segment" and segments.edit_retrievable(saved, context))
-                ):
+                if not (operation == "frame" and _retrievable_frame_edit(active_frame)):
                     result.update(can_resume_video=False, can_resume_frames=False, can_resume_pipeline=False)
                 result.update(can_continue=False, review_needed=False)
             if result["can_continue"]:
@@ -3039,7 +3166,7 @@ class Jobs:
                     if "references_editable" in frame:
                         frame["references_editable"] = False
                 for card in result["segments"]:
-                    card["editable"] = False
+                    card.update(editable=False, can_regenerate=False, can_rewrite=False)
             has_locked_segment = has_locked_pending_seg or any(
                 card["task_pending"] or card["submission_unknown"] or card["publishing"]
                 for card in result["segments"]
@@ -3080,18 +3207,20 @@ class Jobs:
         req, req_bad = _load_validated_request(out, record)
         title = record.get("title") or _extract_job_title(req, out)
         frames_total, clips_total = _planned_totals(req)
+        progress_bad = False
         if record["kind"] == "one":
             frames_total, clips_total = 0, 1
         elif frames_total == 0 and clips_total == 0:
             persisted = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
-            frames_total = int(record.get("frames_total", persisted.get("frames_total", 0)) or 0)
-            clips_total = int(record.get("clips_total", persisted.get("clips_total", 0)) or 0)
+            frames_total, frames_bad = _safe_nonnegative_int(record.get("frames_total", persisted.get("frames_total", 0)))
+            clips_total, clips_bad = _safe_nonnegative_int(record.get("clips_total", persisted.get("clips_total", 0)))
+            progress_bad = frames_bad or clips_bad
 
         frames_done = 0
         clips_done = 0
         cost_cny = 0.0
         billing_complete = True
-        dir_bad = req_bad
+        dir_bad = req_bad or progress_bad
         dir_state = _probe_output_dir_state(out)
         out_exists = dir_state == "dir"
         if dir_state == "unreadable":
@@ -3173,8 +3302,9 @@ class Jobs:
                         val, bad = _safe_finite_float(r.get("cny"))
                         cost_bad = cost_bad or bad
                         vid += val
-                billing_complete = _film_billing_complete(out, raw_fr or {}, raw_sg or {}) and _pending_edits_billing_complete(out, state)
-                cost_cny, sum_ovf = _finalize_finite_sum(fr + vid, 4)
+                edit_complete, edit_frames, edit_video, _ = _pending_edit_billing(out, state)
+                billing_complete = edit_complete and _film_billing_complete(out, raw_fr or {}, raw_sg or {})
+                cost_cny, sum_ovf = _finalize_finite_sum(fr + vid + edit_frames + edit_video, 4)
                 cost_bad = cost_bad or sum_ovf
             blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
             state_unreadable = bool(state_unreadable or cost_bad)
@@ -3203,8 +3333,9 @@ class Jobs:
                     state_unreadable = True
         else:
             persisted = record.get("progress_summary") if isinstance(record.get("progress_summary"), dict) else {}
-            frames_done = int(persisted.get("frames", persisted.get("frames_done", 0)) or 0)
-            clips_done = int(persisted.get("clips", persisted.get("clips_done", 0)) or 0)
+            frames_done, frames_bad = _safe_nonnegative_int(persisted.get("frames", persisted.get("frames_done", 0)))
+            clips_done, clips_bad = _safe_nonnegative_int(persisted.get("clips", persisted.get("clips_done", 0)))
+            dir_bad |= frames_bad or clips_bad
             cost_cny, cost_bad = _safe_finite_float(record.get("cost_cny"))
             billing_complete = record.get("billing_complete", bool(record.get("demo"))) is True
             has_unsettled = bool(record.get("has_unsettled_tasks", False))
@@ -3270,16 +3401,21 @@ class Jobs:
         if cost_bad:
             return None
         prog = record["progress_summary"]
+        progress = {}
+        for field, raw in (
+            ("frames", prog.get("frames", prog.get("frames_done", 0))),
+            ("frames_total", prog.get("frames_total", record.get("frames_total", 0))),
+            ("clips", prog.get("clips", prog.get("clips_done", 0))),
+            ("clips_total", prog.get("clips_total", record.get("clips_total", 1 if record["kind"] == "one" else 0))),
+        ):
+            progress[field], bad = _safe_nonnegative_int(raw)
+            if bad:
+                return None
         base = {k: v for k, v in record.items() if k not in ("pid", "lang", "progress_summary", "state_seeded")}
         warn, error, seq = self._saved_log_alert_totals(record) or (0, 0, 0)
         base.update(
             title=record["title"],
-            progress={
-                "frames": int(prog.get("frames", prog.get("frames_done", 0)) or 0),
-                "frames_total": int(prog.get("frames_total", record.get("frames_total", 0)) or 0),
-                "clips": int(prog.get("clips", prog.get("clips_done", 0)) or 0),
-                "clips_total": int(prog.get("clips_total", record.get("clips_total", 1 if record["kind"] == "one" else 0)) or 0),
-            },
+            progress=progress,
             cost_cny=cost_cny,
             billing_complete=(record.get("billing_complete", bool(record.get("demo"))) is True
                               and not record.get("state_unreadable")),
@@ -3816,7 +3952,7 @@ class Jobs:
                                 from h3ref import film
                                 film.Job(out).put(
                                     "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
-                                    error=active_pending.get("error") or message("frame_submission_unlocked", request["lang"]),
+                                    error=active_pending.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
                                     task=None, task_failed=False, moderation_error=None,
                                 )
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
@@ -4288,18 +4424,22 @@ class Jobs:
                             request_matches_candidate = current_request == json.dumps(
                                 request, ensure_ascii=False, indent=2,
                             ).encode("utf-8")
-                        if request_rollback_failed and candidate["operation"] != prior_record.get("operation"):
+                        if request_rollback_failed:
                             break  # Retain companions while the new request may still be authoritative.
-            preserve_candidate = request_rollback_failed and candidate["operation"] != prior_record.get("operation")
+            preserve_candidate = request_rollback_failed
             settled_record = candidate if preserve_candidate else prior_record
             for field in ("log_alert_seq", "log_alert_counts", "log_alert_offset", "log_alert_in_traceback"):
                 if field in record:
                     settled_record[field] = record[field]
             if preserve_candidate:
+                candidate.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
                 if request_matches_candidate:
-                    candidate.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
                     for field in ("restart_prev_operation", "restart_prev_status", "restart_prev_error", "restart_staged_frame_revision"):
                         candidate.pop(field, None)
+                else:
+                    candidate.update(state_unreadable=True, billing_complete=False)
+                    candidate.pop("pid", None)
+                    candidate.pop("pid_identity", None)
                 record.clear()
                 record.update(candidate)
                 self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
@@ -4921,6 +5061,7 @@ class Jobs:
                         unreadable = True
                     else:
                         unreadable = bool(record.get("has_unsettled_tasks") or record.get("state_unreadable"))
+                    unreadable |= _safe_finite_float(record.get("cost_cny"))[1]
                     if record.get("has_unsettled_tasks") or unreadable:
                         blocking.append({
                             "kind": record["kind"],
@@ -5372,7 +5513,7 @@ class Jobs:
                                 if not has_valid_png:
                                     film.Job(out_dir).put(
                                         "frames", pending_frame["key"], prompt=pending_frame.get("prompt", ""),
-                                        error=pending_frame.get("error") or message("frame_submission_unlocked", request["lang"]),
+                                        error=pending_frame.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
                                         task=None, task_failed=False, moderation_error=None,
                                     )
                         unlink_inputs.append("frame-edit.json")

@@ -35,6 +35,15 @@ def shrink(src: Path, out: Path, longest: int = 1024) -> Path:
     return out
 
 
+def _tail_file_version(out: Path) -> tuple[int, int] | None:
+    try:
+        fd, st = control.open_safe_regular_file(out.parent, out.name)
+    except FileNotFoundError:
+        return None
+    os.close(fd)
+    return st.st_mtime_ns, st.st_size
+
+
 def last_frame(video: Path, out: Path) -> Path:
     video = Path(video)
     control.safe_child_exists(video.parent, video.name)
@@ -42,12 +51,8 @@ def last_frame(video: Path, out: Path) -> Path:
     if control._has_symlink_ancestor(out.parent):
         raise OSError(f"Refusing unsafe output directory: {out.parent}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out_exists = control.safe_child_exists(out.parent, out.name)
     control.safe_child_exists(out.parent, f".{out.name}.tmp.jpg")
-    before_stat = None
-    if out_exists:
-        st = out.stat()
-        before_stat = (st.st_mtime_ns, st.st_size)
+    before_stat = _tail_file_version(out)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp_dir:
         tmp = Path(tmp_dir) / "frame.jpg"
         for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
@@ -56,10 +61,9 @@ def last_frame(video: Path, out: Path) -> Path:
             if control.has_nonempty_regular_file(tmp.parent, tmp.name):
                 control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
                 return out
-            if control.has_nonempty_regular_file(out.parent, out.name):
-                st = out.stat()
-                if before_stat is None or (st.st_mtime_ns, st.st_size) != before_stat:
-                    return out
+            after_stat = _tail_file_version(out)
+            if after_stat is not None and after_stat[1] > 0 and after_stat != before_stat:
+                return out
     raise RuntimeError(f"last_frame failed to extract a frame from {video}")
 
 

@@ -44,7 +44,7 @@ def cmd_one(a):
 def _cmd_one_locked(a, out: Path):
     pause_check = control.make_pause_checker(out)
     state_file = out / "state.json"
-    st = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    st = json.loads(state_file.read_text(encoding="utf-8-sig")) if state_file.exists() else {}
 
     def save():
         tmp = state_file.with_suffix(".tmp")
@@ -58,6 +58,8 @@ def _cmd_one_locked(a, out: Path):
     drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
     if drain_only and not st.get("task"):
         raise control.JobPaused(control_path=control.control_file(out))
+    if not st.get("task"):
+        control.check_pause(out, should_pause=pause_check)
     images = [Path(p).expanduser().resolve() for p in a.image]
     if not st.get("task"):
         for p in images:
@@ -210,12 +212,12 @@ def _cmd_one_locked(a, out: Path):
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
-              billing_complete=res.get("billing_complete", True))
+              billing_complete=res.get("billing_complete", True) is True)
     save()
     if not drain_only and config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
         st["subtitles"] = check.subtitles(clip, should_pause=pause_check)
         save()
-    cost_label = f"¥{res['cny']:.3f}" if st["billing_complete"] and res["cny"] is not None else "—"
+    cost_label = f"¥{res['cny']:.3f}" if st["billing_complete"] is True and res["cny"] is not None else "—"
     print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {res.get('run_seconds')} 秒")
     if (st.get("subtitles") or {}).get("burned_text"):
         print("注意：画面里烧了字幕/文字：", st["subtitles"].get("text"), "—— 换个种子（--seed）重跑，或者删掉那句台词")

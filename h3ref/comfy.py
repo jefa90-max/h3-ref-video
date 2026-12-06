@@ -833,6 +833,11 @@ def download(url: str, out: Path, *, api_key: str | None = None) -> Path:
     return http.download(url, out, key=key_for_endpoint(url, raw_key), extra_headers=_headers())
 
 
+def valid_system_stats(payload: object) -> bool:
+    devices = payload.get("devices") if isinstance(payload, dict) else None
+    return isinstance(devices, list) and all(isinstance(device, dict) for device in devices)
+
+
 def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float = 12.0) -> dict:
     """Probe a single ComfyUI endpoint for health, GPU devices, and queue depth."""
     base, key = _resolve_endpoint(base_url, api_key)
@@ -901,7 +906,7 @@ def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float 
             "queue_running": 0,
             "queue_pending": 0,
         }
-    if isinstance(st_code, int) and st_code >= 400:
+    if (isinstance(st_code, int) and st_code >= 400) or not valid_system_stats(stats):
         return {
             "url": base,
             "label": label,
@@ -924,7 +929,7 @@ def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float 
         pass
     devices = [
         {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-        for d in (stats.get("devices") or []) if isinstance(d, dict)
+        for d in stats["devices"]
     ]
     return {
         "url": base,
@@ -1083,9 +1088,11 @@ def account() -> dict:
         q = http.request(f"{base}/queue", key, timeout=20, tries=3, extra_headers=hdrs)
         if any(isinstance(d.get("_http_status"), int) and d["_http_status"] >= 400 for d in (stats, q) if isinstance(d, dict)):
             raise RuntimeError(f"ComfyUI status check failed: {json.dumps(stats, ensure_ascii=False)[:200]}")
+        if not valid_system_stats(stats):
+            raise RuntimeError("ComfyUI returned malformed system statistics")
         devices = [
             {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-            for d in (stats.get("devices") or []) if isinstance(d, dict)
+            for d in stats["devices"]
         ]
         return {
             "provider": "comfyui",

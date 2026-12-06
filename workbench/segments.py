@@ -1093,7 +1093,8 @@ def edit_retrievable(request, context):
         ))
         and _pending_clip_version_matches(out, pending, pending['number'])
         and (staged_task_unresolved(staged, staged_dir=control.safe_staged_dir(out, pending.get('revision')), number=pending['number'])
-             or staged_clip_ready(pending, staged, out_dir=out))
+             or staged_clip_ready(pending, staged, out_dir=out)
+             or staged_download_available(out, pending, staged, number))
     )
 
 
