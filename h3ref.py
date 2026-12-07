@@ -16,7 +16,6 @@ import json
 import os
 import random
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -45,17 +44,27 @@ def cmd_one(a):
 def _cmd_one_locked(a, out: Path):
     pause_check = control.make_pause_checker(out)
     state_file = out / "state.json"
-    st = json.loads(state_file.read_text(encoding="utf-8-sig")) if state_file.exists() else {}
+    state, state_bad = control.safe_read_state_json(state_file, require_dict=True)
+    if state_bad:
+        raise OSError(f"Unreadable state: {state_file}")
+    st = state or {}
+    film._recover_submit_backups(out, target_status_fn=lambda _: st, single=True)
     prior_phase = st.get("phase")
 
-    def save():
-        tmp = state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-        config.atomic_replace(tmp, state_file)
+    def save(*, durable=False):
+        payload = json.dumps(st, ensure_ascii=False, indent=1)
+        if durable:
+            control.atomic_write_text_safe(state_file, payload)
+            control.fsync_directory(out)
+        else:
+            tmp = state_file.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            config.atomic_replace(tmp, state_file)
     clip = out / "clip.mp4"
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
-    if film.video_download_recorded(st) and control.has_nonempty_regular_file(out, "clip.mp4"):
+    if film.video_download_recorded(st) and control.require_nonempty_regular_file(out, "clip.mp4"):
+        film._retire_submit_backups(clip, key="clip")
         return
     resumed_task = bool(st.get("task"))
     drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
@@ -107,10 +116,23 @@ def _cmd_one_locked(a, out: Path):
         st["seed"] = a.seed if a.seed is not None else random.randrange(10 ** 14, 10 ** 15)
         g = backend.graph(st["h3"], names, a.seconds, a.aspect, st["seed"])
         persisted_unknown = False
+        prior_st = dict(st)
+        stashed = film._stash_billing(prior_st, segment=True)
+        if (not prior_st.get("file") and prior_st.get("cny") is None
+                and control.require_nonempty_regular_file(out, clip.name)):
+            stashed = film._stash_billing({**prior_st, "file": str(clip), "billing_complete": False}, segment=True)
 
         def record_submission(unknown):
             nonlocal persisted_unknown
             previous = dict(st)
+            if unknown:
+                st.update(stashed)
+            else:
+                for field in stashed:
+                    if field in prior_st:
+                        st[field] = prior_st[field]
+                    else:
+                        st.pop(field, None)
             st["provider"] = provider_name
             if provider_name == "comfyui" and endpoint_url:
                 st["comfyui_url"] = endpoint_url
@@ -119,7 +141,7 @@ def _cmd_one_locked(a, out: Path):
                     st["comfyui_key_fp"] = key_fp
             st["submission_unknown"] = unknown
             try:
-                save()
+                save(durable=True)
             except BaseException:
                 st.clear()
                 st.update(previous)
@@ -128,31 +150,17 @@ def _cmd_one_locked(a, out: Path):
 
         control.check_pause(out, should_pause=pause_check)
         with control.admission_scope(pause_check):
-            backup = Path(tempfile.mkdtemp(prefix=".submit-", dir=out)) if control.safe_child_exists(out, clip.name) else None
-            accepted = False
-            try:
-                if backup is not None:
-                    control.move_regular_file(clip, backup / clip.name)
-                st["task"] = backend.submit_with_retry(
+            names = [clip.name] if control.safe_child_exists(out, clip.name) else []
+            with film._protect_submit_media(out, "clip", names, submission_unknown=lambda: persisted_unknown) as backup:
+                task = backend.submit_with_retry(
                     g,
                     log=lambda detail: print(detail, flush=True),
                     record_submission=record_submission,
                     **ep_kw,
                 )
-                accepted = bool(st["task"])
-            finally:
-                if backup is not None:
-                    if not accepted and persisted_unknown:
-                        print(message("submission_unknown", number=1, path=backup), file=sys.stderr)
-                    else:
-                        try:
-                            if accepted:
-                                control.safe_unlink_child(backup, clip.name)
-                            elif control.safe_child_exists(backup, clip.name):
-                                control.move_regular_file(backup / clip.name, clip)
-                            backup.rmdir()
-                        except OSError as exc:
-                            print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
+                if not task:
+                    raise RuntimeError("Empty task ID for clip.mp4")
+        st.update(stashed, task=task, media_task=task)
         st["provider"] = provider_name
         if provider_name == "comfyui" and endpoint_url:
             st["comfyui_url"] = endpoint_url
@@ -161,7 +169,12 @@ def _cmd_one_locked(a, out: Path):
                 st["comfyui_key_fp"] = key_fp
         st["phase"] = "poll"
         st["submission_unknown"] = False
-        save()
+        save(durable=True)
+        if backup is not None:
+            try:
+                film._mark_submit_backup_committed(backup)
+            except OSError as exc:
+                print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
         print(f"已提交，预计 ¥{backend.estimate_cny(a.seconds)}、4–6 分钟", flush=True)
     else:
         if provider_name == "comfyui":
@@ -204,7 +217,8 @@ def _cmd_one_locked(a, out: Path):
     last_progress_log = 0.0
     last_progress_save = 0.0
     saw_running = False
-    if not st.get("phase") and not (resumed_task and control.has_nonempty_regular_file(out, "clip.mp4")):
+    bound_clip = resumed_task and (st.get("media_task") == st["task"] or st.get("file") == str(clip))
+    if not st.get("phase") and not (bound_clip and control.require_nonempty_regular_file(out, clip.name)):
         st["phase"] = "poll"
         save()
     for _ in range(poll_limit):
@@ -242,22 +256,25 @@ def _cmd_one_locked(a, out: Path):
     if "live_progress" in st:
         st.pop("live_progress", None)
         save()
+    incoming = {"cny": res.get("cny"), "coins": res.get("coins"), "run_s": res.get("run_seconds"),
+                "billing_complete": res.get("billing_complete", True) is True}
     if res["state"] == "failed":
-        dur = (media.duration(clip) if resumed_task and not saw_running and prior_phase in (None, "download")
+        dur = (media.duration(clip) if bound_clip and not saw_running and prior_phase in (None, "download")
                and not res.get("moderation_failed") and not frames.is_moderation_error(res.get("error"))
-               and control.has_nonempty_regular_file(out, "clip.mp4") else 0)
+               and control.require_nonempty_regular_file(out, clip.name) else 0)
         if dur <= 0:
-            st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"))
-            save()
+            billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
+            film.clear_prior_billing(st)
+            st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
+            save(durable=True)
             raise RuntimeError(message("one_terminal_failed", path=state_file))
-        known_cny = frames.finite_nonnegative_number(st.get("cny"))
-        res = {**res, "cny": (known_cny if known_cny is not None
-                              else frames.finite_nonnegative_number(res.get("cny"))),
-               "run_seconds": st.get("run_s"), "billing_complete": False}
+        incoming["billing_complete"] = False
         st.pop("error", None)
     else:
         st["phase"] = "download"
         save()
+        if frames.finite_nonnegative_number(incoming["cny"]) is None:
+            incoming["billing_complete"] = False
         if provider_name == "comfyui":
             comfy.download(res["url"], clip)
         else:
@@ -266,18 +283,18 @@ def _cmd_one_locked(a, out: Path):
     if dur <= 0:
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
-    if "file" in st:
-        st["file"] = str(clip)
+    billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
+    film.clear_prior_billing(st)
     st.pop("phase", None)
-    st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
-              billing_complete=res.get("billing_complete", True) is True and res["cny"] is not None,
-              submission_unknown=False)
-    save()
+    st.pop("media_task", None)
+    st.update(file=str(clip), wall_s=round(time.time() - t0), submission_unknown=False, **billing)
+    save(durable=True)
+    film._retire_submit_backups(clip, key="clip", duration=dur)
     if not drain_only and config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
         st["subtitles"] = check.subtitles(clip, should_pause=pause_check)
         save()
-    cost_label = f"¥{res['cny']:.3f}" if st["billing_complete"] is True and res["cny"] is not None else "—"
-    print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {res.get('run_seconds')} 秒")
+    cost_label = f"¥{st['cny']:.3f}" if st["billing_complete"] is True and st["cny"] is not None else "—"
+    print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {st.get('run_s')} 秒")
     if (st.get("subtitles") or {}).get("burned_text"):
         print("注意：画面里烧了字幕/文字：", st["subtitles"].get("text"), "—— 换个种子（--seed）重跑，或者删掉那句台词")
 

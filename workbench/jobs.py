@@ -728,6 +728,8 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
         from .processes import windows_terminate_verified_pid
 
         windows_terminate_verified_pid(pid, expected_identity, timeout=5.0)
+        if out_dir and probe_worker_lock(out_dir) != "unlocked":
+            raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
         return
 
     def _lock_busy() -> bool:
@@ -1048,6 +1050,31 @@ def _pending_frame_has_output(out, revision) -> bool | None:
     return True if st.st_size > 0 else None
 
 
+def _valid_frame_key(key) -> bool:
+    return isinstance(key, str) and bool(re.fullmatch(r"s[0-9]+-[0-9]+", key))
+
+
+def _frame_edit_has_billing(pending) -> bool:
+    return (pending.get("cny") is not None or pending.get("billing_complete", True) is not True
+            or film.has_prior_billing(pending))
+
+
+def _require_discardable_frame_edit(out, pending, error_code):
+    if not _valid_frame_key(pending.get("key")):
+        raise InputError(error_code)
+    if pending.get("task_failed") or pending.get("moderation_error"):
+        if (_frame_edit_has_billing(pending) and not pending.get("task")
+                and not control.valid_revision(pending.get("revision"))):
+            raise InputError(error_code)
+    else:
+        try:
+            staged = _pending_frame_has_output(out, pending.get("revision"))
+        except (ValueError, OSError) as exc:
+            raise InputError(error_code) from exc
+        if staged or _frame_edit_has_billing(pending):
+            raise InputError(error_code)
+
+
 def _pending_edits_billing_complete(out, state) -> bool:
     return _pending_edit_billing(out, state)[0]
 
@@ -1073,8 +1100,10 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
             live = frame_records.get(frame_name) if isinstance(frame_records, dict) and isinstance(frame_name, str) else None
             already_counted = isinstance(live, dict) and (
                 (revision is not None and live.get("revision") == revision)
-                or (frame_edit.get("task_failed") and frame_edit.get("task")
-                    and live.get("billed_task") == frame_edit["task"])
+                or ((frame_edit.get("task_failed") or frame_edit.get("moderation_error")) and (
+                    live.get("billed_task") == frame_edit["task"] if frame_edit.get("task") else
+                    control.valid_revision(revision) and live.get("billed_edit_revision") == revision
+                ))
             )
             if not already_counted:
                 frame_cny, cost_bad = _safe_finite_float(frame_edit.get("cny"))
@@ -1559,9 +1588,15 @@ def _unsubmitted_frame_edit(edit):
     ))
 
 
-def _frame_edit_safe_to_route_away(edit, bad):
+def _frame_edit_safe_to_route_away(edit, bad, *, out_dir=None):
     from .storyboard import frame_edit_task_pending
 
+    if out_dir is not None and edit and not edit.get("applied"):
+        try:
+            if _pending_frame_has_output(out_dir, edit.get("revision")):
+                return False
+        except (ValueError, OSError):
+            return False
     return not bad and (
         not edit or edit.get("applied") or (
             not edit.get("downloaded")
@@ -1849,10 +1884,10 @@ class Jobs:
 
             def _orphan_alive() -> bool:
                 if _pid_reused(pid, pid_identity):
-                    return bool(out_dir and os.name != "nt" and probe_worker_lock(out_dir) == "held")
+                    return bool(out_dir and probe_worker_lock(out_dir) == "held")
                 if process_alive(pid):
                     return True
-                if os.name != "nt" and (_posix_group_alive(pid) or (out_dir and probe_worker_lock(out_dir) == "held")):
+                if (os.name != "nt" and _posix_group_alive(pid)) or (out_dir and probe_worker_lock(out_dir) == "held"):
                     return True
                 return False
 
@@ -3914,6 +3949,8 @@ class Jobs:
                     raise InputError("frame_submission_unknown", path=str(out / "inputs" / "frame-edit.json"))
                 if frame_edit_task_pending(active_pending):
                     raise InputError("frame_task_pending", task=active_pending["task"])
+                if active_pending and not request.get("demo"):
+                    _require_discardable_frame_edit(out, active_pending, "frame_operation")
                 previous = frame_records(request).get(key, {})
                 if not isinstance(previous, dict):
                     raise InputError("frame_operation")
@@ -3985,7 +4022,7 @@ class Jobs:
                     out, record, ("frame-edit.json", "prompt-rewrite.json"), include_state=True
                 ):
                     active_key = active_pending.get("key")
-                    if isinstance(active_key, str) and re.fullmatch(r"s[0-9]+-[0-9]+", active_key):
+                    if _valid_frame_key(active_key):
                         if active_pending.get("task_failed") or active_pending.get("moderation_error"):
                             if not request.get("demo"):
                                 from h3ref import film
@@ -3999,17 +4036,18 @@ class Jobs:
                                 if active_key == key:
                                     live = frame_records(request)[key]
                                     film.clear_prior_billing(pending["previous"])
-                                    for field in ("cny", "billing_complete", "billed_task", "file"):
+                                    for field in ("cny", "billing_complete", "billed_task", "billed_edit_revision", "file"):
                                         if field in live:
                                             pending["previous"][field] = live[field]
                                         else:
                                             pending["previous"].pop(field, None)
                                     _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
-                        elif (active_key != key and (active_pending.get("error") or active_pending.get("submission_unlocked"))
+                        elif (not request.get("demo") and active_key != key
+                              and (active_pending.get("error") or active_pending.get("submission_unlocked"))
                               and not active_pending.get("task")):
                             prev_other = active_pending.get("previous") or {}
                             has_valid_other = (
-                                (out / "frames" / f"{active_pending['key']}.png").is_file()
+                                control.has_nonempty_regular_file(out, f"frames/{active_key}.png")
                                 and not prev_other.get("error") and not prev_other.get("moderation_error")
                             )
                             if not has_valid_other:
@@ -4040,7 +4078,6 @@ class Jobs:
                         pass
 
     def unlock_frame(self, identifier, key, unlock_token=None):
-        from .segments import is_safe_output_artifact_path
         from .storyboard import frame_unlock_token, plan
 
         with self.lock:
@@ -4098,9 +4135,9 @@ class Jobs:
                         updated_pending["error"] = fallback_error
                     pending_bytes = _validate_json_payload_size(updated_pending, field="frame")
                 if state_unknown:
-                    image = is_safe_output_artifact_path(out, f"frames/{key}.png")
                     updates = {**previous, "submission_unknown": False, "submission_attempt": None}
-                    if not previous.get("error") and not previous.get("moderation_error") and not (image and image.is_file()):
+                    if (not previous.get("error") and not previous.get("moderation_error")
+                            and not control.has_nonempty_regular_file(out, f"frames/{key}.png")):
                         updates["error"] = fallback_error
                     film.collapse_prior_billing(updates)
                     frame_records[key] = updates
@@ -5256,7 +5293,7 @@ class Jobs:
                 pending_frame, frame_bad = _safe_read_json_dict(fe_resume_path) if fe_resume_path is not None else (None, True)
                 if frame_bad:
                     raise InputError("resume")
-                has_locked_frame_edit = not _frame_edit_safe_to_route_away(pending_frame, False)
+                has_locked_frame_edit = not _frame_edit_safe_to_route_away(pending_frame, False, out_dir=out_dir)
                 seg_context = segments.read_context(request)
                 has_locked_seg_edit = segments.pending_edit_locked(request, seg_context)
                 if seg_context.get("state_unreadable"):
@@ -5330,7 +5367,7 @@ class Jobs:
                         drain_routed_to_pipeline = True
                     else:
                         fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                        if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
+                        if _frame_edit_safe_to_route_away(fe_cur, fe_bad, out_dir=out_dir):
                             remaining_pipeline = True
                             drain_routed_to_pipeline = True
                             if _should_preserve_frame_edit(fe_cur):
@@ -5338,7 +5375,7 @@ class Jobs:
                                 request["_restore_operation"] = "frame"
                 if request.get("operation") == "frame" and not remaining_frames and not remaining_pipeline and not frame_edit_retrievable and has_retrievable_frame:
                     fe_cur, fe_bad = _safe_read_json_dict(out_dir / "inputs" / "frame-edit.json")
-                    if _frame_edit_safe_to_route_away(fe_cur, fe_bad):
+                    if _frame_edit_safe_to_route_away(fe_cur, fe_bad, out_dir=out_dir):
                         remaining_frames = True
                         if _should_preserve_frame_edit(fe_cur):
                             preserve_frame_edit_draft = True
@@ -5532,6 +5569,8 @@ class Jobs:
             probe_req = dict(request)
             try:
                 preflight(request, check_env)
+            except OSError as exc:
+                raise InputError("resume") from exc
             finally:
                 request.pop("_reconciled_segs", None)
             _validate_request_json_size(request)
@@ -5607,10 +5646,13 @@ class Jobs:
                         discard_frame_edit |= (not request.get("drain_only") or bool(
                             pending_frame.get("task_failed") or pending_frame.get("moderation_error")
                         ))
-                    if discard_frame_edit and safe_to_discard:
+                    if discard_frame_edit:
+                        if not safe_to_discard:
+                            raise InputError("resume")
                         from h3ref import film, frames
                         from .storyboard import save_frame_failure
-                        if not request.get("demo") and pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
+                        if not request.get("demo") and pending_frame and not pending_frame.get("applied"):
+                            _require_discardable_frame_edit(out_dir, pending_frame, "resume")
                             if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
                                 mod_err = pending_frame.get("moderation_error")
                                 err_text = pending_frame.get("error") or (

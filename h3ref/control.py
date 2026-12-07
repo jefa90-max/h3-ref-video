@@ -569,8 +569,16 @@ def open_safe_regular_file(root: Path | str, relative_path: Path | str) -> tuple
 
 def has_nonempty_regular_file(root: Path | str, relative_path: Path | str) -> bool:
     try:
-        fd, info = open_safe_regular_file(root, relative_path)
+        return require_nonempty_regular_file(root, relative_path)
     except OSError:
+        return False
+
+
+def require_nonempty_regular_file(root: Path | str, relative_path: Path | str) -> bool:
+    """Distinguish absent or empty media from unsafe or unreadable media."""
+    try:
+        fd, info = open_safe_regular_file(root, relative_path)
+    except FileNotFoundError:
         return False
     os.close(fd)
     return info.st_size > 0

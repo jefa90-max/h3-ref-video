@@ -6,6 +6,7 @@ references without using other generated frames.
 """
 import json
 import math
+import os
 import re
 import tempfile
 import time
@@ -393,6 +394,26 @@ def poll(task: str) -> dict:
     return res
 
 
+def is_valid_image(path: Path) -> bool:
+    import struct
+    import zlib
+    from PIL import Image
+
+    try:
+        fd, _ = control.open_safe_regular_file(path.parent, path.name)
+        with os.fdopen(fd, "rb") as source:
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
+                image.verify()
+            source.seek(0)
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
+                if image.width <= 0 or image.height <= 0:
+                    return False
+                image.load()
+    except (OSError, SyntaxError, ValueError, EOFError, struct.error, zlib.error, Image.DecompressionBombError):
+        return False
+    return True
+
+
 def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k: None, task: str | None = None,
          *, settle=None, should_pause=None, published: bool = False) -> float | None:
     """Draw one frame to `out`; `record(task=…)` is called with the task id before waiting, so a rerun resumes it.
@@ -433,11 +454,22 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
         if st["state"] == "done":
             if published:
                 if st.get("url"):
+                    temporary = None
                     try:
-                        http.download(st["url"], out)
+                        fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
+                        temporary = Path(name)
+                        os.close(fd)
+                        http.download(st["url"], temporary)
+                        if not is_valid_image(temporary):
+                            raise RuntimeError(f"Invalid replacement frame: {out}")
+                        control.move_regular_file(temporary, out)
+                        temporary = None
                     except (RuntimeError, OSError):
-                        if not control.has_nonempty_regular_file(out.parent, out.name):
+                        if not is_valid_image(out):
                             raise
+                    finally:
+                        if temporary is not None:
+                            control.safe_unlink_child(temporary.parent, temporary.name)
             else:
                 http.download(st["url"], out)
             return cny

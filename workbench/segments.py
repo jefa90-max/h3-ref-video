@@ -521,14 +521,25 @@ def _reconcile_failed_clipless_segment(live, pending, staged, *, out=None):
 
 def preview_reconciled_segments(out, records=None, *, keep_pending=False, supersede=False, drain_siblings=False):
     out = Path(out)
-    pending_path = out / 'inputs' / 'segment-edit.json'
-    pending, pending_bad = _read_json_safe(pending_path, {})
     if records is None:
-        raw_state, _ = _read_json_safe(out / 'state.json', {'segs': {}})
-        raw_segs = raw_state.get('segs') if isinstance(raw_state, dict) else {}
-        base_records = {k: v for k, v in (raw_segs or {}).items() if isinstance(v, dict)} if isinstance(raw_segs, dict) else {}
+        state_path = control.safe_output_child(out, 'state.json')
+        if state_path is None:
+            return {}, False, False
+        raw_state, state_bad = _read_json_safe(state_path, {'segs': {}})
+        if state_bad or not isinstance(raw_state, dict):
+            return {}, False, False
+        raw_segs = raw_state.get('segs')
+        if raw_segs is not None and (not isinstance(raw_segs, dict) or any(
+            not isinstance(key, str) or not isinstance(record, dict) for key, record in raw_segs.items()
+        )):
+            return {}, False, False
+        base_records = dict(raw_segs or {})
     else:
         base_records = dict(records)
+    pending_path = control.safe_inputs_child(out, 'segment-edit.json')
+    if pending_path is None:
+        return base_records, False, False
+    pending, pending_bad = _read_json_safe(pending_path, {})
     if pending_bad or not pending or pending.get('applied'):
         return base_records, False, False
     number = pending.get('number')

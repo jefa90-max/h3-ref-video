@@ -385,14 +385,35 @@ def save_frame_failure(request, pending, error, moderation_error):
     with job.lock:
         entry = job.state["frames"].setdefault(pending["key"], {})
         film.collapse_prior_billing(entry)
+        frame_rel = f"frames/{pending['key']}.png"
+        has_live_frame = control.has_nonempty_regular_file(out, frame_rel)
+        revision = pending.get("revision")
+        try:
+            staged_has_output = (control.require_nonempty_regular_file(out, f"inputs/frame-{revision}.png")
+                                 if control.valid_revision(revision) else revision is not None)
+        except OSError:
+            staged_has_output = True
+        pending_billing = dict(pending)
+        film.collapse_prior_billing(pending_billing)
+        cny = frames.finite_nonnegative_number(pending_billing.get("cny"))
+        incoming_complete = (pending_billing.get("billing_complete", True) is True
+                             and (cny is not None or not (staged_has_output or pending_billing.get("cny") is not None)))
+        has_billing = cny is not None or not incoming_complete or film.has_prior_billing(pending)
         task = pending.get("task")
-        cny = frames.finite_nonnegative_number(pending.get("cny"))
-        if cny is not None and task and entry.get("billed_task") != task:
-            frame_rel = f"frames/{pending['key']}.png"
-            previous = ({**entry, "file": frame_rel}
-                        if not entry.get("file") and control.has_nonempty_regular_file(out, frame_rel)
-                        else entry)
-            entry.update(film.accumulate_billing(previous, {"cny": cny}), billed_task=task)
+        already_billed = (entry.get("billed_task") == task if task else
+                          control.valid_revision(revision) and entry.get("billed_edit_revision") == revision)
+        if has_billing and not already_billed:
+            previous = {**entry, "file": frame_rel} if not entry.get("file") and has_live_frame else entry
+            entry.update(film.accumulate_billing(previous, {"cny": cny, "billing_complete": incoming_complete}))
+            if task:
+                entry["billed_task"] = task
+            elif control.valid_revision(revision):
+                entry["billed_edit_revision"] = revision
+        elif not incoming_complete:
+            entry["billing_complete"] = False
+        if (not entry.get("file") and not has_live_frame
+                and (has_billing or entry.get("cny") is not None or entry.get("billing_complete") is False)):
+            entry["file"] = None
         entry.update(error=error, task=pending.get("task"), task_failed=True,
                      moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
         job.save(durable=True)
@@ -439,7 +460,13 @@ def regenerate(request):
 
     def settle(cny):
         nonlocal settled_cny
-        settled_cny = frames.finite_nonnegative_number(cny)
+        value = frames.finite_nonnegative_number(cny)
+        if value is not None:
+            settled_cny = value
+            if pending.get("task") and pending.get("cny") != value:
+                pending["cny"] = value
+                write_json(pending_path, pending)
+                control.fsync_directory(pending_path.parent)
 
     def record(**values):
         if values.get("task_failed") and settled_cny is not None:
@@ -472,8 +499,9 @@ def regenerate(request):
                     record(submission_unknown=False, submission_attempt=None)
                 if pending.get("task") and not published:
                     status = frames.poll(pending["task"])
-                    if status["state"] == "failed":
+                    if status["state"] in ("done", "failed"):
                         settle(status.get("cny"))
+                    if status["state"] == "failed":
                         if status.get("moderation_failed") or frames.is_moderation_error(status.get("error")):
                             raise frames.ContentPolicyError(status.get("error"))
                         record(task_failed=True, error=str(status.get("error")))
@@ -497,7 +525,8 @@ def regenerate(request):
                 else:
                     record(error=str(exc))
                 raise
-        record(downloaded=True, cny=cost, billing_complete=cost is not None)
+        final_cost = cost if cost is not None else frames.finite_nonnegative_number(pending.get("cny"))
+        record(downloaded=True, cny=final_cost, billing_complete=final_cost is not None)
 
     # Persist invalidation before swapping pixels. A crash can resume this transaction
     # without paying again; the old image stays available until download succeeds.
@@ -563,7 +592,7 @@ def run(request):
         from .jobs import _frame_edit_safe_to_route_away
         pending_path = control.safe_inputs_child(out, "frame-edit.json")
         pending, bad = read_json_safe(pending_path, {}) if pending_path is not None else ({}, True)
-        if not _frame_edit_safe_to_route_away(pending, bad):
+        if not _frame_edit_safe_to_route_away(pending, bad, out_dir=out):
             raise InputError("resume")
     if operation == "frame":
         regenerate(request)

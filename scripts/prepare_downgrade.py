@@ -213,6 +213,35 @@ def _errorless_pending_frames(state: dict | None, frame_edit: dict | None) -> tu
     return blockers, unreadable
 
 
+def _check_downgrade_backup_dirs(media_dir: Path, prefixes: tuple[str, ...]) -> list:
+    try:
+        names = control.safe_list_children(media_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ValueError(f"Unsafe or unreadable media directory: {media_dir}") from exc
+    backups = []
+    for name in sorted(names):
+        if not name.startswith(prefixes):
+            continue
+        backup = media_dir / name
+        try:
+            children = sorted(control.safe_list_children(backup))
+            signature = b"h3-submit\n" if name.startswith(".submit-") else b"h3-redo\n"
+            _, marker = control.safe_read_child_bytes(backup, ".committed", max_bytes=len(signature))
+            if ".pending" in children or marker != signature:
+                raise ValueError(f"Uncommitted media backup: {backup}")
+            media = [child for child in children if child != ".committed"]
+            if name.startswith(".submit-") and media:
+                raise ValueError(f"Media remains in submission backup: {backup}")
+            for child in media:
+                control.safe_child_exists(backup, child)
+            backups.append((name, children, marker.decode("ascii")))
+        except OSError as exc:
+            raise ValueError(f"Unsafe or unreadable media backup: {backup}") from exc
+    return backups
+
+
 def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     unsettled = record.get("has_unsettled_tasks") or record.get("state_unreadable")
     if out_dir is None:
@@ -240,6 +269,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if (state is None and (unsettled or request is not None or record.get("state_seeded"))
             or unsettled and not (state or {}).get("task")):
         raise ValueError("single-clip state.json is missing or incomplete; cannot verify paid task state")
+    backups = _check_downgrade_backup_dirs(out_dir, (".submit-",))
     clip_exists = False
     try:
         fd, st = control.open_safe_regular_file(out_dir, "clip.mp4")
@@ -263,7 +293,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
                 or task and not state.get("terminal_failed") and not state.get("h3")
                 and not (cny is not None and has_output)):
             raise ValueError("single-clip paid task state is incomplete; retrieve it before downgrading")
-    return hashlib.sha256(json.dumps((state, request), ensure_ascii=True).encode("ascii")).digest()
+    return hashlib.sha256(json.dumps((state, request, backups), ensure_ascii=True).encode("ascii")).digest()
 
 
 def _check_downgrade_billing(records, location: str, *, demo: bool = False) -> None:
@@ -344,6 +374,8 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             f"has errorless pending frame task(s) [{', '.join(blockers)}] "
             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
         )
+    backups = _check_downgrade_backup_dirs(out_dir / "clips", (".redo-", ".submit-"))
+    staged_backups = []
     demo = bool(record.get("demo"))
     live_frames = (state or {}).get("frames")
     live_segments = (state or {}).get("segs")
@@ -438,6 +470,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         staged_path = control.safe_staged_state_path(out_dir, rev)
         if staged_path is None:
             raise ValueError("staged state.json path is unsafe; inspect before downgrading")
+        staged_backups = _check_downgrade_backup_dirs(staged_path.parent / "clips", (".redo-", ".submit-"))
         staged, staged_bad = _safe_read_state_json_dict(staged_path)
         if staged_bad or (check_ops and staged is None):
             raise ValueError(f"inputs/segment-{rev}/state.json is unreadable or missing; inspect before downgrading")
@@ -487,7 +520,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         restore_edit = frame_edit if restore_edit_name == "frame-edit.json" else segment_edit
         restore_req = (req_path, pinned, restore_op if restore_edit and not restore_edit.get("applied") else None)
     fingerprint = hashlib.sha256(
-        json.dumps((state, frame_edit, segment_edit, staged, req_doc), ensure_ascii=True).encode("ascii")
+        json.dumps((state, frame_edit, segment_edit, staged, req_doc, backups, staged_backups), ensure_ascii=True).encode("ascii")
     ).digest()
     return fingerprint, restore_req
 
@@ -598,6 +631,7 @@ def _rollback_written(written_jobs, *, reacquire_locks: bool) -> list[str]:
                     if current != written:
                         raise OSError("file changed after downgrade write")
                     control.atomic_write_text_safe(path, original)
+                    control.fsync_directory(path.parent)
             except (OSError, UnicodeError):
                 failed_restore = True
                 break
@@ -889,6 +923,8 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         if orig_rec_text is not None:
                             job_backups.append((path, orig_rec_text, json.dumps(updated, ensure_ascii=False, indent=2), None, None))
                             write_json(path, updated)
+                        if orig_rec_text is not None or restore_req is not None:
+                            control.fsync_directory(path.parent)
                         if restore_req is not None and orig_req_text is not None:
                             req_path, req_doc, restore_op = restore_req
                             restored = dict(req_doc)
@@ -900,6 +936,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                             written_text = json.dumps(restored, ensure_ascii=False, indent=2)
                             job_backups.append((req_path, orig_req_text, written_text, out_dir, expected_inputs.get(path)))
                             write_json(req_path, restored)
+                            control.fsync_directory(req_path.parent)
                     except BaseException:
                         current_lock.close()
                         rollback([*written_jobs, (jid, job_backups)])

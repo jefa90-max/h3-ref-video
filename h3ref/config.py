@@ -97,7 +97,17 @@ RH_BASE = env("RUNNINGHUB_BASE", "https://www.runninghub.cn")
 RH_WORKFLOW_ID = "2113525277564424193"
 RH_GRAPH = ROOT / "workflows/h3-ref2va-turbo.json"
 COMFY_GRAPH = ROOT / "workflows/comfy-h3-ref2va.json"
-RH_CONCURRENCY = int(env("RUNNINGHUB_CONCURRENCY", "3"))          # set to the account's API allowance; website tasks share it
+
+
+def _default_rh_concurrency() -> int:
+    try:
+        concurrency = int(env("RUNNINGHUB_CONCURRENCY", "3"))
+    except ValueError:
+        return 3
+    return concurrency if concurrency > 0 else 3
+
+
+RH_CONCURRENCY = _default_rh_concurrency()  # website tasks share the API allowance
 RH_COIN_CNY = float(env("RUNNINGHUB_COIN_CNY", str(399 / 180000)))  # what one RH coin cost you (Max monthly: ¥399 for 180k)
 H3_STEPS = int(env("H3_STEPS", "20"))
 SIZES = {"9:16": (544, 960), "16:9": (960, 544), "1:1": (736, 736)}
@@ -155,6 +165,9 @@ def _parse_positive_int(raw: str, name: str) -> int:
 
 
 def validate_endpoint_url(raw: str, name: str) -> str:
+    if ("," in raw or raw.splitlines(keepends=True) != raw.splitlines()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw)):
+        raise ValueError(f"{name} must be a single URL without delimiters or control characters")
     cleaned = raw.strip()
     if not cleaned:
         return ""
@@ -244,7 +257,9 @@ def video_settings(environ=None) -> dict:
         comfy_concurrency = max(1, len(comfyui_urls))
         comfy_concurrency_explicit = False
     raw_rh_conc = values.get("RUNNINGHUB_CONCURRENCY", "").strip()
-    rh_concurrency = _parse_positive_int(raw_rh_conc, "RUNNINGHUB_CONCURRENCY") if raw_rh_conc else RH_CONCURRENCY
+    rh_concurrency = 3 if "RUNNINGHUB_CONCURRENCY" in values else RH_CONCURRENCY
+    if raw_rh_conc:
+        rh_concurrency = _parse_positive_int(raw_rh_conc, "RUNNINGHUB_CONCURRENCY")
     colab_session = values.get("COLAB_SESSION", "").strip() or "comfy-a100"
     colab_gpu = values.get("COLAB_GPU", "").strip().upper() or "G4"
     if colab_gpu not in COLAB_GPUS:
