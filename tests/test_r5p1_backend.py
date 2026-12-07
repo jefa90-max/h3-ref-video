@@ -71,9 +71,9 @@ class BackendPassOne(unittest.TestCase):
             result = film._generate_segment(job, {}, {"idx": 0}, [])
         self.assertNotIn("phase", result)
 
-    def test_r5p1_legacy_download_survives_expired_remote_history(self):
+    def test_r5p1_bound_download_survives_expired_remote_history(self):
         job = film.Job(self.out)
-        job.put("segs", "0", task="paid", provider="runninghub", clip_prompts={"h3": "old"})
+        job.put("segs", "0", task="paid", media_task="paid", provider="runninghub", clip_prompts={"h3": "old"})
         (self.out / "clips" / "seg1.mp4").write_bytes(b"complete video")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=lambda _, out: out.write_bytes(b"tail")
@@ -112,9 +112,9 @@ class BackendPassOne(unittest.TestCase):
                           "demo": False, "frames": "none", "output_dir": str(self.out),
                           "film": {"shots": [{"start": 0, "end": 6}], "cast": []}}, {})
 
-    def test_r5p1_legacy_download_still_requires_decodable_video(self):
+    def test_r5p1_bound_download_still_requires_decodable_video(self):
         job = film.Job(self.out)
-        job.put("segs", "0", task="paid", provider="runninghub")
+        job.put("segs", "0", task="paid", media_task="paid", provider="runninghub")
         (self.out / "clips" / "seg1.mp4").write_bytes(b"truncated")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
@@ -387,7 +387,7 @@ class BackendPassOne(unittest.TestCase):
     def test_r5p2_resumed_download_phase_survives_poll_interruption(self):
         (self.out / "clips/seg1.mp4").write_bytes(b"paid clip")
         job = film.Job(self.out)
-        job.put("segs", "0", task="paid", phase="download", provider="runninghub")
+        job.put("segs", "0", task="paid", media_task="paid", phase="download", provider="runninghub")
         with mock.patch.object(film.rh, "poll", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             film._generate_segment(job, {}, {"idx": 0}, [])
         job = film.Job(self.out)

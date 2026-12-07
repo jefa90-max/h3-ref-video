@@ -1098,6 +1098,14 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                          mock.patch.object(rh, "poll", return_value={"state": "done", "url": "clip", "cny": 2}) as poll, \
                          mock.patch.object(rh, "submit_with_retry") as submit, \
                          mock.patch.object(film.http, "download", side_effect=download), mock.patch.object(media, "last_frame"):
+                        if artifact == "symlink":
+                            with self.assertRaises(jobs.InputError):
+                                self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test", "LLM_API_KEY": "test"})
+                            poll.assert_not_called()
+                            submit.assert_not_called()
+                            self.assertTrue(draft.exists())
+                            self.assertEqual(board.read_bytes(), board_bytes)
+                            continue
                         result = self.runner.resume("job", {"RUNNINGHUB_API_KEY": "test", "LLM_API_KEY": "test"})
                     poll.assert_called_once_with("paid")
                     submit.assert_not_called()
@@ -1162,6 +1170,12 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
             with self.subTest(artifact=artifact_type):
                 self.write_json("state.json", {"frames": {}, "segs": {"1": paid}})
                 job = film.Job(self.out)
+                if artifact_type == "symlink":
+                    with self.assertRaises(OSError):
+                        film.unaffected_segment_blocker(job, "first", [1])
+                    self.assertEqual(film.invalidate_segments(job, "first", [1]), [2])
+                    self.assertEqual(job.state["segs"]["1"], paid)
+                    continue
                 self.assertIsNone(film.unaffected_segment_blocker(job, "first", [1]))
                 job.state["segs"]["1"]["attempt_blocked"] = True
                 self.assertEqual(film.unaffected_segment_blocker(job, "first", [1]), {"idx": 1})

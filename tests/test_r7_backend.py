@@ -86,7 +86,7 @@ class RunSevenBackendTests(unittest.TestCase):
 
     def test_02_placeholder_poll_does_not_prevent_segment_download_recovery(self):
         self.clip.write_bytes(b"local download")
-        self.job.put("segs", "0", task="paid", phase="download", provider="runninghub")
+        self.job.put("segs", "0", task="paid", media_task="paid", phase="download", provider="runninghub")
         replies = [{"code": 999, "msg": "temporary"}, {"code": 805, "msg": "expired"}]
         with mock.patch.object(rh, "_post", side_effect=replies), mock.patch.object(film.time, "sleep"), \
              mock.patch.object(media, "duration", return_value=8), mock.patch.object(media, "last_frame"):
@@ -108,10 +108,10 @@ class RunSevenBackendTests(unittest.TestCase):
         save = self.job.save
         before = {}
 
-        def fail_marker_save():
+        def fail_marker_save(**kwargs):
             if self.job.state["segs"]["0"].get("submission_unknown"):
                 raise OSError("state disk full")
-            save()
+            save(**kwargs)
 
         def submit(*_args, record_submission, **_kwargs):
             before.update(self.job.state["segs"]["0"])
@@ -169,29 +169,32 @@ class RunSevenBackendTests(unittest.TestCase):
         self.job.put("segs", "0", cny=1)
         original = self.job.file.read_bytes()
         token = hashlib.sha256(original).hexdigest()
-        for committed in (False, True):
-            with self.subTest(committed=committed):
-                self.job.file.write_bytes(original + (b"\n" if committed else b""))
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.job.file.write_bytes(original + (b"\n" if changed else b""))
                 self.clip.unlink(missing_ok=True)
-                backup = self.clip.parent / f".redo-{committed}"
+                backup = self.clip.parent / f".redo-{changed}"
                 backup.mkdir()
                 (backup / self.clip.name).write_bytes(b"saved video")
                 (backup / ".pending").write_text(f"h3-redo-pending\n{token}\n")
                 with film.hold_posix_worker_lock(self.out):
                     film.invalidate_segments(self.job, "shot", [])
-                self.assertEqual(self.clip.exists(), not committed)
-                self.assertFalse((backup / ".pending").exists())
+                self.assertEqual(self.clip.exists(), not changed)
+                self.assertEqual((backup / ".pending").exists(), changed)
+                self.assertFalse((backup / ".committed").exists())
 
     def test_04_redo_writes_pending_marker_before_moving_media(self):
         self.clip.write_bytes(b"old clip")
         self.job.put("segs", "0", file=str(self.clip), cny=1)
-        token = hashlib.sha256(self.job.file.read_bytes()).hexdigest()
+        record_bytes = json.dumps({"0": {"file": str(self.clip), "cny": 1}},
+                                  sort_keys=True, separators=(",", ":")).encode("ascii")
+        token = hashlib.sha256(record_bytes).hexdigest()
         move = control.move_regular_file
 
         def check_marker(source, destination):
             marker = destination.parent / ".pending"
             self.assertTrue(marker.is_file())
-            self.assertEqual(marker.read_bytes(), f"h3-redo-pending\n{token}\n".encode())
+            self.assertEqual(json.loads(marker.read_text()), {"v": 2, "keys": ["0"], "before": token})
             move(source, destination)
 
         with film.hold_posix_worker_lock(self.out), mock.patch.object(control, "move_regular_file", side_effect=check_marker):
@@ -372,10 +375,10 @@ class RunSevenBackendTests(unittest.TestCase):
         with mock.patch("shutil.which", side_effect=lambda name: "/bin/ffprobe" if name == "ffprobe" else None):
             inputs.preflight(request, {"RUNNINGHUB_API_KEY": "fixture"})
 
-    def test_01_legacy_one_resume_preserves_none_phase_across_transient_poll_error(self):
+    def test_01_bound_one_resume_preserves_none_phase_across_transient_poll_error(self):
         cli = self.one_cli()
         (self.out / "clip.mp4").write_bytes(b"downloaded-video")
-        self.job.file.write_text(json.dumps({"task": "legacy-task", "provider": "runninghub", "h3": "walk"}))
+        self.job.file.write_text(json.dumps({"task": "paid", "media_task": "paid", "provider": "runninghub", "h3": "walk"}))
         args = SimpleNamespace(prompt="p", image=[], seconds=8, aspect="9:16", seed=1, check=False)
         with mock.patch.object(cli.rh, "poll", side_effect=RuntimeError("transient timeout")), \
              mock.patch.object(cli.config, "SUBTITLE_CHECKS_ENABLED", False):

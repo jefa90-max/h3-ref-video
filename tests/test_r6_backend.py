@@ -467,7 +467,7 @@ class BackendRunSix(unittest.TestCase):
 
     def test_r6_failed_remote_cannot_recover_clip_with_zero_duration(self):
         self.clip.write_bytes(b"bad")
-        self.job.put("segs", "0", task="paid", phase="download")
+        self.job.put("segs", "0", task="paid", media_task="paid", phase="download")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "duration", return_value=0
         ), mock.patch.object(media, "last_frame", side_effect=lambda _, out: out.write_bytes(b"partial tail")):

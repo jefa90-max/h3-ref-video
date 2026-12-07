@@ -364,15 +364,20 @@ class BackendRunSixPassTwo(unittest.TestCase):
 
     def test_first_done_poll_fetches_new_frame_and_falls_back_on_expiry(self):
         target = self.out / "frames/s1-1.png"
-        target.write_bytes(b"old")
+        from PIL import Image
+
+        Image.new("RGB", (1, 1), "red").save(target)
+        replacement = self.out / "replacement.png"
+        Image.new("RGB", (1, 1), "green").save(replacement)
+        new_bytes = replacement.read_bytes()
         with mock.patch.object(frames, "poll", return_value={"state": "done", "url": "new", "cny": 1}), \
-             mock.patch.object(frames.http, "download", side_effect=lambda _, path: path.write_bytes(b"new")):
+             mock.patch.object(frames.http, "download", side_effect=lambda _, path: path.write_bytes(new_bytes)):
             self.assertEqual(frames.draw("prompt", [], "9:16", target, task="paid", published=True), 1)
-        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(target.read_bytes(), new_bytes)
         with mock.patch.object(frames, "poll", return_value={"state": "done", "url": "new", "cny": 1}), \
              mock.patch.object(frames.http, "download", side_effect=OSError("expired")):
             self.assertEqual(frames.draw("prompt", [], "9:16", target, task="paid", published=True), 1)
-        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(target.read_bytes(), new_bytes)
 
     def test_frame_presubmit_rollback_distinguishes_value_and_json_errors(self):
         for error, rollback in ((ValueError("preflight"), True), (config.MissingConfiguration("APIMart"), True),
@@ -425,7 +430,7 @@ class BackendRunSixPassTwo(unittest.TestCase):
 
     def test_segment_rejects_old_clip_rescue_after_running_poll(self):
         self.clip.write_bytes(b"old")
-        self.job.put("segs", "0", file=None, phase="download", task="paid", provider="runninghub")
+        self.job.put("segs", "0", file=None, phase="download", task="paid", media_task="paid", provider="runninghub")
         statuses = [{"state": "running"}, {"state": "failed", "error": "expired"}]
         with mock.patch.object(rh, "poll", side_effect=statuses), mock.patch.object(film.time, "sleep"), \
              mock.patch.object(media, "duration", return_value=4), mock.patch.object(media, "last_frame"):
@@ -442,7 +447,7 @@ class BackendRunSixPassTwo(unittest.TestCase):
         expired = {"state": "failed", "error": "expired"}
         for statuses, rescue in (([expired], True), ([{"state": "running"}, expired], False),
                                  ([{**expired, "moderation_failed": True}], False)):
-            jobs.write_json(state, {"task": "paid", "file": None, "cny": 0.25})
+            jobs.write_json(state, {"task": "paid", "media_task": "paid", "file": None, "cny": 0.25})
             with self.subTest(statuses=statuses), mock.patch.object(rh, "poll", side_effect=statuses), \
                  mock.patch.object(media, "duration", return_value=4), mock.patch.object(cli.time, "sleep"):
                 if rescue:
