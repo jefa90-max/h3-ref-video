@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from h3ref import config, control, frames  # noqa: E402
+from h3ref import config, control, film, frames  # noqa: E402
 from workbench.i18n import message  # noqa: E402
 from workbench.instance import single_instance, validate_instance_path  # noqa: E402
 from workbench.jobs import (  # noqa: E402
@@ -131,6 +131,7 @@ def _safe_read_backup_text(
     """Read UTF-8 backup text safely with O_NOFOLLOW|O_NONBLOCK, S_ISREG, and SAFE_JSON_MAX_BYTES."""
     max_bytes = control.SAFE_JSON_MAX_BYTES
     fd = -1
+    verify_path = False
     if out_dir is not None and inputs_name is not None:
         fd = control.open_safe_inputs_file(out_dir, inputs_name)
     else:
@@ -158,10 +159,13 @@ def _safe_read_backup_text(
                     pass
         else:
             fd = os.open(os.fspath(path), flags)
+            verify_path = True
     try:
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             st = os.fstat(handle.fileno())
+            if verify_path and (control._has_symlink_ancestor(path) or not os.path.samestat(st, os.lstat(path))):
+                raise PermissionError(f"Unsafe file replacement: {path}")
             if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
                 raise OSError(f"Refusing non-regular or oversized backup file: {path}")
             raw = handle.read(max_bytes + 1)
@@ -257,18 +261,21 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     return hashlib.sha256(json.dumps((state, request), ensure_ascii=True).encode("ascii")).digest()
 
 
-def _check_downgrade_billing(records, location: str) -> None:
+def _check_downgrade_billing(records, location: str, *, demo: bool = False) -> None:
     if records is None:
         return
     if not isinstance(records, dict) or any(
         not isinstance(key, str) or not isinstance(rec, dict) for key, rec in records.items()
     ):
         raise ValueError(f"{location} is unreadable; inspect before downgrading")
-    for key, rec in records.items():
-        _check_record_billing(rec, f"{location}.{key}")
+    if not demo:
+        for key, rec in records.items():
+            _check_record_billing(rec, f"{location}.{key}")
 
 
 def _check_record_billing(record: dict, location: str, *, has_output: bool = False) -> None:
+    if film.has_prior_billing(record):
+        raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     cny = record.get("cny")
     if cny is not None and frames.finite_nonnegative_number(cny) is None:
         raise ValueError(_downgrade_message("downgrade_invalid_cost", location=location))
@@ -286,19 +293,25 @@ def _check_downgrade_segment_tails(root: Path, records: dict | None, location: s
     ):
         raise ValueError(f"{location} is unreadable; inspect before downgrading")
     for idx, rec in records.items():
-        if (rec.get("terminal_failed") or rec.get("phase") != "tail"
-                or not (rec.get("file") or rec.get("cny") is not None)):
+        if rec.get("phase") != "tail" and not rec.get("terminal_failed"):
+            continue
+        if not (rec.get("file") or rec.get("cny") is not None or rec.get("billing_complete") is False):
             continue
         if not idx.isascii() or not idx.isdecimal():
             raise ValueError(f"{location} has an invalid segment index {idx!r}; inspect before downgrading")
-        tail = f"clips/seg{int(idx) + 1}-last.jpg"
-        try:
-            fd, st = control.open_safe_regular_file(root, tail)
-        except OSError as exc:
-            raise ValueError(_downgrade_message("segment_media", path=root / tail)) from exc
-        os.close(fd)
-        if st.st_size == 0:
-            raise ValueError(_downgrade_message("segment_media", path=root / tail))
+        number = int(idx) + 1
+        if rec.get("terminal_failed"):
+            if (rec.get("cny") is not None or rec.get("file")) and control.safe_child_exists(root / "clips", f"seg{number}.mp4"):
+                raise ValueError(_downgrade_message("segment_media", path=root / "clips" / f"seg{number}.mp4"))
+        elif film._segment_needs_tail(root, number - 1, rec):
+            raise ValueError(_downgrade_message("segment_media", path=root / "clips" / f"seg{number}-last.jpg"))
+
+
+def _has_billing_or_output(record) -> bool:
+    return isinstance(record, dict) and (
+        record.get("cny") is not None or record.get("billing_complete") is False
+        or bool(record.get("file")) or film.has_prior_billing(record)
+    )
 
 
 def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
@@ -315,17 +328,31 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             f"has errorless pending frame task(s) [{', '.join(blockers)}] "
             "that older releases cannot recover; resume with intent='retrieve_only' before downgrading"
         )
-    _check_downgrade_billing((state or {}).get("frames"), "state.json:frames")
+    demo = bool(record.get("demo"))
+    live_frames = (state or {}).get("frames")
     live_segments = (state or {}).get("segs")
-    _check_downgrade_billing(live_segments, "state.json:segs")
+    _check_downgrade_billing(live_frames, "state.json:frames", demo=demo)
     _check_downgrade_segment_tails(out_dir, live_segments, "state.json:segs")
+    _check_downgrade_billing(live_segments, "state.json:segs", demo=demo)
     if frame_edit and not frame_edit.get("applied"):
         try:
             frame_has_output = _pending_frame_has_output(out_dir, frame_edit.get("revision"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"inputs/frame-edit.json references an unsafe or unreadable PNG: {exc}") from exc
-        if not record.get("demo"):
-            _check_record_billing(frame_edit, "inputs/frame-edit.json", has_output=frame_has_output is True)
+        if not demo:
+            location = "inputs/frame-edit.json"
+            _check_record_billing(frame_edit, location, has_output=frame_has_output is True)
+            previous = frame_edit.get("previous")
+            frame_name = frame_edit.get("key")
+            live = (live_frames or {}).get(frame_name, {}) if isinstance(frame_name, str) else {}
+            if isinstance(previous, dict) and film.has_prior_billing(previous):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+            if (_has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")) and (
+                live.get("revision") != frame_edit.get("revision")
+                and live.get("cny") is not None
+                and (not isinstance(previous, dict) or previous.get("cny") != live["cny"])
+            ):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     unknown_frames = [
         f"state.json:frames.{key}"
         for key, frame in ((state or {}).get("frames") or {}).items()
@@ -393,10 +420,31 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         if staged is not None:
             staged_segments = staged.get("segs")
             staged_location = f"inputs/segment-{rev}/state.json:segs"
-            if not record.get("demo"):
-                _check_downgrade_billing(staged_segments, staged_location)
             _check_downgrade_segment_tails(staged_path.parent, staged_segments, staged_location)
-    if not record.get("demo"):
+            _check_downgrade_billing(staged_segments, staged_location, demo=demo)
+            _check_downgrade_billing(staged.get("frames"), f"inputs/segment-{rev}/state.json:frames", demo=demo)
+            if not demo and any(
+                rec.get("terminal_failed") and (rec.get("cny") is not None or rec.get("billing_complete") is False)
+                for rec in (staged_segments or {}).values()
+            ):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=staged_location))
+        if not demo:
+            number = segment_edit.get("number")
+            if type(number) is not int or number < 1:
+                raise ValueError(_downgrade_message("downgrade_request_mismatch"))
+            previous = segment_edit.get("previous")
+            location = "inputs/segment-edit.json"
+            if isinstance(previous, dict) and film.has_prior_billing(previous):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+            index = str(number - 1)
+            live = (live_segments or {}).get(index, {})
+            staged_record = ((staged or {}).get("segs") or {}).get(index, {})
+            if (_has_billing_or_output(previous) or _has_billing_or_output(live)) and (
+                _has_billing_or_output(staged_record) or segment_edit.get("generated")
+                or control.safe_child_exists(staged_path.parent / "clips", f"seg{number}.mp4")
+            ):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+    if not demo:
         if not _film_billing_complete(
             out_dir, (state or {}).get("frames") or {}, (state or {}).get("segs") or {},
         ):

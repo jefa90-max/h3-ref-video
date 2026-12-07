@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import threading
 import uuid
@@ -22,8 +23,8 @@ _REVISION_RE = control.REVISION_RE
 
 _CLIPLESS_STALE_FIELDS = (
     'task', 'provider', 'comfyui_url', 'comfyui_key_fp', 'live_progress', 'terminal_failed',
-    'submission_unknown', 'submitted', 'phase', 'seed', 'file', 'cny', 'billing_complete',
-    'coins', 'run_s', 'wall_s', 'error_code', 'attempt_blocked',
+    'submission_unknown', 'submitted', 'phase', 'seed', 'file', 'billed_task',
+    'error_code', 'attempt_blocked',
 )
 
 
@@ -84,11 +85,9 @@ def staged_clip_ready(pending, staged, *, out_dir=None):
     """Return True when an unapplied staged segment already has a publishable generated clip."""
     if not isinstance(pending, dict) or not pending or pending.get('applied'):
         return False
-    if not isinstance(staged, dict) or not film.video_download_recorded(staged):
+    if not isinstance(staged, dict) or staged.get("terminal_failed") or not film.video_download_recorded(staged):
         return False
-    if not (pending.get('publishing') or pending.get('generated') or (
-        not staged.get('terminal_failed') and staged.get('file')
-    )):
+    if not (pending.get('publishing') or pending.get('generated') or staged.get('file')):
         return False
     if out_dir is None:
         return True
@@ -408,6 +407,59 @@ def pending_superseded(active, pending, staged, *, out, number):
     return False
 
 
+def failed_staged_billing_transferred(live, pending, staged):
+    if not staged.get('terminal_failed'):
+        return False
+    archived = live.get('unapplied_edit')
+    pending_rev = pending.get('revision')
+    staged_task = staged.get('task')
+    return (
+        (bool(pending_rev) and isinstance(archived, dict) and archived.get('revision') == pending_rev)
+        or (bool(live.get('terminal_failed')) and bool(staged_task) and 'billed_task' in live
+            and live.get('task') == staged_task == live.get('billed_task'))
+    )
+
+
+def _transfer_failed_staged_billing(live, pending, staged):
+    if not failed_staged_billing_transferred(live, pending, staged) and (
+        staged.get('billing_complete') is False or any(staged.get(field) is not None for field in ('cny', 'coins', 'run_s'))
+    ):
+        live.update(film.accumulate_billing(live, staged, segment=True))
+        return True
+    return False
+
+
+def _archive_segment_edit(live, pending, staged):
+    live['unapplied_edit'] = {
+        'revision': pending.get('revision'),
+        'prompt': pending.get('prompt'),
+        'prompt_format': pending.get('prompt_format'),
+        'error': pending.get('error') or staged.get('error'),
+        'attempt_error': pending.get('attempt_error'),
+    }
+
+
+def _clear_clipless_attempt(record):
+    for field in _CLIPLESS_STALE_FIELDS:
+        record.pop(field, None)
+    record["file"] = None
+    film.clear_prior_billing(record)
+
+
+def _reconcile_failed_clipless_segment(live, pending, staged):
+    _transfer_failed_staged_billing(live, pending, staged)
+    film.clear_prior_billing(live)
+    for field in ('attempt_blocked', 'live_progress', 'phase'):
+        live.pop(field, None)
+    for field in ('provider', 'comfyui_url', 'comfyui_key_fp'):
+        if staged.get(field):
+            live[field] = staged[field]
+        else:
+            live.pop(field, None)
+    live.update(terminal_failed=True, task=staged.get('task'), billed_task=staged.get('task'),
+                file=None, error=staged.get('error') or pending.get('error'))
+
+
 def preview_reconciled_segments(out, records=None, *, keep_pending=False, supersede=False, drain_siblings=False):
     out = Path(out)
     pending_path = out / 'inputs' / 'segment-edit.json'
@@ -486,25 +538,12 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
         else:
             apply_prompt_fields()
             if staged.get('terminal_failed'):
-                rec.pop('attempt_blocked', None)
-                rec.pop('billing_complete', None)
-                rec.update(terminal_failed=True, task=staged.get('task'),
-                           error=staged.get('error') or pending.get('error'), file=None, cny=None)
-                if staged.get('provider'):
-                    rec['provider'] = staged['provider']
-                else:
-                    rec.pop('provider', None)
-                if staged.get('comfyui_url'):
-                    rec['comfyui_url'] = staged['comfyui_url']
-                else:
-                    rec.pop('comfyui_url', None)
-                rec.pop('live_progress', None)
+                _reconcile_failed_clipless_segment(rec, pending, staged)
                 changed = True
             elif not staged.get('task') and not staged.get('submission_unknown'):
-                for stale_key in _CLIPLESS_STALE_FIELDS:
-                    if stale_key in rec:
-                        del rec[stale_key]
-                        changed = True
+                before = dict(rec)
+                _clear_clipless_attempt(rec)
+                changed |= rec != before
                 err = staged.get('error') or pending.get('error')
                 if err:
                     rec['error'] = err
@@ -518,13 +557,9 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
                 changed = True
             should_unlink = (not keep_pending) if staged.get('terminal_failed') else True
     elif not keep_pending:
-        rec['unapplied_edit'] = {
-            'revision': pending.get('revision'),
-            'prompt': pending.get('prompt'),
-            'prompt_format': pending.get('prompt_format'),
-            'error': pending.get('error') or staged.get('error'),
-            'attempt_error': pending.get('attempt_error'),
-        }
+        if staged.get('terminal_failed'):
+            _transfer_failed_staged_billing(rec, pending, staged)
+        _archive_segment_edit(rec, pending, staged)
         changed = True
         should_unlink = True
     if changed:
@@ -679,7 +714,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
     if drain_siblings and unapplied_plan and request and request.get('film'):
         planned = plan_film(request['film']['shots'], enforce_limit=not _is_drain_only(request))
         has_blocker = any(
-            not (has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4") and film.video_download_recorded(records.get(str(s['idx'])) or {}))
+            not film.segment_download_complete(out, s['idx'], records.get(str(s['idx'])))
             and (
                 (records.get(str(s['idx'])) or {}).get('terminal_failed')
                 or ((records.get(str(s['idx'])) or {}).get('submission_unknown') and not (records.get(str(s['idx'])) or {}).get('task'))
@@ -693,7 +728,7 @@ def preview_reconciled_prompt_rewrite(out, request=None, *, base_records=None, a
                 idx_key = str(s['idx'])
                 rec = dict(records.get(idx_key) or {})
                 clip_name = f"clips/seg{s['idx'] + 1}.mp4"
-                clip_ok = has_local_clip(out, clip_name) and film.video_download_recorded(rec)
+                clip_ok = film.segment_download_complete(out, s['idx'], rec)
                 if not clip_ok and not task_unresolved(rec, out_dir=out, clip_path=clip_name):
                     rec['attempt_blocked'] = True
                     rec.setdefault('error', first_err)
@@ -817,7 +852,12 @@ def assembly_status(request, context=None):
     paths = clip_paths(request, context)
     versions = [file_version(path, out, context) for path in paths]
     version = hashlib.sha256(json.dumps(versions).encode()).hexdigest()
-    ready = bool(paths) and all(versions)
+    ready = bool(paths) and all(versions) and not any(
+        rec.get('terminal_failed') or task_unresolved(rec, out_dir=out, clip_path=f'clips/seg{number}.mp4')
+        for number in range(1, len(paths) + 1)
+        for rec in ((context['state'].get('segs') or {}).get(str(number - 1)) or {},)
+        if isinstance(rec, dict)
+    )
     asm_path = control.safe_inputs_child(out, 'assembly.json')
     if asm_path is None:
         saved, asm_bad = {}, True
@@ -1037,10 +1077,13 @@ def has_local_clip(out, name):
 
 
 def task_unresolved(record, *, out_dir=None, clip_path=None):
-    if not record.get('task') or record.get('terminal_failed'):
-        return False
-    settled = record.get('file') and film.video_download_recorded(record)
-    return not settled or (clip_path is not None and not has_local_clip(out_dir, clip_path))
+    return bool(record.get('task') and film._segment_task_unresolved(record, job_dir=out_dir, clip_path=clip_path))
+
+
+def card_terminal_blocked(card, context):
+    live = (context.get('state', {}).get('segs') or {}).get(str(card['number'] - 1))
+    return bool((isinstance(live, dict) and live.get('terminal_failed'))
+                or (card.get('terminal_failed') and not card.get('url')))
 
 
 def segment_mutation_locked(out, number, live, pending, staged):
@@ -1391,13 +1434,25 @@ def prepare_regeneration(request, number, version, *, prompt=None, prompt_format
     preparation = regeneration_plan(request, number, version, prompt=prompt, prompt_format=prompt_format, prompt_version=prompt_version)
     out = Path(request['output_dir'])
     existing = read_json(out / 'inputs' / 'segment-edit.json', {})
-    if existing and not existing.get('applied') and existing.get('number') != number:
+    pending = existing if not existing.get('applied') else {}
+    if pending and pending.get('number') != number:
         reconcile_pending_segment(out, keep_pending=False, supersede=False, defer_unlink=True)
-    elif preparation['previous'] != read_json(out / 'state.json', {'segs': {}}).get('segs', {}).get(str(number - 1), {}):
+    else:
+        index = str(number - 1)
         job = film.Job(out)
-        if str(number - 1) in job.state['segs']:
-            job.state['segs'][str(number - 1)].pop('unapplied_edit', None)
-            job.state['segs'][str(number - 1)].pop('attempt_blocked', None)
+        live = job.state['segs'].get(index)
+        staged, staged_bad = _read_staged_segment(out, pending, index)
+        if (not staged_bad and staged.get('terminal_failed')
+                and not pending_superseded(live, pending, staged, out=out, number=number)):
+            live = job.state['segs'].setdefault(index, {})
+            if _transfer_failed_staged_billing(live, pending, staged):
+                _archive_segment_edit(live, pending, staged)
+                job.save(durable=True)
+                for field in ('cny', 'billing_complete', 'coins', 'run_s'):
+                    preparation['previous'][field] = live[field]
+        elif live is not None and preparation['previous'] != live:
+            live.pop('unapplied_edit', None)
+            live.pop('attempt_blocked', None)
             job.save()
     reconcile_pending_prompt_rewrite(out, request, clear_number=number, archive_single_except=number, clear_all=True)
     if not (out / 'inputs' / 'assembly.json').exists() and not assembly_status(request)['pending']:
@@ -1524,14 +1579,28 @@ def _regenerate(request):
         control.safe_child_exists(path.parent, path.name)
     if not pending.get("publishing") or not staged_clip_ready(pending, staged_rec, out_dir=out):
         already_generated = pending.get("generated")
-        if staged_download_available(out, pending, staged_rec, number):
+        downloaded = staged_download_available(out, pending, staged_rec, number)
+        can_repoll = bool(staged_rec.get("task") and not request.get("demo"))
+        retry_download = False
+        duration_checked = False
+        if downloaded:
             if not has_local_clip(staged.dir, f"clips/{candidate_tail.name}"):
-                media.last_frame(candidate, candidate_tail)
-                staged_rec.pop("phase", None)
-                staged_rec.pop("error_code", None)
-                staged_rec["error"] = None
+                try:
+                    film._finish_segment_tail(staged, number - 1, candidate, candidate_tail)
+                except control.JobPaused:
+                    raise
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    if not can_repoll or film.is_retryable_fs_write_error(exc):
+                        raise
+                    retry_download = True
                 already_generated = False
-        else:
+            if not retry_download and not already_generated and can_repoll:
+                retry_download = media.duration(candidate) <= 0
+                duration_checked = not retry_download
+            if retry_download:
+                staged.put("segs", index, phase="tail")
+                control.safe_unlink_child(candidate_tail.parent, candidate_tail.name)
+        if not downloaded or retry_download:
             has_accepted_task = bool(staged_rec.get("task"))
             if (already_generated or pending.get("publishing")) and not has_accepted_task:
                 raise InputError("segment_media", path=str(candidate))
@@ -1558,7 +1627,8 @@ def _regenerate(request):
                 paths = film.picture_paths(out, segment, pics)
                 if not staged.state['segs'][index].get('task'):
                     staged.put('segs', index, reference_images=[{'number': n, 'kind': picture['kind'], 'name': picture.get('cast', {}).get('name')} for n, picture in enumerate(pics, 1)])
-                film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out)
+                retry_options = {"retry_download": True} if retry_download else {}
+                film.gen_segment(staged, request["film"], segment, pics, reference_paths=paths, control_dir=out, **retry_options)
                 if has_local_clip(staged.dir, f"clips/{candidate.name}") and not has_local_clip(staged.dir, f"clips/{candidate_tail.name}"):
                     media.last_frame(candidate, candidate_tail)
                 if not _is_drain_only(request):
@@ -1567,15 +1637,14 @@ def _regenerate(request):
                     film.stage_check(staged, request["film"], [segment], **check_kw)
             already_generated = False
         if not already_generated:
-            if (not film.video_download_recorded(staged.state["segs"].get(index, {}))
-                    or not has_local_clip(staged.dir, f"clips/{candidate.name}") or media.duration(candidate) <= 0
+            if (not film.segment_download_complete(staged.dir, number - 1, staged.state["segs"].get(index))
+                    or (not duration_checked and media.duration(candidate) <= 0)
                     or not has_local_clip(staged.dir, f"clips/{candidate_tail.name}")):
                 raise InputError("segment_media", path=str(candidate))
             staged.save(durable=True)
             pending.update(generated=True, phase="publish")
             write_json(pending_path, pending)
-    if (not film.video_download_recorded(staged.state["segs"].get(index, {}))
-            or not has_local_clip(staged.dir, f"clips/{candidate.name}")
+    if (not film.segment_download_complete(staged.dir, number - 1, staged.state["segs"].get(index))
             or not has_local_clip(staged.dir, f"clips/{candidate_tail.name}")):
         raise InputError("segment_media", path=str(candidate))
     group = [(candidate, target), (candidate_tail, tail)]
@@ -1601,34 +1670,12 @@ def _regenerate(request):
         publish_file(source, path)
     active = film.Job(out)
     staged_rec = staged.state["segs"][index]
-    prev_cny = frames.finite_nonnegative_number(previous.get("cny"))
-    pend_cny = frames.finite_nonnegative_number(staged_rec.get("cny"))
-    total_cny = prev_cny if pend_cny is None else pend_cny
-    if prev_cny is not None and pend_cny is not None:
-        total_cny = frames.finite_nonnegative_number(prev_cny + pend_cny)
-        if total_cny is not None:
-            total_cny = round(total_cny, 4)
-    prev_run_s = frames.finite_nonnegative_number(previous.get("run_s"))
-    pend_run_s = frames.finite_nonnegative_number(staged_rec.get("run_s"))
-    total_run_s = prev_run_s if pend_run_s is None else pend_run_s
-    if prev_run_s is not None and pend_run_s is not None:
-        total_run_s = frames.finite_nonnegative_number(prev_run_s + pend_run_s)
-        if total_run_s is not None:
-            total_run_s = round(total_run_s, 2)
-    prev_coins = frames.finite_nonnegative_number(previous.get("coins"))
-    pend_coins = frames.finite_nonnegative_number(staged_rec.get("coins"))
-    prev_unbilled = previous.get("cny") is None and not previous.get("file")
-    total_coins = None
-    if prev_coins is not None and pend_coins is not None:
-        total_coins = frames.finite_nonnegative_number(prev_coins + pend_coins)
-    elif prev_unbilled and previous.get("coins") is None:
-        total_coins = pend_coins
-    billing_complete = bool(request.get("demo")) or (
-        total_cny is not None and pend_cny is not None and staged_rec.get("billing_complete", True) is True
-        and previous.get("billing_complete", True) is True and (prev_cny is not None or prev_unbilled)
-    )
-    published = {**staged_rec, "file": str(target), "revision": pending["revision"], "error": None,
-                 "cny": total_cny, "run_s": total_run_s, "coins": total_coins, "billing_complete": billing_complete}
+    billing = film.accumulate_billing(previous, {**staged_rec, "file": str(candidate)}, segment=True)
+    if request.get("demo"):
+        billing["billing_complete"] = True
+    published = {**staged_rec, **billing, "file": str(target), "revision": pending["revision"], "error": None,
+                 "billed_task": staged_rec.get("task")}
+    film.clear_prior_billing(published)
     published.pop("phase", None)
     published.pop("error_code", None)
     active.state["segs"][index] = published
@@ -1892,9 +1939,11 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=number, clear_all=True)
     clipless_update = None
     if same_edit:
+        idx_str = str(number - 1)
+        staged_rec, staged_bad = _read_staged_segment(out, existing_seg, idx_str)
+        if current and not staged_bad and staged_rec.get('terminal_failed'):
+            reconcile_pending_segment(out, defer_unlink=True)
         if not current:
-            idx_str = str(number - 1)
-            staged_rec, staged_bad = _read_staged_segment(out, existing_seg, idx_str)
             if staged_bad:
                 raise InputError('segment_changed', number=number)
             if not pending_superseded(previous, existing_seg, staged_rec, out=out, number=number):
@@ -1903,23 +1952,10 @@ def prepare_rewrite_segment(request, number, *, prompt=None, prompt_format=None,
                 updated_live = False
                 if staged_rec.get('terminal_failed'):
                     updated_live = True
-                    cur_rec.pop('attempt_blocked', None)
-                    cur_rec.pop('billing_complete', None)
-                    cur_rec.update(terminal_failed=True, task=staged_rec.get('task'),
-                                   error=staged_rec.get('error') or existing_seg.get('error'), file=None, cny=None)
-                    if staged_rec.get('provider'):
-                        cur_rec['provider'] = staged_rec['provider']
-                    else:
-                        cur_rec.pop('provider', None)
-                    if staged_rec.get('comfyui_url'):
-                        cur_rec['comfyui_url'] = staged_rec['comfyui_url']
-                    else:
-                        cur_rec.pop('comfyui_url', None)
-                    cur_rec.pop('live_progress', None)
+                    _reconcile_failed_clipless_segment(cur_rec, existing_seg, staged_rec)
                 elif not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
                     updated_live = True
-                    for field in _CLIPLESS_STALE_FIELDS:
-                        cur_rec.pop(field, None)
+                    _clear_clipless_attempt(cur_rec)
                     cur_rec.pop('error', None)
                 if updated_live:
                     fjob.state['segs'][idx_str] = cur_rec
@@ -2123,25 +2159,20 @@ def _execute_rewrite_targets(request):
             unlink_seg_edit = bool(existing_seg_edit and not existing_seg_edit.get('applied') and existing_seg_edit.get('number') == number)
             if unlink_seg_edit:
                 require_committed_publication(request)
-            if unlink_seg_edit and not has_clip:
+            deferred_clear_unapplied = False
+            if unlink_seg_edit:
                 staged_rec, staged_bad = _read_staged_segment(out, existing_seg_edit, index)
                 if not staged_bad and not pending_superseded(prev_rec, existing_seg_edit, staged_rec, out=out, number=number):
                     if staged_rec.get('terminal_failed'):
-                        rec.pop('billing_complete', None)
-                        rec.update(terminal_failed=True, task=staged_rec.get('task'),
-                                   error=staged_rec.get('error') or existing_seg_edit.get('error'), file=None, cny=None)
-                        if staged_rec.get('provider'):
-                            rec['provider'] = staged_rec['provider']
+                        if has_clip:
+                            transferred = _transfer_failed_staged_billing(rec, existing_seg_edit, staged_rec)
+                            if transferred or failed_staged_billing_transferred(rec, existing_seg_edit, staged_rec):
+                                _archive_segment_edit(rec, existing_seg_edit, staged_rec)
+                                deferred_clear_unapplied = True
                         else:
-                            rec.pop('provider', None)
-                        if staged_rec.get('comfyui_url'):
-                            rec['comfyui_url'] = staged_rec['comfyui_url']
-                        else:
-                            rec.pop('comfyui_url', None)
-                        rec.pop('live_progress', None)
-                    elif not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
-                        for stale_key in _CLIPLESS_STALE_FIELDS:
-                            rec.pop(stale_key, None)
+                            _reconcile_failed_clipless_segment(rec, existing_seg_edit, staged_rec)
+                    elif not has_clip and not staged_rec.get('task') and not staged_rec.get('submission_unknown'):
+                        _clear_clipless_attempt(rec)
             rec['zh'] = zh_text
             rec['h3'] = h3_text
             rec['h3_source'] = zh_text
@@ -2153,7 +2184,8 @@ def _execute_rewrite_targets(request):
                 rec['prompt_override'] = {'format': 'source', 'text': zh_text, 'source_version': automatic['source_version']}
             else:
                 rec.pop('prompt_override', None)
-            rec.pop('unapplied_edit', None)
+            if not deferred_clear_unapplied:
+                rec.pop('unapplied_edit', None)
             if not rec.get('terminal_failed') and not rec.get('task') and not rec.get('submission_unknown'):
                 rec.pop('error', None)
                 rec.pop('error_code', None)
@@ -2164,6 +2196,9 @@ def _execute_rewrite_targets(request):
             _write_text_atomic(out / 'prompts' / f'seg{number}.h3.txt', h3_text)
             if unlink_seg_edit:
                 control.safe_unlink_child(out / 'inputs', 'segment-edit.json')
+                if deferred_clear_unapplied:
+                    rec.pop('unapplied_edit', None)
+                    job.save()
             completed.add(number)
             (plan_data.get('errors') or {}).pop(str(number), None)
             plan_data['completed'] = sorted(completed)

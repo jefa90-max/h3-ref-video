@@ -1,4 +1,5 @@
 """ffmpeg helpers: picture shrinking, last frames, sample frames, joining clips."""
+import math
 import os
 import stat
 import subprocess
@@ -12,16 +13,27 @@ from .i18n import message
 
 
 def ff(*args):
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True, timeout=900)
+    try:
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
+                       check=True, stderr=subprocess.PIPE, timeout=900)
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            print(exc.stderr.decode("utf-8", errors="replace"), file=sys.stderr, end="")
+        raise
 
 
 def duration(path: Path) -> float:
+    options = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout.strip()
+                         **options).stdout.strip()
+    if out in ("", "N/A"):
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=duration", "-of", "csv=p=0", str(path)], **options).stdout.strip()
     try:
-        return float(out or 0)
+        seconds = float(out or 0)
     except ValueError:
         return 0.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
 
 
 def shrink(src: Path, out: Path, longest: int = 1024) -> Path:

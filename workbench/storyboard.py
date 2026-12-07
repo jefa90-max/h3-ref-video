@@ -490,21 +490,11 @@ def regenerate(request):
     if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]
-    prev_cny = frames.finite_nonnegative_number(previous.get("cny"))
-    pend_cny = frames.finite_nonnegative_number(pending.get("cny"))
-    total_cny = prev_cny if pend_cny is None else pend_cny
-    if prev_cny is not None and pend_cny is not None:
-        total_cny = frames.finite_nonnegative_number(prev_cny + pend_cny)
-        if total_cny is not None:
-            total_cny = round(total_cny, 4)
-    billing_complete = (
-        total_cny is not None and pend_cny is not None and pending.get("billing_complete", True) is True
-        and previous.get("billing_complete", True) is True
-        and (prev_cny is not None or (previous.get("cny") is None and not previous.get("file")))
-    )
-    updated = {**previous, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
-               "cny": total_cny, "billing_complete": billing_complete, "revision": pending["revision"],
+    billing = film.accumulate_billing(previous, {**pending, "downloaded": True})
+    updated = {**previous, **billing, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
+               "billed_task": pending.get("task"), "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
+    film.clear_prior_billing(updated)
     recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
     updated.update(recovered)
     if "character_reference_paths" in pending:

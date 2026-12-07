@@ -107,14 +107,17 @@ def endpoint_label(base_url: str) -> str:
     cleaned = str(base_url or "").strip()
     if not cleaned:
         return ""
-    parts = urlsplit(cleaned)
-    host = parts.hostname or cleaned
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
     try:
         port = parts.port
     except ValueError:
         port = None
     default_port = 443 if parts.scheme.lower() == "https" else 80 if parts.scheme.lower() == "http" else None
-    if port and port != default_port:
+    if host and port and port != default_port:
         return f"{host}:{port}"
     return host
 

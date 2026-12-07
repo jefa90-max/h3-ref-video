@@ -300,8 +300,7 @@ def needed_video_providers(job, env):
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
-            not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
-                 and film.video_download_recorded(records.get(str(s["idx"])) or {}))
+            not (s["idx"] not in invalidated and film.segment_download_complete(out, s["idx"], records.get(str(s["idx"]))))
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
                 or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -311,11 +310,7 @@ def needed_video_providers(job, env):
         )
         for segment in segments:
             rec = records.get(str(segment["idx"]), {})
-            clip_done = bool(
-                out and segment["idx"] not in invalidated
-                and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
-                and film.video_download_recorded(rec)
-            )
+            clip_done = segment["idx"] not in invalidated and film.segment_download_complete(out, segment["idx"], rec)
             if not clip_done:
                 if rec.get("task") and not rec.get("terminal_failed"):
                     prov = rec.get("provider") or "runninghub"
@@ -442,8 +437,7 @@ def resumable_comfyui_state(job, env):
             invalidated = {int(idx) for idx in invalidated_map}
             records = {**records, **invalidated_map}
         has_blocker = any(
-            not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
-                 and film.video_download_recorded(records.get(str(s["idx"])) or {}))
+            not (s["idx"] not in invalidated and film.segment_download_complete(out, s["idx"], records.get(str(s["idx"]))))
             and (
                 (records.get(str(s["idx"])) or {}).get("terminal_failed")
                 or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -455,11 +449,7 @@ def resumable_comfyui_state(job, env):
         inflight_any = False
         for segment in segments:
             rec = records.get(str(segment["idx"]), {})
-            clip_done = bool(
-                out and segment["idx"] not in invalidated
-                and has_local_clip(out, f"clips/seg{segment['idx'] + 1}.mp4")
-                and film.video_download_recorded(rec)
-            )
+            clip_done = segment["idx"] not in invalidated and film.segment_download_complete(out, segment["idx"], rec)
             if clip_done:
                 continue
             if rec.get("task") and not rec.get("terminal_failed"):
@@ -490,17 +480,28 @@ def has_alternate_drain_work(job, video_providers, env):
         return False
     if any(provider != "comfyui" and not video_provider_missing_keys(provider, env) for provider in video_providers):
         return True
-    if (not env.get("APIMART_API_KEY", "").strip() or job.get("kind") != "film"
-            or job.get("operation", "pipeline") != "pipeline" or not job.get("output_dir")):
+    if (job.get("kind") != "film" or job.get("operation", "pipeline") != "pipeline" or not job.get("output_dir")):
         return False
     from h3ref.i18n import use_lang
     from .jobs import unsettled_tasks
+    from .storyboard import read_json_safe
 
+    out = Path(job["output_dir"])
+    state_path = control.safe_output_child(out, "state.json")
+    state, _ = read_json_safe(state_path, {}) if state_path is not None else ({}, True)
+    records = state.get("segs")
     with use_lang(job.get("lang")):
         script = job["film"]
+        planned = plan_film(script["shots"], enforce_limit=False)
+        if isinstance(records, dict) and any(
+            film.segment_local_tail_pending(out, seg["idx"], records.get(str(seg["idx"]))) for seg in planned
+        ):
+            return True
+        if not env.get("APIMART_API_KEY", "").strip():
+            return False
         planned_frame_keys = {
             f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
-            for segment in plan_film(script["shots"], enforce_limit=False)
+            for segment in planned
             for picture in film.refs(script, segment, job["frames"])
             if picture["kind"] == "frame"
         }
@@ -522,7 +523,7 @@ def preflight(job, env):
     from h3ref.rewrite import is_rewritten, strip_h3_wrappers
     drain_only = bool(job.get("drain_only"))
     required = []
-    from .segments import has_local_clip
+    local_tail_ready = False
     from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = control.safe_output_child(out, "state.json") if out else None
@@ -551,8 +552,7 @@ def preflight(job, env):
                 invalidated = {int(idx) for idx in invalidated_map}
                 records = {**records, **invalidated_map}
             has_blocker = operation == "pipeline" and any(
-                not (out and s["idx"] not in invalidated and has_local_clip(out, f"clips/seg{s['idx'] + 1}.mp4")
-                     and film.video_download_recorded(records.get(str(s["idx"])) or {}))
+                not (s["idx"] not in invalidated and film.segment_download_complete(out, s["idx"], records.get(str(s["idx"]))))
                 and (
                     (records.get(str(s["idx"])) or {}).get("terminal_failed")
                     or ((records.get(str(s["idx"])) or {}).get("submission_unknown") and not (records.get(str(s["idx"])) or {}).get("task"))
@@ -560,6 +560,10 @@ def preflight(job, env):
                 )
                 for s in segments
             )
+            if drain_only and operation == "pipeline":
+                local_tail_ready = any(
+                    film.segment_local_tail_pending(out, s["idx"], records.get(str(s["idx"]))) for s in segments
+                )
             for segment in segments:
                 pics = film.refs(job["film"], segment, job["frames"])
                 if operation != "frame":
@@ -651,7 +655,7 @@ def preflight(job, env):
     if needs_vision and not (env.get("VISION_API_KEY", "").strip() or env.get("APIMART_API_KEY", "").strip()):
         required.append("VISION_API_KEY / APIMART_API_KEY")
     frames_ready = needs_frames and bool(env.get("APIMART_API_KEY", "").strip())
-    if required and not (drain_only and (video_ready or frames_ready)):
+    if required and not (drain_only and (video_ready or frames_ready or local_tail_ready)):
         raise InputError("keys", names=", ".join(dict.fromkeys(required)))
     if operation == "pipeline" and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         raise InputError("ffmpeg")

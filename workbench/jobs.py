@@ -560,7 +560,7 @@ def capture_process_identity(pid) -> str | None:
 
 def _pid_reused(pid, expected_identity) -> bool:
     """Return True when pid is alive but belongs to a different process than expected_identity."""
-    if not expected_identity or not isinstance(expected_identity, str):
+    if not expected_identity or not isinstance(expected_identity, str) or expected_identity == "inaccessible":
         return False
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
         return False
@@ -574,7 +574,7 @@ def _pid_reused(pid, expected_identity) -> bool:
 
 def _pid_identity_matches(pid, expected_identity) -> bool:
     """Return True ONLY when pid is alive and its current creation identity explicitly matches expected_identity."""
-    if not expected_identity or not isinstance(expected_identity, str):
+    if not expected_identity or not isinstance(expected_identity, str) or expected_identity == "inaccessible":
         return False
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
         return False
@@ -1092,7 +1092,7 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
         and not _safe_finite_float(rec.get("run_s"))[1]
         for identifier, rec in staged_records.items()
     )
-    if live.get("revision") == edit["revision"]:
+    if live.get("revision") == edit["revision"] or segments.failed_staged_billing_transferred(live, edit, pending):
         return complete, frame_cny, 0.0, 0.0
     video_cny, _ = _safe_finite_float(pending.get("cny"))
     gpu_seconds, _ = _safe_finite_float(pending.get("run_s"))
@@ -1466,7 +1466,7 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
                     "provider": staged_rec.get("provider") or "runninghub",
                     "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
                 })
-            elif not staged_rec.get("terminal_failed") and (staged_rec.get("file") or film.video_download_recorded(staged_rec)):
+            elif segments._staged_clip_uncommitted(staged_rec):
                 blocking.append({
                     "kind": "segment_edit", "key_or_number": number,
                     "provider": staged_rec.get("provider") or "runninghub",
@@ -2541,13 +2541,15 @@ class Jobs:
         segs = result.get("segments") or []
         op = (saved or {}).get("operation") or record.get("operation") or "pipeline"
 
+        from . import segments as seg_mod
+
         for f in sb:
             if f.get("submission_unknown"):
                 blocking_target = {"kind": "frame", "key_or_number": f["key"]}
                 break
         if blocking_target is None:
             for c in segs:
-                if c.get("submission_unknown") or (c.get("terminal_failed") and not c.get("url")):
+                if c.get("submission_unknown") or seg_mod.card_terminal_blocked(c, context):
                     blocking_target = {"kind": "segment", "key_or_number": c["number"]}
                     break
         if blocking_target is None and op in ("frames", "frame"):
@@ -2562,14 +2564,13 @@ class Jobs:
             not c.get("url") and not c.get("task_pending") and not c.get("terminal_failed") and not c.get("submission_unknown")
             for c in segs
         )
-        has_blocking_seg = any(c.get("submission_unknown") or (c.get("terminal_failed") and not c.get("url")) for c in segs)
+        has_blocking_seg = any(c.get("submission_unknown") or seg_mod.card_terminal_blocked(c, context) for c in segs)
 
         has_unknown_frame = any(f.get("submission_unknown") for f in sb) or bool(active_frame.get("submission_unknown") and not active_frame.get("task"))
         has_inflight_frame = any(f.get("task_pending") for f in sb)
         has_unsubmitted_frame = any(not f.get("url") and not f.get("task_pending") and not f.get("error") for f in sb)
 
         from .storyboard import frame_edit_task_pending
-        from . import segments as seg_mod
         seg_request = saved or {"output_dir": record["output_dir"]}
         has_locked_seg_edit = seg_mod.pending_edit_locked(seg_request, context)
         has_locked_frame_edit = not _frame_edit_safe_to_route_away(active_frame, False)
@@ -3009,17 +3010,19 @@ class Jobs:
             }
             result["cost_cny"] = total_cny
             result["segment_number"] = saved.get("segment") if saved.get("operation") in ("segment", "rewrite_segment") else None
-            unfinished = [card for card in result['segments'] if not card['url'] or card['task_pending']]
+            unfinished = [card for card in result['segments'] if not card['url'] or card['task_pending']
+                          or segments.card_terminal_blocked(card, context)]
             raw_pending_seg = context['pending']
             pending_seg, pending_staged = segments.attempt_record(saved, context, raw_pending_seg.get('number', 0)) if raw_pending_seg else ({}, {})
             has_locked_pending_seg = segments.pending_edit_locked(saved, context)
             pending_superseded = bool(raw_pending_seg and not raw_pending_seg.get('applied') and not pending_seg)
             pending_card = next((c for c in result['segments'] if c['number'] == pending_seg.get('number')), None) if pending_seg else None
-            pending_has_clip = bool(pending_card and pending_card.get('url'))
+            pending_has_clip = bool(pending_card and pending_card.get('url')
+                                    and not segments.card_terminal_blocked(pending_card, context))
             sibling_cards = [c for c in result['segments'] if c['number'] != pending_seg.get('number')] if pending_seg else []
             has_inflight_sibling = any(c['task_pending'] for c in sibling_cards)
             has_blocking_sibling = any(
-                c['submission_unknown'] or (c['terminal_failed'] and not c['url'])
+                c['submission_unknown'] or segments.card_terminal_blocked(c, context)
                 for c in sibling_cards
             )
             has_runnable_clipless_sibling = not has_blocking_sibling and any(
@@ -3027,7 +3030,7 @@ class Jobs:
                 for c in sibling_cards
             )
             any_blocking_card = any(
-                c['submission_unknown'] or (c['terminal_failed'] and not c['url'])
+                c['submission_unknown'] or segments.card_terminal_blocked(c, context)
                 for c in result['segments']
             )
             any_runnable_unfinished = any(
@@ -3050,7 +3053,7 @@ class Jobs:
                     number=pending_seg.get('number'),
                 )
                 and not (pending_staged.get('submission_unknown') and not pending_staged.get('task'))
-                and not pending_staged.get('file') and not film.video_download_recorded(pending_staged)
+                and not segments._staged_clip_uncommitted(pending_staged)
                 and (
                     (pending_staged.get('terminal_failed') and (has_inflight_sibling or (pending_has_clip and has_runnable_clipless_sibling)))
                     or (record['status'] in RESUMABLE_STATUSES and not pending_staged.get('task')
@@ -3118,8 +3121,8 @@ class Jobs:
                     and result["can_resume_frames"]
                 )
                 has_terminal = not resuming_pipeline_frames and any(
-                    card["terminal_failed"]
-                    and not (is_pipeline_target and (card["url"] or card["number"] in redo_covered))
+                    (segments.card_terminal_blocked(card, context) if is_pipeline_target else card["terminal_failed"])
+                    and not (is_pipeline_target and card["number"] in redo_covered)
                     for card in targets
                 )
                 has_inflight = any(card["task_pending"] for card in targets)
@@ -4079,7 +4082,12 @@ class Jobs:
                 self.append_job_log(identifier, message("frame_submission_unlocked_log", lang, frame=key) + "\n", record=record)
                 self._persist_settled_summary_fields(record)
                 self.save(record)
-                return self.snapshot(identifier, _held_lock_dir=held_dir)
+                self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+                self.invalidate_summary_cache(identifier)
+                try:
+                    return self.snapshot(identifier, _held_lock_dir=held_dir)
+                except (JobLogUnsafeError, OSError):
+                    return self.snapshot(identifier, include_logs=False, _held_lock_dir=held_dir)
             finally:
                 if lock_handle is not None:
                     lock_handle.close()
@@ -4884,8 +4892,15 @@ class Jobs:
         with self.lock:
             cur = self.records.get(identifier)
             same_op = bool(cur is not None and cur.get("operation_id") == expected_op)
-        if not same_op:
+
+        def superseded_outcome():
+            outcome = run_state.outcome if run_state is not None else None
+            if outcome is not None:
+                return (500 if outcome.cleanup_failed else 200), outcome.to_payload()
             return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
+
+        if not same_op:
+            return superseded_outcome()
         try:
             payload = self.snapshot(identifier)
         except JobLogUnsafeError:
@@ -4899,7 +4914,7 @@ class Jobs:
             with self.lock:
                 cur = self.records.get(identifier)
                 if cur is None or cur.get("operation_id") != expected_op:
-                    return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
+                    return superseded_outcome()
                 cur_status = cur.get("status") or "stopping"
                 cur_error = cur.get("error")
                 cur_cleanup_failed = bool(cur.get("cleanup_failed"))
@@ -4913,7 +4928,7 @@ class Jobs:
                 return 500, fallback
             return 200, fallback
         if payload.get("operation_id") != expected_op:
-            return 200, RunOutcome(identifier, "stopped", expected_op).to_payload()
+            return superseded_outcome()
         if payload.get("status") == "stopping":
             payload["poll_url"] = f"/api/jobs/{identifier}"
             return 202, payload
@@ -5001,40 +5016,43 @@ class Jobs:
                         except (FileNotFoundError, NotADirectoryError):
                             lock_confirmed_absent = True
                         except OSError as exc:
-                            raise JobControlStateError("job_delete_active") from exc
+                            if (not allow_archived_force or exc.errno not in (errno.EACCES, errno.EROFS)
+                                    or control._has_symlink_ancestor(inputs_dir) or control.is_reparse_or_symlink(inputs_dir)):
+                                raise JobControlStateError("job_delete_active") from exc
                         else:
                             if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
                                 raise JobControlStateError("job_delete_active")
                             lock_is_regular = True
-                        try:
-                            fd = control.open_safe_posix_worker_lock(out_dir, create=lock_confirmed_absent)
+                        if lock_confirmed_absent or lock_is_regular:
                             try:
-                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            except BaseException:
-                                os.close(fd)
-                                raise
-                            delete_lock_fd = fd
-                        except BlockingIOError as exc:
-                            raise JobControlStateError("job_delete_active") from exc
-                        except OSError as exc:
-                            is_readonly_or_perm = exc.errno in (errno.EACCES, errno.EROFS)
-                            still_absent = False
-                            if lock_confirmed_absent and is_readonly_or_perm:
+                                fd = control.open_safe_posix_worker_lock(out_dir, create=lock_confirmed_absent)
                                 try:
-                                    dfd = control._open_safe_inputs_dir_fd(out_dir)
-                                    try:
-                                        os.lstat("worker.lock", dir_fd=dfd)
-                                    except FileNotFoundError:
-                                        still_absent = True
-                                    finally:
-                                        os.close(dfd)
-                                except OSError:
-                                    still_absent = False
-                            if not (
-                                (still_absent and is_readonly_or_perm)
-                                or (lock_is_regular and is_readonly_or_perm and allow_archived_force)
-                            ):
+                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                except BaseException:
+                                    os.close(fd)
+                                    raise
+                                delete_lock_fd = fd
+                            except BlockingIOError as exc:
                                 raise JobControlStateError("job_delete_active") from exc
+                            except OSError as exc:
+                                is_readonly_or_perm = exc.errno in (errno.EACCES, errno.EROFS)
+                                still_absent = False
+                                if lock_confirmed_absent and is_readonly_or_perm:
+                                    try:
+                                        dfd = control._open_safe_inputs_dir_fd(out_dir)
+                                        try:
+                                            os.lstat("worker.lock", dir_fd=dfd)
+                                        except FileNotFoundError:
+                                            still_absent = True
+                                        finally:
+                                            os.close(dfd)
+                                    except OSError:
+                                        still_absent = False
+                                if not (
+                                    (still_absent and is_readonly_or_perm)
+                                    or (lock_is_regular and is_readonly_or_perm and allow_archived_force)
+                                ):
+                                    raise JobControlStateError("job_delete_active") from exc
             try:
                 if dir_state == "dir":
                     blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
@@ -6023,7 +6041,7 @@ class Jobs:
                 record.pop("restart_prev_status", None)
                 record.pop("restart_prev_error", None)
                 record.update(status="running", pid=child.pid)
-                if pid_id:
+                if pid_id and pid_id != "inaccessible":
                     record["pid_identity"] = pid_id
                 else:
                     record.pop("pid_identity", None)

@@ -294,7 +294,7 @@ def write_posix_worker_lock_meta(fd: int, payload: dict) -> None:
         os.lseek(fd, 0, os.SEEK_SET)
         if os.write(fd, raw) != len(raw):
             raise OSError("Incomplete worker lock metadata write")
-        os.fsync(fd)
+        _fsync_fd(fd)
     except OSError:
         # Missing or incomplete metadata prevents descendant-only recovery.
         clear_posix_worker_lock_meta(fd)
@@ -613,7 +613,8 @@ def safe_mkdir_child(parent_dir: Path | str, name: str) -> None:
         try:
             os.mkdir(child, dir_fd=dfd)
         except FileExistsError:
-            if not stat.S_ISDIR(os.lstat(child, dir_fd=dfd).st_mode):
+            st = os.lstat(child, dir_fd=dfd)
+            if not stat.S_ISDIR(st.st_mode) or stat_is_reparse_or_symlink(st):
                 raise
 
 
@@ -627,7 +628,7 @@ def atomic_write_bytes_safe(path: Path | str, raw_bytes: bytes) -> None:
     def write_bytes(handle):
         handle.write(raw_bytes)
         handle.flush()
-        os.fsync(handle.fileno())
+        _fsync_fd(handle.fileno())
 
     _atomic_write_safe(path, write_bytes)
 
@@ -1093,13 +1094,23 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
     inputs_dir, ctrl_path = _assert_safe_control_parent(job_dir)
     tmp_path = inputs_dir / f".control.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     fd = os.open(str(tmp_path), flags, 0o600)
+    temp_stat = None
     try:
+        temp_stat = os.fstat(fd)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
             handle.write(raw_bytes)
             handle.flush()
-        if is_reparse_or_symlink(ctrl_path):
-            raise OSError(f"Refusing symlinked control file: {ctrl_path}")
+        if (_has_symlink_ancestor(ctrl_path) or is_reparse_or_symlink(tmp_path)
+                or not os.path.samestat(temp_stat, os.lstat(tmp_path))):
+            raise PermissionError(f"Unsafe control file replacement: {ctrl_path}")
+        try:
+            target_stat = os.lstat(ctrl_path)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(target_stat.st_mode) or stat_is_reparse_or_symlink(target_stat):
+                raise PermissionError(f"Refusing unsafe control file: {ctrl_path}")
         config.atomic_replace(tmp_path, ctrl_path)
     except BaseException:
         if fd >= 0:
@@ -1108,7 +1119,8 @@ def write_control_file(job_dir: Path | str, payload: dict) -> Path:
             except OSError:
                 pass
         try:
-            tmp_path.unlink(missing_ok=True)
+            if temp_stat is not None and not _has_symlink_ancestor(tmp_path) and os.path.samestat(temp_stat, os.lstat(tmp_path)):
+                tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise

@@ -51,10 +51,10 @@ def _cmd_one_locked(a, out: Path):
         tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
         config.atomic_replace(tmp, state_file)
     clip = out / "clip.mp4"
-    if film.video_download_recorded(st) and control.has_nonempty_regular_file(out, "clip.mp4"):
-        return
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
+    if film.video_download_recorded(st) and control.has_nonempty_regular_file(out, "clip.mp4"):
+        return
     drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
     if drain_only and not st.get("task"):
         raise control.JobPaused(control_path=control.control_file(out))
