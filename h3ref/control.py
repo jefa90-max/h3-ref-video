@@ -19,6 +19,11 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 from . import config
 from .i18n import message, use_lang
 
@@ -283,6 +288,32 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
+def acquire_windows_worker_lock(job_dir: Path | str, *, create: bool):
+    """Hold the first byte of inputs/worker.lock until the returned handle closes."""
+    lock_path = Path(job_dir) / "inputs" / "worker.lock"
+    fd = open_safe_posix_worker_lock(job_dir, create=create)
+    try:
+        if msvcrt is None:
+            raise OSError("Windows worker locking is unavailable")
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise BlockingIOError(exc.errno, str(exc), lock_path) from exc
+            raise
+        if _has_symlink_ancestor(lock_path) or not os.path.samestat(os.fstat(fd), os.lstat(lock_path)):
+            raise OSError(f"Refusing unsafe worker lock: {lock_path}")
+        if not create:
+            try:
+                return os.fdopen(fd, "r+b")
+            except OSError:
+                return os.fdopen(fd, "rb")
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def write_posix_worker_lock_meta(fd: int, payload: dict) -> None:
     """Store ownership metadata while holding the worker flock."""
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -413,9 +444,15 @@ def safe_read_text_bounded(
                 pass
 
 
+def _valid_direct_child_name(name: str) -> bool:
+    return (isinstance(name, str) and bool(name) and name not in (".", "..")
+            and not any(char in name for char in ("/", "\\", "\x00"))
+            and not (os.name == "nt" and ":" in name))
+
+
 def safe_output_child(out_dir: Path | str, name: str) -> Path | None:
     """Resolve a direct child of <out_dir> without traversal, symlinks, or NTFS junctions."""
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+    if not _valid_direct_child_name(name):
         return None
     root = Path(out_dir)
     if _has_symlink_ancestor(root) or is_reparse_or_symlink(_normalize_platform_root_alias(root)):
@@ -815,7 +852,7 @@ def atomic_write_json_safe(path: Path | str, value) -> None:
 
 def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
     """Resolve a direct child of <out_dir>/inputs without traversal, symlinks, or NTFS junctions."""
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+    if not _valid_direct_child_name(name):
         return None
     root = Path(out_dir)
     inputs_dir = root / "inputs"
@@ -935,7 +972,7 @@ def open_safe_inputs_file(out_dir: Path | str, name: str) -> int:
     Raises FileNotFoundError if any component or leaf does not exist,
     or PermissionError / OSError if any ancestor, inputs/, or leaf is a symlink/junction/non-directory.
     """
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+    if not _valid_direct_child_name(name):
         raise PermissionError("unsafe inputs filename")
     raw_root = os.fspath(out_dir)
     if "\x00" in raw_root or ".." in Path(raw_root).parts:

@@ -134,8 +134,8 @@ def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None
             control.check_pause(should_pause=checker)
             with control.admission_scope(checker):
                 return submit(g)
-        except control.JobPaused:
-            if record_submission:
+        except (control.JobPaused, config.MissingConfiguration, ValueError) as exc:
+            if record_submission and not isinstance(exc, json.JSONDecodeError):
                 record_submission(False)
             raise
         except QueueFull as exc:

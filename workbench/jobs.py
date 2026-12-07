@@ -764,7 +764,8 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
             )
             if not _pid_identity_matches(pid, expected_identity) and not lock_verified:
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
-            group_verified = True
+            if group_alive:
+                group_verified = True
         else:
             if not (can_killpg and (group_verified or _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id))):
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
@@ -1072,8 +1073,8 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     clip_present = _probe_nonempty_regular_file(staged_path.parent, f"clips/seg{number}.mp4")
     if clip_present is None:
         return False, frame_cny, 0.0, 0.0
-    edit_has_output = bool(edit.get("generated") or edit.get("publishing") or clip_present)
     if staged_records is None:
+        edit_has_output = bool(edit.get("generated") or edit.get("publishing") or clip_present)
         return complete and not edit_has_output, frame_cny, 0.0, 0.0
     if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
         return False, frame_cny, 0.0, 0.0
@@ -1083,16 +1084,20 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
         return False, frame_cny, 0.0, 0.0
     target = str(number - 1)
     pending = staged_records.get(target, {})
+    edit_has_output = bool(segments._staged_publication_pending(edit, pending) or clip_present)
     if edit_has_output and target not in staged_records:
         return False, frame_cny, 0.0, 0.0
-    if not edit_has_output and segments.pending_superseded(live, edit, pending, out=out, number=number):
+    already_counted = (live.get("revision") == edit["revision"]
+                       or segments.failed_staged_billing_transferred(live, edit, pending))
+    if (not edit_has_output and (already_counted or not segments._has_staged_billing(pending))
+            and segments.pending_superseded(live, edit, pending, out=out, number=number)):
         return complete, frame_cny, 0.0, 0.0
     complete &= all(
         _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None)
         and not _safe_finite_float(rec.get("run_s"))[1]
         for identifier, rec in staged_records.items()
     )
-    if live.get("revision") == edit["revision"] or segments.failed_staged_billing_transferred(live, edit, pending):
+    if already_counted:
         return complete, frame_cny, 0.0, 0.0
     video_cny, _ = _safe_finite_float(pending.get("cny"))
     gpu_seconds, _ = _safe_finite_float(pending.get("run_s"))
@@ -1446,7 +1451,7 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
             else:
                 staged_rec = raw_staged_rec or {}
             billing_unreadable |= bad_billing(staged_rec)
-            if seg_edit.get("publishing") or seg_edit.get("generated"):
+            if segments._staged_publication_pending(seg_edit, staged_rec):
                 blocking.append({
                     "kind": "segment_edit", "key_or_number": number,
                     "provider": staged_rec.get("provider") or "runninghub",
@@ -4066,6 +4071,9 @@ class Jobs:
                     updates = {**previous, "submission_unknown": False, "submission_attempt": None}
                     if not previous.get("error") and not previous.get("moderation_error") and not (image and image.is_file()):
                         updates["error"] = fallback_error
+                    if updates.get("prior_billing_complete") is False:
+                        updates["billing_complete"] = False
+                    film.clear_prior_billing(updates)
                     frame_records[key] = updates
                     state_bytes = _validate_json_payload_size(
                         state, field="frame", max_bytes=control.effective_state_json_max_bytes()

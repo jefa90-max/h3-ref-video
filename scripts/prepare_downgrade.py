@@ -240,6 +240,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if (state is None and (unsettled or request is not None or record.get("state_seeded"))
             or unsettled and not (state or {}).get("task")):
         raise ValueError("single-clip state.json is missing or incomplete; cannot verify paid task state")
+    clip_exists = False
     try:
         fd, st = control.open_safe_regular_file(out_dir, "clip.mp4")
     except FileNotFoundError:
@@ -248,11 +249,15 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
         raise ValueError(f"clip.mp4 is unreadable: {exc}") from exc
     else:
         os.close(fd)
+        clip_exists = True
         has_output = st.st_size > 0
     _check_record_billing(state or {}, "state.json", has_output=has_output)
     if state:
         task = state.get("task")
         cny = state.get("cny")
+        if clip_exists and ((state.get("terminal_failed") and (cny is not None or state.get("file")))
+                            or (not has_output and cny is not None)):
+            raise ValueError(_downgrade_message("segment_media", path=out_dir / "clip.mp4"))
         if (task is not None and (not isinstance(task, str) or not task.strip())
                 or state.get("submission_unknown") and not task
                 or task and not state.get("terminal_failed") and not state.get("h3")
@@ -293,17 +298,24 @@ def _check_downgrade_segment_tails(root: Path, records: dict | None, location: s
     ):
         raise ValueError(f"{location} is unreadable; inspect before downgrading")
     for idx, rec in records.items():
-        if rec.get("phase") != "tail" and not rec.get("terminal_failed"):
-            continue
         if not (rec.get("file") or rec.get("cny") is not None or rec.get("billing_complete") is False):
             continue
         if not idx.isascii() or not idx.isdecimal():
             raise ValueError(f"{location} has an invalid segment index {idx!r}; inspect before downgrading")
         number = int(idx) + 1
-        if rec.get("terminal_failed"):
-            if (rec.get("cny") is not None or rec.get("file")) and control.safe_child_exists(root / "clips", f"seg{number}.mp4"):
-                raise ValueError(_downgrade_message("segment_media", path=root / "clips" / f"seg{number}.mp4"))
-        elif film._segment_needs_tail(root, number - 1, rec):
+        clip = f"clips/seg{number}.mp4"
+        if rec.get("cny") is not None or rec.get("file"):
+            try:
+                fd, st = control.open_safe_regular_file(root, clip)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ValueError(_downgrade_message("segment_media", path=root / clip)) from exc
+            else:
+                os.close(fd)
+                if st.st_size == 0 or rec.get("terminal_failed"):
+                    raise ValueError(_downgrade_message("segment_media", path=root / clip))
+        if not rec.get("terminal_failed") and film._segment_needs_tail(root, number - 1, rec):
             raise ValueError(_downgrade_message("segment_media", path=root / "clips" / f"seg{number}-last.jpg"))
 
 
@@ -345,12 +357,14 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             previous = frame_edit.get("previous")
             frame_name = frame_edit.get("key")
             live = (live_frames or {}).get(frame_name, {}) if isinstance(frame_name, str) else {}
-            if isinstance(previous, dict) and film.has_prior_billing(previous):
+            if not isinstance(previous, dict):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
-            if (_has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")) and (
-                live.get("revision") != frame_edit.get("revision")
+            _check_record_billing(previous, f"{location}:previous")
+            if (_has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")
+                    or frames.task_pending(frame_edit)) and (
+                (frame_edit.get("revision") is None or live.get("revision") != frame_edit.get("revision"))
                 and live.get("cny") is not None
-                and (not isinstance(previous, dict) or previous.get("cny") != live["cny"])
+                and frames.finite_nonnegative_number(previous.get("cny")) != frames.finite_nonnegative_number(live["cny"])
             ):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     unknown_frames = [
@@ -439,9 +453,14 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             index = str(number - 1)
             live = (live_segments or {}).get(index, {})
             staged_record = ((staged or {}).get("segs") or {}).get(index, {})
+            clip_name = f"seg{number}.mp4"
+            try:
+                clip_exists = control.safe_child_exists(staged_path.parent / "clips", clip_name)
+            except OSError as exc:
+                raise ValueError(_downgrade_message("segment_media", path=staged_path.parent / "clips" / clip_name)) from exc
             if (_has_billing_or_output(previous) or _has_billing_or_output(live)) and (
-                _has_billing_or_output(staged_record) or segment_edit.get("generated")
-                or control.safe_child_exists(staged_path.parent / "clips", f"seg{number}.mp4")
+                _has_billing_or_output(staged_record) or segment_edit.get("generated") or clip_exists
+                or film._segment_task_unresolved(staged_record, job_dir=staged_path.parent, clip_path=f"clips/{clip_name}")
             ):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     if not demo:
@@ -463,6 +482,8 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
 
 
 def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
+    if os.name == "nt":
+        return control.acquire_windows_worker_lock(out_dir, create=True)
     try:
         handle = _acquire_posix_worker_lock(out_dir)
     except OSError as exc:
@@ -571,6 +592,20 @@ def _rollback_written(written_jobs, *, reacquire_locks: bool) -> list[str]:
     return list(reversed(unrolled))
 
 
+def _probe_downgrade_worker_lock(out_dir: Path) -> str:
+    if os.name != "nt":
+        return probe_worker_lock(str(out_dir))
+    try:
+        with control.acquire_windows_worker_lock(out_dir, create=False):
+            return "unlocked"
+    except FileNotFoundError:
+        return "unlocked"
+    except BlockingIOError:
+        return "held"
+    except OSError:
+        return "unreadable"
+
+
 def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, list[str], list[str]]:
     """Validate quiescence and convert paused/stopped records to interrupted.
 
@@ -608,6 +643,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
 
         candidates: list[tuple[Path, dict, Path | None, bytes | None, tuple[Path, dict, str | None] | None]] = []
         blockers: list[str] = []
+        lock_label = "Windows" if os.name == "nt" else "POSIX"
 
         for path in json_paths:
             record, bad = _safe_read_json_dict(path)
@@ -647,7 +683,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 )
                 continue
             had_posix_lock = False
-            if out_dir and os.name != "nt":
+            if out_dir and (os.name != "nt" or worker_locked is _DEFAULT_WORKER_LOCKED):
                 if out_state == "dir":
                     inputs_dir = out_dir / "inputs"
                     inputs_state = _probe_output_dir_state(inputs_dir)
@@ -657,19 +693,19 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                     try:
                         had_posix_lock = control.safe_child_exists(inputs_dir, "worker.lock")
                     except OSError:
-                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                        blockers.append(f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}")
                         continue
                 if worker_locked is not _DEFAULT_WORKER_LOCKED:
                     if worker_locked(str(out_dir)):
                         blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
                         continue
                 else:
-                    lock_state = probe_worker_lock(str(out_dir))
+                    lock_state = _probe_downgrade_worker_lock(out_dir)
                     if lock_state == "held":
-                        blockers.append(f"job {jid}: POSIX worker.lock is still held in {out_dir}")
+                        blockers.append(f"job {jid}: {lock_label} worker.lock is still held in {out_dir}")
                         continue
                     if lock_state == "unreadable":
-                        blockers.append(f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}")
+                        blockers.append(f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}")
                         continue
             if os.name != "nt" and pid and not pid_reused and _posix_group_alive(pid):
                 blockers.append(f"job {jid}: POSIX orphan worker process group pid={pid} is still alive")
@@ -684,7 +720,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 if out_state == "dir" and out_dir is not None:
                     try:
                         fingerprint, restore_req = _inspect_film(out_dir, record)
-                    except ValueError as exc:
+                    except (OSError, ValueError) as exc:
                         blockers.append(f"job {jid}: {exc}")
                         continue
                 else:
@@ -710,7 +746,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             elif record.get("kind") == "one" and not record.get("demo"):
                 try:
                     fingerprint = _inspect_one(out_dir if out_state == "dir" else None, record)
-                except ValueError as exc:
+                except (OSError, ValueError) as exc:
                     blockers.append(f"job {jid}: {exc}")
                     continue
 
@@ -722,11 +758,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
 
         # Historical records are scanned one at a time. Only conversion candidates
         # require locks held across the transaction.
-        use_posix_lock = (
-            not dry_run
-            and os.name != "nt"
-            and worker_locked is _DEFAULT_WORKER_LOCKED
-        )
+        use_worker_lock = not dry_run and worker_locked is _DEFAULT_WORKER_LOCKED
         sequential_locks = False
         expected_inputs = {}
         if not dry_run and candidates:
@@ -750,7 +782,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                         blockers.append(f"job {jid}: inputs directory is missing or unsafe in {out_dir}")
                     continue
                 dir_key = os.path.normcase(os.fspath(control._normalize_platform_root_alias(out_dir)))
-                if use_posix_lock:
+                if use_worker_lock:
                     previous = lock_targets.get(identity)
                     if previous is None or (restore_req is not None and not previous[2]):
                         lock_targets[identity] = (jid, Path(dir_key), restore_req is not None)
@@ -762,17 +794,17 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 return 0, [], blockers
 
             ordered_locks = sorted(lock_targets.values(), key=lambda item: item[1])
-            if ordered_locks:
+            if ordered_locks and os.name != "nt":
                 _raise_worker_lock_fd_limit(len(ordered_locks))
             candidate_locks = locks.enter_context(ExitStack())
             for jid, out_dir, restore_request in ordered_locks:
                 try:
                     handle = _acquire_downgrade_lock(out_dir, restore_request=restore_request)
                 except BlockingIOError:
-                    return 0, [], [f"job {jid}: POSIX worker.lock is still held in {out_dir}"]
+                    return 0, [], [f"job {jid}: {lock_label} worker.lock is still held in {out_dir}"]
                 except OSError as exc:
                     if exc.errno not in (errno.EMFILE, errno.ENFILE):
-                        return 0, [], [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+                        return 0, [], [f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}"]
                     candidate_locks.close()
                     sequential_locks = True
                     break
@@ -783,18 +815,18 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 # A hard descriptor limit can prevent holding the full batch.
                 # Verify all locks before any writes, then recheck each under its own lock.
                 for jid, out_dir, _ in ordered_locks:
-                    lock_state = probe_worker_lock(out_dir)
+                    lock_state = _probe_downgrade_worker_lock(out_dir)
                     if lock_state == "held":
-                        return 0, [], [f"job {jid}: POSIX worker.lock is still held in {out_dir}"]
+                        return 0, [], [f"job {jid}: {lock_label} worker.lock is still held in {out_dir}"]
                     if lock_state == "unreadable":
-                        return 0, [], [f"job {jid}: POSIX worker.lock is unreadable or unsafe in {out_dir}"]
+                        return 0, [], [f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}"]
 
             for candidate in candidates:
                 path, record, *_ = candidate
                 jid = str(record.get("id") or path.stem)
                 try:
                     _revalidate_candidate(candidate, expected_inputs.get(path))
-                except ValueError as exc:
+                except (OSError, ValueError) as exc:
                     return 0, [], [f"job {jid}: {exc}"]
 
         def rollback(written_jobs):

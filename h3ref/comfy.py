@@ -489,8 +489,8 @@ def submit_with_retry(
         if checker is None:
             return submit(g, base_url=base_url, api_key=api_key)
         return submit(g, base_url=base_url, api_key=api_key, should_pause=checker)
-    except control.JobPaused:
-        if record_submission:
+    except (control.JobPaused, config.MissingConfiguration, ValueError) as exc:
+        if record_submission and not isinstance(exc, json.JSONDecodeError):
             record_submission(False)
         raise
     except RuntimeError as exc:

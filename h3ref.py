@@ -212,7 +212,8 @@ def _cmd_one_locked(a, out: Path):
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
-              billing_complete=res.get("billing_complete", True) is True)
+              billing_complete=res.get("billing_complete", True) is True and res["cny"] is not None,
+              submission_unknown=False)
     save()
     if not drain_only and config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
         st["subtitles"] = check.subtitles(clip, should_pause=pause_check)

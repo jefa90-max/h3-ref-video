@@ -381,8 +381,15 @@ def save_frame_failure(request, pending, error, moderation_error):
     recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
     pending.update(error=error, task_failed=True, moderation_error=moderation_error, **recovered)
     write_json(out / "inputs" / "frame-edit.json", pending)
-    film.Job(out).put("frames", pending["key"], error=error, task=pending.get("task"),
-                      task_failed=True, moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
+    job = film.Job(out)
+    with job.lock:
+        entry = job.state["frames"].setdefault(pending["key"], {})
+        if entry.get("prior_billing_complete") is False:
+            entry["billing_complete"] = False
+        film.clear_prior_billing(entry)
+        entry.update(error=error, task=pending.get("task"), task_failed=True,
+                     moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
+        job.save(durable=True)
 
 
 def regenerate(request):
@@ -490,6 +497,9 @@ def regenerate(request):
     if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = pending["previous"]
+    if (not request.get("demo") and not previous.get("file") and pending.get("backup_ready")
+            and control.has_nonempty_regular_file(out, Path("inputs") / backup.name)):
+        previous = {**previous, "file": str(target)}
     billing = film.accumulate_billing(previous, {**pending, "downloaded": True})
     updated = {**previous, **billing, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
                "billed_task": pending.get("task"), "revision": pending["revision"],
@@ -508,7 +518,12 @@ def regenerate(request):
         write_json(out / "inputs" / "demo-frames.json", demo_payload)
     else:
         job = film.Job(out)
-        job.put("frames", pending["key"], **updated)
+        with job.lock:
+            # Keep metadata added since the edit was staged while dropping settled billing markers.
+            entry = {**job.state["frames"].get(pending["key"], {}), **updated}
+            film.clear_prior_billing(entry)
+            job.state["frames"][pending["key"]] = entry
+            job.save(durable=True)
     record(applied=True, **recovered)
     print(message("frame_done", request["lang"], frame=pending["key"]), flush=True)
 

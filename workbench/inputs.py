@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
-from h3ref import config, control, film
+from h3ref import config, control, film, frames
 from .i18n import InputError
 
 
@@ -497,19 +497,30 @@ def has_alternate_drain_work(job, video_providers, env):
             film.segment_local_tail_pending(out, seg["idx"], records.get(str(seg["idx"]))) for seg in planned
         ):
             return True
-        if not env.get("APIMART_API_KEY", "").strip():
-            return False
         planned_frame_keys = {
             f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
             for segment in planned
             for picture in film.refs(script, segment, job["frames"])
             if picture["kind"] == "frame"
         }
+        records = state.get("frames")
+        if isinstance(records, dict):
+            for key in planned_frame_keys:
+                cached = records.get(key)
+                if isinstance(cached, dict) and _local_batch_frame_ready(out, key, cached):
+                    return True
+        if not env.get("APIMART_API_KEY", "").strip():
+            return False
     tasks, _ = unsettled_tasks(job["output_dir"], "film")
     return any(
         task["kind"] == "frame" and task["state"] == "task_pending" and task["key_or_number"] in planned_frame_keys
         for task in tasks
     )
+
+
+def _local_batch_frame_ready(out, key, cached):
+    return (frames.task_pending(cached) and not cached.get("file") and out is not None
+            and film._published_frame(out / "frames" / f"{key}.png"))
 
 
 def preflight(job, env):
@@ -524,6 +535,7 @@ def preflight(job, env):
     drain_only = bool(job.get("drain_only"))
     required = []
     local_tail_ready = False
+    local_frame_ready = False
     from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = control.safe_output_child(out, "state.json") if out else None
@@ -536,7 +548,6 @@ def preflight(job, env):
         needs_rewrite = (not h3) and not drain_only
         needs_vision = not drain_only and config.SUBTITLE_CHECKS_ENABLED and (job.get("check", False) or any(ord(ch) > 0x2E80 for ch in h3))
     else:
-        from h3ref import frames
         from h3ref.i18n import use_lang
         raw_frames = state.get("frames")
         safe_frames = {k: v for k, v in raw_frames.items() if isinstance(v, dict)} if isinstance(raw_frames, dict) else {}
@@ -572,9 +583,9 @@ def preflight(job, env):
                             fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
                             fcached = safe_frames.get(fkey) or {}
                             if drain_only:
-                                needs_frames |= frames.task_pending(fcached) and not (
-                                    not fcached.get("file") and out and film._published_frame(out / "frames" / f"{fkey}.png")
-                                )
+                                local_ready = _local_batch_frame_ready(out, fkey, fcached)
+                                local_frame_ready |= local_ready
+                                needs_frames |= frames.task_pending(fcached) and not local_ready
                             else:
                                 needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
                 if not drain_only and operation != "frame" and job.get("optimize_storyboard", True):
@@ -655,7 +666,7 @@ def preflight(job, env):
     if needs_vision and not (env.get("VISION_API_KEY", "").strip() or env.get("APIMART_API_KEY", "").strip()):
         required.append("VISION_API_KEY / APIMART_API_KEY")
     frames_ready = needs_frames and bool(env.get("APIMART_API_KEY", "").strip())
-    if required and not (drain_only and (video_ready or frames_ready or local_tail_ready)):
+    if required and not (drain_only and (video_ready or frames_ready or local_tail_ready or local_frame_ready)):
         raise InputError("keys", names=", ".join(dict.fromkeys(required)))
     if operation == "pipeline" and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         raise InputError("ffmpeg")
