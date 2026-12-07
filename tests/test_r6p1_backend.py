@@ -104,7 +104,7 @@ class BackendRunSixPassOne(unittest.TestCase):
     def test_r6p1_expired_zero_duration_clip_does_not_replace_tail(self):
         self.clip.write_bytes(b"clip")
         self.tail.write_bytes(b"existing tail")
-        self.job.put("segs", "0", task="paid", provider="runninghub")
+        self.job.put("segs", "0", task="paid", media_task="paid", provider="runninghub")
         with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "duration", return_value=0
         ), mock.patch.object(media, "last_frame") as extract:

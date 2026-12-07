@@ -1828,7 +1828,9 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "0\\.0s"):
                     cli_entry.cmd_one(args_zero)
             self.assertFalse((one_zero / "clip.mp4").exists())
-            self.assertNotIn("cny", json.loads((one_zero / "state.json").read_text(encoding="utf-8")))
+            zero_state = json.loads((one_zero / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual((zero_state["cny"], zero_state["billed_task"], zero_state["run_s"]), (0.0, "pid-zero", 3.0))
+            self.assertIsNone(zero_state["file"])
 
             # 7. p1/adversarial-native#1 & p2/red-team#5: _is_terminal_cli_crash_line ignores non-traceback Rich boxes
             #    and caught standard tracebacks, triggering only on Rich traceback panels

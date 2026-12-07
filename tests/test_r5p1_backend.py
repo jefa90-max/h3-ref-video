@@ -377,7 +377,7 @@ class BackendPassOne(unittest.TestCase):
     def test_r5p2_resumed_poll_phase_does_not_adopt_old_clip(self):
         (self.out / "clips/seg1.mp4").write_bytes(b"old clip")
         job = film.Job(self.out)
-        job.put("segs", "0", task="paid", phase="poll", provider="runninghub")
+        job.put("segs", "0", task="paid", media_task="paid", phase="poll", provider="runninghub")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame"
         ) as extract, self.assertRaisesRegex(RuntimeError, "expired"):

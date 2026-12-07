@@ -10359,7 +10359,7 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
             observed = {"locked_during_scan": False}
             orig_unsettled = jobs_mod.unsettled_tasks
 
-            def spy_unsettled(out_dir, kind):
+            def spy_unsettled(out_dir, kind, **options):
                 fd = control.open_safe_posix_worker_lock(out_dir, create=False)
                 try:
                     try:
@@ -10370,7 +10370,7 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
                         fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
-                return orig_unsettled(out_dir, kind)
+                return orig_unsettled(out_dir, kind, **options)
 
             with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=spy_unsettled):
                 res = runner.delete("dellock1")

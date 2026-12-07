@@ -85,7 +85,7 @@ class StateSave(unittest.TestCase):
     def test_legacy_non_utf8_state_is_rejected_without_rewriting_it(self):
         previous = json.dumps({"frames": {"s1-1": {"prompt": "小林走进厨房"}}, "segs": {}}, ensure_ascii=False).encode("cp936")
         self.job.file.write_bytes(previous)
-        with legacy_windows_text_encoding(), self.assertRaises(UnicodeDecodeError):
+        with legacy_windows_text_encoding(), self.assertRaisesRegex(OSError, "Unreadable state"):
             film.Job(self.job.dir)
         self.assertEqual(self.job.file.read_bytes(), previous)
 
@@ -103,13 +103,14 @@ class StateSave(unittest.TestCase):
                         raise self.denied(code)
                     return replace(source, target)
 
-                with patch.object(Path, "replace", busy_then_release), patch.object(film.time, "sleep"):
+                with patch.object(film.control, "_supports_posix_dir_fd_ops", return_value=False), \
+                     patch.object(Path, "replace", busy_then_release), patch.object(film.time, "sleep"):
                     self.job.put("segs", "0", task=f"accepted-task-{code}")
                 saved = json.loads(self.job.file.read_text())
                 self.assertEqual(saved["segs"]["0"]["task"], f"accepted-task-{code}")
                 self.assertFalse(self.temporary.exists())
 
-    def test_persistent_conflict_keeps_both_snapshots_and_raises_original_error(self):
+    def test_persistent_conflict_keeps_published_and_in_memory_state(self):
         denied = self.denied(5)
         attempts, waits = [], []
 
@@ -118,7 +119,10 @@ class StateSave(unittest.TestCase):
             self.assertLessEqual(len(attempts), 50, "state publication retries indefinitely")
             raise denied
 
-        with patch.object(Path, "replace", always_busy), patch.object(film.time, "sleep", waits.append):
+        atomic_replace = film.config.atomic_replace
+        with patch.object(film.control, "_supports_posix_dir_fd_ops", return_value=False), \
+             patch.object(film.config, "atomic_replace", side_effect=lambda src, dst: atomic_replace(src, dst, sleep=waits.append)), \
+             patch.object(Path, "replace", always_busy), patch.object(film.time, "sleep", waits.append):
             with self.assertRaises(PermissionError) as raised:
                 self.job.put("segs", "0", task="accepted-task")
         self.assertIs(raised.exception, denied)
@@ -126,18 +130,21 @@ class StateSave(unittest.TestCase):
         self.assertGreater(sum(waits), 0)
         self.assertLessEqual(sum(waits), 5)
         self.assertEqual(self.job.file.read_bytes(), self.previous)
-        self.assertEqual(json.loads(self.temporary.read_text())["segs"]["0"]["task"], "accepted-task")
+        self.assertEqual(self.job.state["segs"]["0"]["task"], "accepted-task")
+        self.assertEqual(list(self.job.dir.glob(".*.tmp")), [])
 
     def test_unrelated_errors_fail_immediately_without_losing_pending_task(self):
         for error in (PermissionError(errno.EACCES, "POSIX permission denied"), self.denied(87),
                       OSError(errno.ENOSPC, "disk full")):
             with self.subTest(error=error), patch.object(Path, "replace", side_effect=error), \
+                    patch.object(film.control, "_supports_posix_dir_fd_ops", return_value=False), \
                     patch.object(film.time, "sleep", side_effect=AssertionError("retried unrelated error")):
                 with self.assertRaises(type(error)) as raised:
                     self.job.put("segs", "0", task="accepted-task")
                 self.assertIs(raised.exception, error)
                 self.assertEqual(self.job.file.read_bytes(), self.previous)
-                self.assertEqual(json.loads(self.temporary.read_text())["segs"]["0"]["task"], "accepted-task")
+                self.assertEqual(self.job.state["segs"]["0"]["task"], "accepted-task")
+                self.assertEqual(list(self.job.dir.glob(".*.tmp")), [])
 
     def test_concurrent_segments_keep_all_task_ids_when_publication_is_retried(self):
         replace = Path.replace
@@ -154,6 +161,7 @@ class StateSave(unittest.TestCase):
             self.job.put("segs", str(index), task=f"accepted-task-{index}")
 
         with patch.object(Path, "replace", intermittent_reader), patch.object(film.time, "sleep"), \
+                patch.object(film.control, "_supports_posix_dir_fd_ops", return_value=False), \
                 ThreadPoolExecutor(4) as workers:
             list(workers.map(save_segment, range(20)))
         records = json.loads(self.job.file.read_text())["segs"]
@@ -183,6 +191,7 @@ class StateSave(unittest.TestCase):
 
         with patch.object(film.rh, "submit_with_retry", return_value="accepted-task"), \
                 patch.object(film.rh, "graph", return_value={}), \
+                patch.object(film.control, "_supports_posix_dir_fd_ops", return_value=False), \
                 patch.object(Path, "replace", busy_after_acceptance), patch.object(film.time, "sleep"), \
                 patch.object(film.rh, "poll", interrupted_poll):
             with self.assertRaisesRegex(RuntimeError, "poll interrupted"):
@@ -198,8 +207,10 @@ class StateSave(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires Windows file sharing semantics")
     def test_windows_read_handle_is_released_before_atomic_replace_retry(self):
+        atomic_replace = film.config.atomic_replace
         with self.job.file.open("rb") as reader:
-            with patch.object(film.time, "sleep", side_effect=lambda delay: reader.close()):
+            with patch.object(film.config, "atomic_replace",
+                              side_effect=lambda src, dst: atomic_replace(src, dst, sleep=lambda _: reader.close())):
                 self.job.put("segs", "0", task="accepted-task")
                 self.assertTrue(reader.closed, "the open handle did not trigger a replacement conflict")
         self.assertEqual(json.loads(self.job.file.read_text())["segs"]["0"]["task"], "accepted-task")

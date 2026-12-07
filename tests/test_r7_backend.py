@@ -79,7 +79,7 @@ class RunSevenBackendTests(unittest.TestCase):
 
     def test_01_one_poll_phase_cannot_adopt_unattributed_clip(self):
         (self.out / "clip.mp4").write_bytes(b"previous")
-        jobs.write_json(self.job.file, {"phase": "poll", "task": "accepted"})
+        jobs.write_json(self.job.file, {"phase": "poll", "task": "accepted", "media_task": "accepted"})
         with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
              mock.patch.object(media, "duration", return_value=8), self.assertRaises(RuntimeError):
             self.one_cli()._cmd_one_locked(SimpleNamespace(image=[], check=False), self.out)
@@ -148,12 +148,12 @@ class RunSevenBackendTests(unittest.TestCase):
         save = self.job.save
         failed = False
 
-        def fail_marker_save():
+        def fail_marker_save(**kwargs):
             nonlocal failed
             if not failed and self.job.state["frames"]["s1-1"].get("submission_unknown"):
                 failed = True
                 raise OSError("state disk full")
-            save()
+            save(**kwargs)
 
         def draw(*_args, record, **_kwargs):
             record(submission_unknown=True)
@@ -162,6 +162,7 @@ class RunSevenBackendTests(unittest.TestCase):
              mock.patch.object(self.job, "save", side_effect=fail_marker_save):
             self.assertEqual(film.stage_frames(self.job, self.script, planned, pictures, optimize_storyboard=False), ["s1-1"])
         saved = film.Job(self.out).state["frames"]["s1-1"]
+        self.assertTrue(failed)
         self.assertFalse(saved.get("submission_unknown"))
         self.assertEqual(saved["cny"], 1)
 
@@ -189,12 +190,14 @@ class RunSevenBackendTests(unittest.TestCase):
         record_bytes = json.dumps({"0": {"file": str(self.clip), "cny": 1}},
                                   sort_keys=True, separators=(",", ":")).encode("ascii")
         token = hashlib.sha256(record_bytes).hexdigest()
+        expected_after = film.invalidated_segment_records(self.job.state["segs"], "shot", [1], job_dir=self.out)
+        after = film._redo_state_token({"segs": expected_after}, ["0"])
         move = control.move_regular_file
 
         def check_marker(source, destination):
             marker = destination.parent / ".pending"
             self.assertTrue(marker.is_file())
-            self.assertEqual(json.loads(marker.read_text()), {"v": 2, "keys": ["0"], "before": token})
+            self.assertEqual(json.loads(marker.read_text()), {"v": 2, "keys": ["0"], "before": token, "after": after})
             move(source, destination)
 
         with film.hold_posix_worker_lock(self.out), mock.patch.object(control, "move_regular_file", side_effect=check_marker):

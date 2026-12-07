@@ -75,7 +75,8 @@ class RunSevenPassOneBackendTests(unittest.TestCase):
                     [sys.executable, "-c", "from h3ref import config; "
                      "assert config.RH_CONCURRENCY == 3; "
                      "assert config.video_settings(config.drain_video_env())['runninghub_concurrency'] == 3"],
-                    env={**os.environ, "H3_DRAIN_ONLY": "1", "RUNNINGHUB_CONCURRENCY": invalid},
+                    env={**os.environ, "H3_SKIP_DOTENV": "1", "H3_DRAIN_ONLY": "1", "RUNNINGHUB_CONCURRENCY": invalid},
+                    cwd=Path(__file__).parents[1],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -221,7 +222,8 @@ def crash_after_move(source, target):
 with film.hold_posix_worker_lock(out), mock.patch.object(control, "move_regular_file", side_effect=crash_after_move):
     film.invalidate_segments(film.Job(out), "shot", [1])
 """
-        crashed = subprocess.run([sys.executable, "-c", interrupted_redo, str(self.out)])
+        crashed = subprocess.run([sys.executable, "-c", interrupted_redo, str(self.out)],
+                                 env={**os.environ, "H3_SKIP_DOTENV": "1"}, cwd=Path(__file__).parents[1])
         self.assertEqual(crashed.returncode, 17)
         self.job.put("frames", "s1-1", prompt="new frame")
         with film.hold_posix_worker_lock(self.out):
@@ -451,7 +453,7 @@ with film.hold_posix_worker_lock(out), mock.patch.object(control, "move_regular_
     def test_b15_resume_cannot_restart_when_staged_png_prevents_discard(self):
         runner = self.runner()
         self.job.put("frames", "s1-1", task="active")
-        jobs.write_json(self.frame_edit, {"key": "s1-2", "revision": "edit", "task_failed": True})
+        jobs.write_json(self.frame_edit, {"key": "s1-2", "revision": "edit", "submission_unlocked": True})
         (self.out / "inputs/frame-edit.png").write_bytes(b"staged frame")
         snapshot = {"storyboard": [{"key": "s1-1", "task_pending": True}], "segments": [], "review": {}}
         with mock.patch.object(runner, "snapshot", return_value=snapshot), \
