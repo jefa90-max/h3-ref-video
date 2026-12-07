@@ -41,11 +41,12 @@ class BackendRunSixPassOne(unittest.TestCase):
                         {"revision": "edit", "number": 1, "previous": {}, **pending})
         return staged
 
-    def test_r6p1_failed_redo_unlink_preserves_paid_state(self):
+    def test_r6p1_failed_redo_move_preserves_paid_state(self):
         self.clip.write_bytes(b"clip")
         self.job.put("segs", "0", file=str(self.clip), task="paid", cny=1.25)
         saved = self.job.file.read_bytes()
-        with mock.patch.object(control, "safe_unlink_child", side_effect=PermissionError(errno.EACCES, "denied")):
+        with mock.patch.object(control, "move_regular_file",
+                               side_effect=PermissionError(errno.EACCES, "denied")):
             with self.assertRaises(PermissionError):
                 film.invalidate_segments(self.job, "shot", [1])
         self.assertEqual(self.job.file.read_bytes(), saved)

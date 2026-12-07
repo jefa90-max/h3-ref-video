@@ -598,7 +598,7 @@ class CompositionV3AndRetriesTest(unittest.TestCase):
             }, ensure_ascii=False), encoding="utf-8")
             calls = {"n": 0}
 
-            def fail_second_draw(text, refs, aspect, output, record, task=None):
+            def fail_second_draw(text, refs, aspect, output, record, task=None, *, settle=None):
                 calls["n"] += 1
                 if calls["n"] == 2:
                     raise RuntimeError("transient draw outage")

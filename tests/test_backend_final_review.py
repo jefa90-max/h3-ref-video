@@ -642,7 +642,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
             if staged:
                 self.write_json("state.json", {})
                 revision = "a" * 32
-                self.write_json("inputs/segment-edit.json", {"number": 1, "revision": revision})
+                self.write_json("inputs/segment-edit.json", {"number": 1, "revision": revision, "previous": {}})
                 state = self.write_json(f"inputs/segment-{revision}/state.json", {"segs": segments_state})
             else:
                 state = self.write_json("state.json", {"segs": segments_state})

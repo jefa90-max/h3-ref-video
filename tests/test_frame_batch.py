@@ -61,7 +61,7 @@ class FrameBatch(unittest.TestCase):
                 segments = film.plan(script["shots"])
                 pictures = {segment["idx"]: film.refs(script, segment, "shot") for segment in segments}
                 attempts = []
-                def draw(prompt, references, aspect, output, record, task=None):
+                def draw(prompt, references, aspect, output, record, task=None, *, settle=None):
                     index = int(output.stem.split("-")[1]) - 1
                     attempts.append(index)
                     record(task=f"task-{index}")

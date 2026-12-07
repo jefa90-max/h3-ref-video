@@ -16934,7 +16934,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
         (out / "state.json").write_text(json.dumps({
             "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
         }), encoding="utf-8")
-        self._stage_segment(out, 1, {"cny": 0.5}, generated=True)
+        self._stage_segment(out, 1, {"cny": 0.5}, generated=True, previous={})
         pending_path = out / "inputs" / "segment-edit.json"
         before = pending_path.read_bytes()
 
