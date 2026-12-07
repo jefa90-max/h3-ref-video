@@ -285,6 +285,11 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if state:
         task = state.get("task")
         cny = state.get("cny")
+        if task and not has_output and (
+            any(state.get(field) is not None for field in ("cny", "coins", "run_s"))
+            or state.get("billing_complete") is False
+        ):
+            raise ValueError(_downgrade_message("downgrade_incomplete_billing", location="state.json"))
         if clip_exists and ((state.get("terminal_failed") and (cny is not None or state.get("file")))
                             or (not has_output and cny is not None)):
             raise ValueError(_downgrade_message("segment_media", path=out_dir / "clip.mp4"))
@@ -389,6 +394,10 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             raise ValueError(f"inputs/frame-edit.json references an unsafe or unreadable PNG: {exc}") from exc
         if not demo:
             location = "inputs/frame-edit.json"
+            if (not frame_edit.get("downloaded") and not (frame_edit.get("task_failed") or frame_edit.get("moderation_error"))
+                    and (frame_edit.get("cny") is not None or frame_edit.get("billing_complete", True) is not True
+                         or film.has_prior_billing(frame_edit))):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
             _check_record_billing(frame_edit, location, has_output=frame_has_output is True)
             previous = frame_edit.get("previous")
             frame_name = frame_edit.get("key")

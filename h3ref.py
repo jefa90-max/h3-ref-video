@@ -53,13 +53,9 @@ def _cmd_one_locked(a, out: Path):
 
     def save(*, durable=False):
         payload = json.dumps(st, ensure_ascii=False, indent=1)
+        control.atomic_write_text_safe(state_file, payload)
         if durable:
-            control.atomic_write_text_safe(state_file, payload)
             control.fsync_directory(out)
-        else:
-            tmp = state_file.with_suffix(".tmp")
-            tmp.write_text(payload, encoding="utf-8")
-            config.atomic_replace(tmp, state_file)
     clip = out / "clip.mp4"
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
@@ -117,7 +113,7 @@ def _cmd_one_locked(a, out: Path):
         g = backend.graph(st["h3"], names, a.seconds, a.aspect, st["seed"])
         persisted_unknown = False
         prior_st = dict(st)
-        stashed = film._stash_billing(prior_st, segment=True)
+        stashed = {"file": None, **film._stash_billing(prior_st, segment=True)}
         if (not prior_st.get("file") and prior_st.get("cny") is None
                 and control.require_nonempty_regular_file(out, clip.name)):
             stashed = film._stash_billing({**prior_st, "file": str(clip), "billing_complete": False}, segment=True)
@@ -160,6 +156,7 @@ def _cmd_one_locked(a, out: Path):
                 )
                 if not task:
                     raise RuntimeError("Empty task ID for clip.mp4")
+        before_accept = dict(st)
         st.update(stashed, task=task, media_task=task)
         st["provider"] = provider_name
         if provider_name == "comfyui" and endpoint_url:
@@ -169,7 +166,16 @@ def _cmd_one_locked(a, out: Path):
                 st["comfyui_key_fp"] = key_fp
         st["phase"] = "poll"
         st["submission_unknown"] = False
-        save(durable=True)
+        try:
+            save(durable=True)
+        except BaseException:
+            st.clear()
+            st.update(before_accept)
+            try:
+                print(f"Accepted task {task} for clip.mp4; state save failed", file=sys.stderr)
+            except OSError:
+                pass
+            raise
         if backup is not None:
             try:
                 film._mark_submit_backup_committed(backup)
@@ -265,23 +271,36 @@ def _cmd_one_locked(a, out: Path):
         if dur <= 0:
             billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
             film.clear_prior_billing(st)
-            st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
+            st.update(file=None, terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
             save(durable=True)
             raise RuntimeError(message("one_terminal_failed", path=state_file))
         incoming["billing_complete"] = False
         st.pop("error", None)
     else:
-        st["phase"] = "download"
-        save()
         if frames.finite_nonnegative_number(incoming["cny"]) is None:
             incoming["billing_complete"] = False
+        had_prior = film.has_prior_billing(st)
+        billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
+        film.clear_prior_billing(st)
+        has_clip = control.has_nonempty_regular_file(out, clip.name)
+        if prior_phase in (None, "download") and not had_prior and st.get("file") == str(clip) and has_clip:
+            st["media_task"] = st["task"]
+        if prior_phase == "poll" or had_prior or not film.video_download_recorded(st) or not has_clip:
+            st["file"] = None
+        st.update(phase="download", **billing)
+        save(durable=True)
         if provider_name == "comfyui":
             comfy.download(res["url"], clip)
         else:
             http.download(res["url"], clip)
+        if st.get("media_task") != st["task"]:
+            st["media_task"] = st["task"]
+            save(durable=True)
         dur = media.duration(clip)
     if dur <= 0:
-        clip.unlink(missing_ok=True)
+        control.safe_unlink_child(out, clip.name)
+        st["file"] = None
+        save(durable=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
     film.clear_prior_billing(st)

@@ -1514,16 +1514,11 @@ def load_worker_request(request_path: Path | str, *, env: dict[str, str] | None 
         raw = dict(raw)
         raw["operation"] = env_op
 
-    if str(env_map.get("H3_DRAIN_ONLY") or "").strip() == "1":
-        if raw.get("drain_only") is not True:
-            raise ValueError("Worker request.json drain_only does not match H3_DRAIN_ONLY")
-        raw = dict(raw)
-        raw["drain_only"] = True
-
-    if str(env_map.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") or "").strip() == "1":
-        if raw.get("drain_no_assemble") is not True:
-            raise ValueError("Worker request.json drain_no_assemble does not match H3_WORKBENCH_DRAIN_NO_ASSEMBLE")
-        raw = dict(raw)
-        raw["drain_no_assemble"] = True
+    for name, field in (("H3_DRAIN_ONLY", "drain_only"),
+                        ("H3_WORKBENCH_DRAIN_NO_ASSEMBLE", "drain_no_assemble")):
+        value = str(env_map.get(name) or "").strip()
+        if (value == "1" and raw.get(field) is not True
+                or value == "0" and field in raw and raw[field] is not False):
+            raise ValueError(f"Worker request.json {field} does not match {name}")
 
     return raw

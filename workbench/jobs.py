@@ -1062,17 +1062,16 @@ def _frame_edit_has_billing(pending) -> bool:
 def _require_discardable_frame_edit(out, pending, error_code):
     if not _valid_frame_key(pending.get("key")):
         raise InputError(error_code)
+    try:
+        staged = _pending_frame_has_output(out, pending.get("revision"))
+    except (ValueError, OSError) as exc:
+        raise InputError(error_code) from exc
     if pending.get("task_failed") or pending.get("moderation_error"):
         if (_frame_edit_has_billing(pending) and not pending.get("task")
                 and not control.valid_revision(pending.get("revision"))):
             raise InputError(error_code)
-    else:
-        try:
-            staged = _pending_frame_has_output(out, pending.get("revision"))
-        except (ValueError, OSError) as exc:
-            raise InputError(error_code) from exc
-        if staged or _frame_edit_has_billing(pending):
-            raise InputError(error_code)
+    elif staged or _frame_edit_has_billing(pending):
+        raise InputError(error_code)
 
 
 def _pending_edits_billing_complete(out, state) -> bool:
@@ -1088,6 +1087,8 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     complete = not bad
     frame_cny = 0.0
     if frame_edit and not frame_edit.get("applied"):
+        frame_edit = dict(frame_edit)
+        film.collapse_prior_billing(frame_edit, distinct=True)
         revision = frame_edit.get("revision")
         try:
             has_output = _pending_frame_has_output(out, revision)
@@ -1135,6 +1136,9 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     except InputError:
         return False, frame_cny, 0.0, 0.0
     target = str(number - 1)
+    staged_records = {identifier: dict(rec) for identifier, rec in staged_records.items()}
+    for rec in staged_records.values():
+        film.collapse_prior_billing(rec, segment=True)
     pending = staged_records.get(target, {})
     edit_has_output = bool(segments._staged_publication_pending(edit, pending) or clip_present)
     if edit_has_output and target not in staged_records:
@@ -1340,13 +1344,13 @@ def _has_safe_one_clip(out: Path) -> bool:
     return seg_mod.has_local_clip(out, "clip.mp4")
 
 
-def unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool]:
+def unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tuple[list[dict], bool]:
     """Authoritative unsettled-task scan across root state, frames, segments, frame-edit, and staged segment-edit."""
-    blocking, unreadable, billing_unreadable = _scan_unsettled_tasks(job_dir, kind)
+    blocking, unreadable, billing_unreadable = _scan_unsettled_tasks(job_dir, kind, demo=demo)
     return blocking, unreadable or billing_unreadable
 
 
-def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], bool, bool]:
+def _scan_unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tuple[list[dict], bool, bool]:
     from h3ref import frames
     from . import segments
     from .storyboard import frame_edit_task_pending
@@ -1447,7 +1451,12 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
         unreadable = True
     elif frame_edit and not frame_edit.get("applied"):
         billing_unreadable |= bad_billing(frame_edit)
-        fkey = str(frame_edit.get("key") or "")
+        fkey = str(frame_edit.get("key") or "?")
+        try:
+            staged_frame = _pending_frame_has_output(out, frame_edit.get("revision"))
+        except (OSError, ValueError):
+            unreadable = True
+            staged_frame = False
         if frame_edit.get("downloaded"):
             blocking.append({
                 "kind": "frame_edit", "key_or_number": fkey,
@@ -1466,6 +1475,12 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
                 "kind": "frame_edit", "key_or_number": fkey,
                 "provider": "apimart", "state": "task_pending",
                 "task_id": str(frame_edit["task"]), "file": "inputs/frame-edit.json",
+            })
+        elif staged_frame and not (frame_edit.get("task_failed") or frame_edit.get("moderation_error")):
+            blocking.append({
+                "kind": "frame_edit", "key_or_number": fkey,
+                "provider": "apimart", "state": "downloaded",
+                "task_id": None, "file": "inputs/frame-edit.json",
             })
 
     se_path = control.safe_inputs_child(out, "segment-edit.json")
@@ -1520,7 +1535,9 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str) -> tuple[list[dict], b
                     "provider": staged_rec.get("provider") or "runninghub",
                     "state": "task_pending", "task_id": str(staged_rec["task"]), "file": staged_rel,
                 })
-            elif segments._staged_clip_uncommitted(staged_rec):
+            elif segments._staged_clip_uncommitted(
+                staged_rec, staged_dir=staged_path.parent, number=number, demo=demo,
+            ):
                 blocking.append({
                     "kind": "segment_edit", "key_or_number": number,
                     "provider": staged_rec.get("provider") or "runninghub",
@@ -1591,19 +1608,36 @@ def _unsubmitted_frame_edit(edit):
 def _frame_edit_safe_to_route_away(edit, bad, *, out_dir=None):
     from .storyboard import frame_edit_task_pending
 
-    if out_dir is not None and edit and not edit.get("applied"):
+    if bad:
+        return False
+    if not edit or edit.get("applied"):
+        return True
+    staged = None
+    if out_dir is not None:
         try:
-            if _pending_frame_has_output(out_dir, edit.get("revision")):
-                return False
+            staged = _pending_frame_has_output(out_dir, edit.get("revision"))
         except (ValueError, OSError):
             return False
-    return not bad and (
-        not edit or edit.get("applied") or (
-            not edit.get("downloaded")
-            and not (edit.get("submission_unknown") and not edit.get("task"))
-            and not frame_edit_task_pending(edit)
+    if edit.get("task_failed") or edit.get("moderation_error"):
+        return _valid_frame_key(edit.get("key")) and (
+            not _frame_edit_has_billing(edit) or bool(edit.get("task")) or control.valid_revision(edit.get("revision"))
         )
+    return not (
+        staged or edit.get("downloaded") or _frame_edit_has_billing(edit)
+        or (edit.get("submission_unknown") and not edit.get("task"))
+        or frame_edit_task_pending(edit)
     )
+
+
+def _save_discarded_frame_error(out, edit, error):
+    job = film.Job(out)
+    with job.lock:
+        live = job.state["frames"].get(edit["key"]) or {}
+        if (frames.task_pending(live) or (live.get("submission_unknown") and not live.get("task"))
+                or (live.get("file") and not live.get("error") and not live.get("moderation_error"))):
+            return
+        job.put("frames", edit["key"], durable=True, prompt=edit.get("prompt", ""), error=error,
+                task=None, task_failed=False, moderation_error=None)
 
 
 def _retrievable_frame_edit(edit):
@@ -2626,7 +2660,9 @@ class Jobs:
         from .storyboard import frame_edit_task_pending
         seg_request = saved or {"output_dir": record["output_dir"]}
         has_locked_seg_edit = seg_mod.pending_edit_locked(seg_request, context)
-        has_locked_frame_edit = not _frame_edit_safe_to_route_away(active_frame, False)
+        has_locked_frame_edit = not _frame_edit_safe_to_route_away(
+            active_frame, False, out_dir=Path(record["output_dir"]) if record.get("output_dir") else None,
+        )
         if blocking_target is None and has_locked_seg_edit and not result.get("state_unreadable"):
             blocking_target = {"kind": "segment", "key_or_number": context["pending"]["number"]}
         if blocking_target is None and has_locked_frame_edit and active_frame.get("key") and not result.get("state_unreadable"):
@@ -2644,7 +2680,7 @@ class Jobs:
             return "retrieve_only", blocking_target
         if op == "segment" and seg_mod.edit_retrievable(seg_request, context) and can_retrieve and record["status"] in SETTLED_STATUSES:
             return "retrieve_only", blocking_target
-        if result.get("can_resume_frames") and result.get("can_resume_video") is not False:
+        if not has_locked_frame_edit and result.get("can_resume_frames") and result.get("can_resume_video") is not False:
             if has_inflight_frame and (
                 (has_locked_seg_edit and has_inflight_seg and not result.get("can_resume_pipeline"))
                 or (not has_unsubmitted_frame and not has_unknown_frame)
@@ -2671,7 +2707,13 @@ class Jobs:
                 or (record["status"] == "succeeded" and not result.get("can_resume_pipeline"))
             ):
                 return "retrieve_only", blocking_target
-        if (result.get("can_resume_pipeline") or (record["status"] in RESUMABLE_STATUSES and not result.get("can_continue") and not (result.get("can_assemble") and result.get("pending_assembly")))) and result.get("can_resume_video") is not False:
+        if (
+            not has_locked_frame_edit and result.get("can_resume_video") is not False
+            and (result.get("can_resume_pipeline") or (
+                record["status"] in RESUMABLE_STATUSES and not result.get("can_continue")
+                and not (result.get("can_assemble") and result.get("pending_assembly"))
+            ))
+        ):
             if op == "frame" and active_frame and not active_frame.get("applied"):
                 return "resume_frames", blocking_target
             return "resume_pipeline", blocking_target
@@ -2768,7 +2810,7 @@ class Jobs:
         result.update(log_alert_seq=seq, log_alert_counts={"warn": warn, "error": error})
         billing_unreadable = False
         if out_is_dir:
-            blocking_items, state_unreadable, billing_unreadable = _scan_unsettled_tasks(out, record["kind"])
+            blocking_items, state_unreadable, billing_unreadable = _scan_unsettled_tasks(out, record["kind"], demo=record.get("demo"))
             json_corrupt = bool(state_unreadable or context.get("state_unreadable") or progress_bad)
             has_unsettled = bool(blocking_items)
             legacy_untracked = (
@@ -3205,7 +3247,7 @@ class Jobs:
                     result["can_resume_video"] = False
                 result["can_continue"] = False
                 result["review_needed"] = False
-            if not _frame_edit_safe_to_route_away(active_frame, False):
+            if not _frame_edit_safe_to_route_away(active_frame, False, out_dir=out):
                 operation = saved.get("operation")
                 if not (operation == "frame" and _retrievable_frame_edit(active_frame)):
                     result.update(can_resume_video=False, can_resume_frames=False, can_resume_pipeline=False)
@@ -3387,7 +3429,7 @@ class Jobs:
                 billing_complete = edit_complete and _film_billing_complete(out, raw_fr or {}, raw_sg or {})
                 cost_cny, sum_ovf = _finalize_finite_sum(fr + vid + edit_frames + edit_video, 4)
                 cost_bad = cost_bad or sum_ovf
-            blocking_items, state_unreadable = unsettled_tasks(out, record["kind"])
+            blocking_items, state_unreadable = unsettled_tasks(out, record["kind"], demo=record.get("demo"))
             state_unreadable = bool(state_unreadable or cost_bad)
             has_unsettled = bool(blocking_items)
             legacy_untracked = (
@@ -3806,7 +3848,10 @@ class Jobs:
                 return current_env
             if attempt == 1:
                 raise InputError("busy")
-            preflight(probe_request, live_env)
+            try:
+                preflight(probe_request, live_env)
+            except OSError as exc:
+                raise InputError("resume") from exc
             current_env = live_env
         return current_env
 
@@ -3818,7 +3863,10 @@ class Jobs:
         if _video_env_signature(live_env) != _video_env_signature(env):
             raise InputError("busy")
         if live_env != env:
-            preflight(probe_request, live_env)
+            try:
+                preflight(probe_request, live_env)
+            except OSError as exc:
+                raise InputError("resume") from exc
         return live_env
 
     def create(self, payload, env, lang):
@@ -3980,7 +4028,7 @@ class Jobs:
                 for seg_num in sorted(affected):
                     pending_seg, staged_seg = segments.attempt_record(request, seg_context, seg_num)
                     seg_rec = seg_context["records"].get(str(seg_num - 1), {})
-                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg):
+                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg, demo=request.get("demo")):
                         raise InputError("segment_locked", number=seg_num)
                 prompt = text(frames.without_anchor_reference(text(prompt, "prompt")), "prompt")
                 moderation_prompt = (pending_for_key.get("prompt") if pending_for_key.get("moderation_error")
@@ -4051,11 +4099,9 @@ class Jobs:
                                 and not prev_other.get("error") and not prev_other.get("moderation_error")
                             )
                             if not has_valid_other:
-                                from h3ref import film
-                                film.Job(out).put(
-                                    "frames", active_pending["key"], prompt=active_pending.get("prompt", ""),
-                                    error=active_pending.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
-                                    task=None, task_failed=False, moderation_error=None,
+                                _save_discarded_frame_error(
+                                    out, active_pending,
+                                    active_pending.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
                                 )
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
                     if lock_handle is not None:
@@ -4198,7 +4244,7 @@ class Jobs:
                     raise InputError("continue_operation")
                 if (segments.pending_edit_locked(request, seg_context)
                         or segments.segment_mutation_locked(
-                            out, seg_pending["number"], {}, pend_seg, pending_staged,
+                            out, seg_pending["number"], {}, pend_seg, pending_staged, demo=request.get("demo"),
                         )):
                     raise InputError("segment_locked", number=seg_pending.get("number"))
             dirty = review_state(out).get("dirty_segments", [])
@@ -4210,7 +4256,7 @@ class Jobs:
                 for seg_num in sorted(affected):
                     pending_seg, staged_seg = segments.attempt_record(request, seg_context, seg_num)
                     seg_rec = seg_context["records"].get(str(seg_num - 1), {})
-                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg):
+                    if segments.segment_mutation_locked(out, seg_num, seg_rec, pending_seg, staged_seg, demo=request.get("demo")):
                         raise InputError("segment_locked", number=seg_num)
             if confirmation:
                 if confirmation.get("approved") is not True:
@@ -4230,15 +4276,20 @@ class Jobs:
             seg_changed = False
             if seg_pending and not seg_pending.get("applied"):
                 in_affected = seg_pending.get("number") in affected
-                reconciled_segs, seg_changed, _ = segments.preview_reconciled_segments(out, keep_pending=not in_affected, supersede=in_affected)
-            reconciled_segs, rw_changed, _ = segments.preview_reconciled_prompt_rewrite(
-                out, request, base_records=reconciled_segs, archive_single_except=0, redo_numbers=affected,
-            )
+                reconciled_segs, seg_changed, _ = segments.preview_reconciled_segments(out, keep_pending=not in_affected, supersede=in_affected, demo=request.get("demo"))
+            try:
+                reconciled_segs, rw_changed, _ = segments.preview_reconciled_prompt_rewrite(
+                    out, request, base_records=reconciled_segs, archive_single_except=0, redo_numbers=affected,
+                )
+            except OSError as exc:
+                raise InputError("continue_operation") from exc
             if seg_changed or rw_changed:
                 request["_reconciled_segs"] = reconciled_segs
             probe_req = dict(request)
             try:
                 preflight(request, check_env)
+            except OSError as exc:
+                raise InputError("continue_operation") from exc
             finally:
                 request.pop("_reconciled_segs", None)
             _validate_request_json_size(request)
@@ -4258,7 +4309,7 @@ class Jobs:
                     unlink_inputs = ()
                     if seg_pending and not seg_pending.get("applied"):
                         in_affected = seg_pending.get("number") in affected
-                        if segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected, defer_unlink=True):
+                        if segments.reconcile_pending_segment(out, keep_pending=not in_affected, supersede=in_affected, defer_unlink=True, demo=request.get("demo")):
                             unlink_inputs = ("segment-edit.json",)
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True, redo_numbers=affected)
                     return self.restart(record, request, launch_env, unlink_inputs=unlink_inputs)
@@ -5139,7 +5190,7 @@ class Jobs:
                                     raise JobControlStateError("job_delete_active") from exc
             try:
                 if dir_state == "dir":
-                    blocking, unreadable = unsettled_tasks(out_dir, record["kind"])
+                    blocking, unreadable = unsettled_tasks(out_dir, record["kind"], demo=record.get("demo"))
                     legacy_untracked = "has_unsettled_tasks" not in record or "state_unreadable" not in record
                     if (
                         not unreadable
@@ -5523,7 +5574,7 @@ class Jobs:
                 elif resolved_op == "segment":
                     retrieve_op_ok = seg_edit_retrievable
                 if not retrieve_op_ok:
-                    raise InputError("resume" if snapshot.get("can_resume_video") is False else "resume_retrieve_none")
+                    raise InputError("resume" if has_locked_frame_edit or snapshot.get("can_resume_video") is False else "resume_retrieve_none")
             can_drain_pipeline = (
                 state_readable
                 and (
@@ -5553,12 +5604,15 @@ class Jobs:
                     and request.get("operation") == "pipeline" and not request.get("drain_only"))):
                 from . import segments
                 reconciled_segs, _, _ = segments.preview_reconciled_segments(
-                    out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments,
+                    out_dir, keep_pending=False, supersede=False, drain_siblings=has_inflight_segments, demo=request.get("demo"),
                 )
                 if remaining_pipeline:
-                    reconciled_segs, _, _ = segments.preview_reconciled_prompt_rewrite(
-                        out_dir, request, base_records=reconciled_segs, archive_single_except=0, drain_siblings=has_inflight_segments,
-                    )
+                    try:
+                        reconciled_segs, _, _ = segments.preview_reconciled_prompt_rewrite(
+                            out_dir, request, base_records=reconciled_segs, archive_single_except=0, drain_siblings=has_inflight_segments,
+                        )
+                    except OSError as exc:
+                        raise InputError("resume") from exc
                 if unblock_pipeline:
                     reconciled_segs = {
                         k: ({rk: rv for rk, rv in rec.items() if rk not in ("attempt_blocked", "error")}
@@ -5599,7 +5653,7 @@ class Jobs:
                                          and not request.get("drain_only"))
                     if remaining_pipeline or resuming_pipeline:
                         from . import segments
-                        if segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True):
+                        if segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True, demo=request.get("demo")):
                             unlink_inputs.append("segment-edit.json")
                     elif (intent == "retrieve_only" and request["kind"] == "film" and request.get("operation") == "pipeline"
                           and not request.get("_restore_operation")):
@@ -5608,7 +5662,7 @@ class Jobs:
                         if (not segments.pending_edit_locked(request, seg_context)
                                 and not seg_context.get("state_unreadable")
                                 and (seg_context.get("staged") or {}).get("terminal_failed")
-                                and segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True)):
+                                and segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True, demo=request.get("demo"))):
                             unlink_inputs.append("segment-edit.json")
                     if remaining_pipeline:
                         segments.reconcile_pending_prompt_rewrite(out_dir, request, archive_single_except=0, clear_all=True, drain_siblings=has_inflight_segments)
@@ -5634,12 +5688,7 @@ class Jobs:
                              or (resuming_pipeline and (pending_frame or {}).get("applied")))
                         and pending_frame is not None
                     )
-                    safe_to_discard = _frame_edit_safe_to_route_away(pending_frame, frame_edit_bad)
-                    if safe_to_discard and pending_frame and not pending_frame.get("applied"):
-                        try:
-                            safe_to_discard = not _pending_frame_has_output(out_dir, pending_frame.get("revision"))
-                        except (ValueError, OSError):
-                            safe_to_discard = False
+                    safe_to_discard = _frame_edit_safe_to_route_away(pending_frame, frame_edit_bad, out_dir=out_dir)
                     if (request.get("operation") == "frames" and pending_frame is not None
                             and not preserve_frame_edit_draft and request.get("_restore_operation") != "frame"
                             and _drain_restore_edit_name(request.get("_restore_operation")) != "segment-edit.json"):
@@ -5667,10 +5716,9 @@ class Jobs:
                                     and not prev_frame.get("error") and not prev_frame.get("moderation_error")
                                 )
                                 if not has_valid_png:
-                                    film.Job(out_dir).put(
-                                        "frames", pending_frame["key"], prompt=pending_frame.get("prompt", ""),
-                                        error=pending_frame.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
-                                        task=None, task_failed=False, moderation_error=None,
+                                    _save_discarded_frame_error(
+                                        out_dir, pending_frame,
+                                        pending_frame.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
                                     )
                         unlink_inputs.append("frame-edit.json")
                     return self.restart(record, request, launch_env, unlink_inputs=tuple(unlink_inputs))

@@ -10,7 +10,7 @@ from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import plan_film
-from .jobs import write_json
+from .jobs import _require_discardable_frame_edit, _valid_frame_key, write_json
 
 
 def _is_drain_only(request) -> bool:
@@ -202,7 +202,8 @@ def frame_edit_task_pending(pending: dict) -> bool:
 def can_edit_frames(request, status):
     if status not in ("succeeded", "failed", "interrupted", "paused", "stopped"):
         return False
-    fe_path = control.safe_inputs_child(Path(request["output_dir"]), "frame-edit.json")
+    out = Path(request["output_dir"])
+    fe_path = control.safe_inputs_child(out, "frame-edit.json")
     if fe_path is None:
         return False
     pending, bad = read_json_safe(fe_path, {})
@@ -215,6 +216,11 @@ def can_edit_frames(request, status):
         )
     ):
         return False
+    if pending and not pending.get("applied") and not request.get("demo"):
+        try:
+            _require_discardable_frame_edit(out, pending, "frame_operation")
+        except InputError:
+            return False
     return status == "succeeded" or request.get("operation") != "frame" or bool(
         pending.get("moderation_error") or pending.get("task_failed") or pending.get("submission_unlocked")
         or unsubmitted_frame_pending(pending)
@@ -378,7 +384,24 @@ def review_status(request, descriptions):
 
 def save_frame_failure(request, pending, error, moderation_error):
     out = Path(request["output_dir"])
-    recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
+    if not _valid_frame_key(pending.get("key")):
+        raise InputError("frame_operation")
+    revision = pending.get("revision")
+    task = pending.get("task")
+    try:
+        staged_has_output = (control.require_nonempty_regular_file(out, f"inputs/frame-{revision}.png")
+                             if control.valid_revision(revision) else revision is not None)
+    except OSError:
+        staged_has_output = True
+    pending_billing = dict(pending)
+    film.collapse_prior_billing(pending_billing, distinct=True)
+    cny = frames.finite_nonnegative_number(pending_billing.get("cny"))
+    incoming_complete = (pending_billing.get("billing_complete", True) is True
+                         and (cny is not None or not (staged_has_output or pending_billing.get("cny") is not None)))
+    has_billing = cny is not None or not incoming_complete or film.has_prior_billing(pending)
+    if has_billing and not task and not control.valid_revision(revision):
+        raise InputError("frame_operation")
+    recovered = {"submission_unknown": False, "submission_attempt": None} if task else {}
     pending.update(error=error, task_failed=True, moderation_error=moderation_error, **recovered)
     write_json(out / "inputs" / "frame-edit.json", pending)
     job = film.Job(out)
@@ -386,20 +409,10 @@ def save_frame_failure(request, pending, error, moderation_error):
         entry = job.state["frames"].setdefault(pending["key"], {})
         film.collapse_prior_billing(entry)
         frame_rel = f"frames/{pending['key']}.png"
-        has_live_frame = control.has_nonempty_regular_file(out, frame_rel)
-        revision = pending.get("revision")
         try:
-            staged_has_output = (control.require_nonempty_regular_file(out, f"inputs/frame-{revision}.png")
-                                 if control.valid_revision(revision) else revision is not None)
+            has_live_frame = control.require_nonempty_regular_file(out, frame_rel)
         except OSError:
-            staged_has_output = True
-        pending_billing = dict(pending)
-        film.collapse_prior_billing(pending_billing)
-        cny = frames.finite_nonnegative_number(pending_billing.get("cny"))
-        incoming_complete = (pending_billing.get("billing_complete", True) is True
-                             and (cny is not None or not (staged_has_output or pending_billing.get("cny") is not None)))
-        has_billing = cny is not None or not incoming_complete or film.has_prior_billing(pending)
-        task = pending.get("task")
+            has_live_frame = True
         already_billed = (entry.get("billed_task") == task if task else
                           control.valid_revision(revision) and entry.get("billed_edit_revision") == revision)
         if has_billing and not already_billed:
@@ -411,11 +424,15 @@ def save_frame_failure(request, pending, error, moderation_error):
                 entry["billed_edit_revision"] = revision
         elif not incoming_complete:
             entry["billing_complete"] = False
+        pending_unconfirmed = entry.get("unconfirmed_billing")
+        if isinstance(pending_unconfirmed, dict) and not incoming_complete:
+            entry["unconfirmed_billing"] = {**pending_unconfirmed, "prior_complete": False}
         if (not entry.get("file") and not has_live_frame
                 and (has_billing or entry.get("cny") is not None or entry.get("billing_complete") is False)):
             entry["file"] = None
-        entry.update(error=error, task=pending.get("task"), task_failed=True,
-                     moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
+        if task or not (frames.task_pending(entry) or (entry.get("submission_unknown") and not entry.get("task"))):
+            entry.update(error=error, task=task, task_failed=True,
+                         moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
         job.save(durable=True)
 
 
@@ -427,6 +444,9 @@ def regenerate(request):
         raise InputError("frame_operation")
     if pending.get("applied"):
         return
+    revision = pending.get("revision")
+    if not _valid_frame_key(pending.get("key")) or not control.valid_revision(revision):
+        raise InputError("frame_operation")
     if pending.get("submission_unknown") and not pending.get("task"):
         raise RuntimeError(message("frame_submission_unknown", request["lang"], path=pending_path))
     if pending.get("submission_unlocked") and not pending.get("task"):
@@ -439,13 +459,17 @@ def regenerate(request):
         error = pending.get("error") or message("frame_task_failed", request["lang"], task=pending.get("task"), reason="")
         save_frame_failure(request, pending, error, None)
         raise RuntimeError(error)
-    revision = pending.get("revision")
-    if not control.valid_revision(revision):
-        raise InputError("frame_operation")
     temporary = control.safe_inputs_child(out, f"frame-{revision}.png")
     backup = control.safe_inputs_child(out, f"previous-frame-{revision}.png")
     if temporary is None or backup is None:
         raise InputError("frame_operation")
+    if not pending.get("task") and not pending.get("downloaded") and not request.get("demo"):
+        try:
+            staged_has_output = control.require_nonempty_regular_file(out, Path("inputs") / temporary.name)
+        except OSError as exc:
+            raise InputError("frame_operation") from exc
+        if staged_has_output:
+            raise InputError("frame_operation")
     script, _, _, descriptions = plan(
         request, check_images=False,
         enforce_limit=not request.get("demo") and not _is_drain_only(request) and not pending.get("task") and not pending.get("downloaded"),
@@ -536,9 +560,13 @@ def regenerate(request):
     write_json(out / "inputs" / "review.json", review)
     if control.safe_child_exists(temporary.parent, temporary.name):
         control.safe_mkdir_child(out, "frames")
-        if not pending.get("backup_ready") and control.safe_child_exists(target.parent, target.name):
-            control.atomic_copy_regular_file(out, Path("frames") / target.name, backup)
-            record(backup_ready=True)
+        if "backup_ready" not in pending:
+            if control.safe_child_exists(target.parent, target.name):
+                control.atomic_copy_regular_file(out, Path("frames") / target.name, backup)
+                record(backup_ready=True)
+            else:
+                record(backup_ready=False)
+            control.fsync_directory(pending_path.parent)
         control.atomic_copy_regular_file(out, Path("inputs") / temporary.name, target)
         control.safe_unlink_child(temporary.parent, temporary.name)
         control.fsync_directory(temporary.parent)
@@ -546,14 +574,22 @@ def regenerate(request):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
     previous = dict(pending["previous"])
     film.collapse_prior_billing(previous)
-    if (not request.get("demo") and not previous.get("file") and pending.get("backup_ready")
-            and control.has_nonempty_regular_file(out, Path("inputs") / backup.name)):
-        previous = {**previous, "file": str(target)}
-    billing = film.accumulate_billing(previous, {**pending, "downloaded": True})
+    if not request.get("demo") and not previous.get("file") and pending.get("backup_ready"):
+        try:
+            has_backup = control.require_nonempty_regular_file(out, Path("inputs") / backup.name)
+        except OSError:
+            has_backup = True
+            previous["billing_complete"] = False
+        if has_backup:
+            previous["file"] = str(target)
+    incoming = {**pending, "downloaded": True}
+    film.collapse_prior_billing(incoming, distinct=True)
+    billing = film.accumulate_billing(previous, incoming)
     updated = {**previous, **billing, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
                "billed_task": pending.get("task"), "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
     film.clear_prior_billing(updated)
+    updated.pop("unconfirmed_billing", None)
     recovered = {"submission_unknown": False, "submission_attempt": None} if pending.get("task") else {}
     updated.update(recovered)
     if "character_reference_paths" in pending:

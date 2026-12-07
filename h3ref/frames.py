@@ -449,13 +449,15 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 return None
             raise
         cny = finite_nonnegative_number(st.get("cny"))
-        if settle is not None and st["state"] in ("done", "failed"):
+        if settle is not None and (st["state"] == "done" or (st["state"] == "failed" and cny is not None)):
             settle(cny)
         if st["state"] == "done":
             if published:
                 if st.get("url"):
                     temporary = None
                     try:
+                        if control._has_symlink_ancestor(out.parent) or control.is_reparse_or_symlink(out.parent):
+                            raise OSError(f"Unsafe frame directory: {out.parent}")
                         fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
                         temporary = Path(name)
                         os.close(fd)
@@ -469,7 +471,10 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                             raise
                     finally:
                         if temporary is not None:
-                            control.safe_unlink_child(temporary.parent, temporary.name)
+                            try:
+                                control.safe_unlink_child(temporary.parent, temporary.name)
+                            except OSError:
+                                pass
             else:
                 http.download(st["url"], out)
             return cny
