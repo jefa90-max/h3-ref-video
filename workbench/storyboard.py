@@ -588,6 +588,14 @@ def run(request):
         # use the saved tasks instead of resetting them again with repeated --redo.
         paused = not drain_only and control.should_pause(out)
         if not request.get("reset_applied") and not drain_only and not paused:
+            was_active = getattr(film._IN_WORKBENCH_RUNNER, "active", False)
+            film._IN_WORKBENCH_RUNNER.active = True
+            try:
+                locked = film._workbench_activity_locked(out)
+            finally:
+                film._IN_WORKBENCH_RUNNER.active = was_active
+            if locked is not None:
+                raise RuntimeError(film.message("segment_publication_pending", path=locked))
             fjob = film.Job(out)
             planned_count = None
             if (request.get("film") or {}).get("shots"):
@@ -608,14 +616,18 @@ def run(request):
             if can_reset and not paused:
                 from . import segments
                 redo = request.get("redo", [])
-                edit, bad = control.safe_read_json(out / "inputs" / "segment-edit.json", require_dict=True)
+                edit_path = control.safe_inputs_child(out, "segment-edit.json")
+                edit, bad = control.safe_read_json(edit_path, require_dict=True) if edit_path is not None else (None, True)
+                if bad:
+                    raise RuntimeError(film.message("segment_publication_pending", path=out / "inputs" / "segment-edit.json"))
                 number = (edit or {}).get("number")
-                if not bad and segments._valid_segment_number(number) and any(
+                if edit and not edit.get("applied") and segments._valid_segment_number(number) and any(
                     number == n or (request["frames"] != "shot" and number > n) for n in redo
                 ):
-                    if segments.reconcile_pending_segment(out, supersede=True, defer_unlink=True):
-                        control.safe_unlink_child(out / "inputs", "segment-edit.json")
-                        fjob = film.Job(out)
+                    if not segments.reconcile_pending_segment(out, supersede=True, defer_unlink=True):
+                        raise RuntimeError(film.message("segment_publication_pending", path=edit_path))
+                    control.safe_unlink_child(out / "inputs", "segment-edit.json")
+                    fjob = film.Job(out)
                 skipped = film.invalidate_segments(fjob, request["frames"], redo)
                 if skipped:
                     request["reset_skipped_segments"] = skipped

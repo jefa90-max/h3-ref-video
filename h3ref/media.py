@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -13,16 +14,48 @@ from .i18n import message
 
 
 def ff(*args):
-    with tempfile.TemporaryFile() as stderr:
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args]
+    proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+    tail = bytearray()
+    tail_lock = threading.Lock()
+
+    def drain_stderr():
         try:
-            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
-                           check=True, stderr=stderr, timeout=900)
-        except subprocess.CalledProcessError as exc:
-            stderr.seek(max(0, stderr.seek(0, os.SEEK_END) - 65536))
-            exc.stderr = stderr.read(65536) or (exc.stderr or b"")[-65536:]
-            if exc.stderr:
-                print(exc.stderr.decode("utf-8", errors="replace"), file=sys.stderr, end="")
-            raise
+            while chunk := proc.stderr.read(8192):
+                with tail_lock:
+                    overflow = len(tail) + len(chunk) - 65536
+                    if overflow > 0:
+                        del tail[:overflow]
+                    tail.extend(chunk)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=drain_stderr, daemon=True)
+    timed_out = False
+    with proc.stderr:
+        try:
+            reader.start()
+            try:
+                rc = proc.wait(timeout=900)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        finally:
+            if timed_out or proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            if reader.ident is not None:
+                reader.join(timeout=5)
+    with tail_lock:
+        stderr_bytes = bytes(tail)
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, 900, stderr=stderr_bytes)
+    if rc:
+        if stderr_bytes:
+            print(stderr_bytes.decode("utf-8", errors="replace"), file=sys.stderr, end="")
+        raise subprocess.CalledProcessError(rc, cmd, stderr=stderr_bytes)
 
 
 def duration(path: Path) -> float:

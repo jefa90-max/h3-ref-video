@@ -16,6 +16,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -45,6 +46,7 @@ def _cmd_one_locked(a, out: Path):
     pause_check = control.make_pause_checker(out)
     state_file = out / "state.json"
     st = json.loads(state_file.read_text(encoding="utf-8-sig")) if state_file.exists() else {}
+    prior_phase = st.get("phase")
 
     def save():
         tmp = state_file.with_suffix(".tmp")
@@ -104,7 +106,11 @@ def _cmd_one_locked(a, out: Path):
                 names = backend.upload_many(images) if hasattr(backend, "upload_many") else [backend.upload(p) for p in images]
         st["seed"] = a.seed if a.seed is not None else random.randrange(10 ** 14, 10 ** 15)
         g = backend.graph(st["h3"], names, a.seconds, a.aspect, st["seed"])
+        persisted_unknown = False
+
         def record_submission(unknown):
+            nonlocal persisted_unknown
+            previous = dict(st)
             st["provider"] = provider_name
             if provider_name == "comfyui" and endpoint_url:
                 st["comfyui_url"] = endpoint_url
@@ -112,21 +118,48 @@ def _cmd_one_locked(a, out: Path):
                 if key_fp:
                     st["comfyui_key_fp"] = key_fp
             st["submission_unknown"] = unknown
-            save()
+            try:
+                save()
+            except BaseException:
+                st.clear()
+                st.update(previous)
+                raise
+            persisted_unknown = unknown
+
         control.check_pause(out, should_pause=pause_check)
         with control.admission_scope(pause_check):
-            st["task"] = backend.submit_with_retry(
-                g,
-                log=lambda detail: print(detail, flush=True),
-                record_submission=record_submission,
-                **ep_kw,
-            )
+            backup = Path(tempfile.mkdtemp(prefix=".submit-", dir=out)) if control.safe_child_exists(out, clip.name) else None
+            accepted = False
+            try:
+                if backup is not None:
+                    control.move_regular_file(clip, backup / clip.name)
+                st["task"] = backend.submit_with_retry(
+                    g,
+                    log=lambda detail: print(detail, flush=True),
+                    record_submission=record_submission,
+                    **ep_kw,
+                )
+                accepted = bool(st["task"])
+            finally:
+                if backup is not None:
+                    if not accepted and persisted_unknown:
+                        print(message("submission_unknown", number=1, path=backup), file=sys.stderr)
+                    else:
+                        try:
+                            if accepted:
+                                control.safe_unlink_child(backup, clip.name)
+                            elif control.safe_child_exists(backup, clip.name):
+                                control.move_regular_file(backup / clip.name, clip)
+                            backup.rmdir()
+                        except OSError as exc:
+                            print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
         st["provider"] = provider_name
         if provider_name == "comfyui" and endpoint_url:
             st["comfyui_url"] = endpoint_url
             key_fp = comfy.key_fingerprint(comfy.key_for_endpoint(endpoint_url, config.comfy_key()))
             if key_fp:
                 st["comfyui_key_fp"] = key_fp
+        st["phase"] = "poll"
         st["submission_unknown"] = False
         save()
         print(f"已提交，预计 ¥{backend.estimate_cny(a.seconds)}、4–6 分钟", flush=True)
@@ -171,6 +204,9 @@ def _cmd_one_locked(a, out: Path):
     last_progress_log = 0.0
     last_progress_save = 0.0
     saw_running = False
+    if not st.get("phase") and not (resumed_task and control.has_nonempty_regular_file(out, "clip.mp4")):
+        st["phase"] = "poll"
+        save()
     for _ in range(poll_limit):
         try:
             res = backend.poll(st["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(st["task"])
@@ -180,7 +216,11 @@ def _cmd_one_locked(a, out: Path):
             raise control.JobPaused(control_path=control.control_file(out)) from exc
         if res["state"] != "running":
             break
-        saw_running = True
+        if not res.get("unconfirmed"):
+            saw_running = True
+            if not st.get("phase"):
+                st["phase"] = "poll"
+                save()
         if provider_name == "comfyui":
             now = time.time()
             elapsed = max(0.0, now - t0)
@@ -203,7 +243,8 @@ def _cmd_one_locked(a, out: Path):
         st.pop("live_progress", None)
         save()
     if res["state"] == "failed":
-        dur = (media.duration(clip) if resumed_task and not saw_running and not res.get("moderation_failed")
+        dur = (media.duration(clip) if resumed_task and not saw_running and prior_phase in (None, "download")
+               and not res.get("moderation_failed") and not frames.is_moderation_error(res.get("error"))
                and control.has_nonempty_regular_file(out, "clip.mp4") else 0)
         if dur <= 0:
             st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"))
@@ -215,6 +256,8 @@ def _cmd_one_locked(a, out: Path):
                "run_seconds": st.get("run_s"), "billing_complete": False}
         st.pop("error", None)
     else:
+        st["phase"] = "download"
+        save()
         if provider_name == "comfyui":
             comfy.download(res["url"], clip)
         else:
@@ -225,6 +268,7 @@ def _cmd_one_locked(a, out: Path):
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     if "file" in st:
         st["file"] = str(clip)
+    st.pop("phase", None)
     st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
               billing_complete=res.get("billing_complete", True) is True and res["cny"] is not None,
               submission_unknown=False)

@@ -668,5 +668,6 @@ def preflight(job, env):
     frames_ready = needs_frames and bool(env.get("APIMART_API_KEY", "").strip())
     if required and not (drain_only and (video_ready or frames_ready or local_tail_ready or local_frame_ready)):
         raise InputError("keys", names=", ".join(dict.fromkeys(required)))
-    if operation == "pipeline" and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
+    single_clip_retrieve = drain_only and job["kind"] != "film"
+    if operation == "pipeline" and (not shutil.which("ffprobe") or (not single_clip_retrieve and not shutil.which("ffmpeg"))):
         raise InputError("ffmpeg")

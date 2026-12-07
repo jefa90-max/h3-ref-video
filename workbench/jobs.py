@@ -1629,7 +1629,7 @@ class Jobs:
                 pid_id = record.get("pid_identity")
                 reused = _pid_reused(pid, pid_id)
                 if os.name == "nt":
-                    locked = bool(pid and pid != os.getpid() and not reused and process_alive(pid))
+                    locked = bool(pid and pid != os.getpid() and not reused and process_alive(pid)) or worker_locked(out_dir)
                 else:
                     if worker_locked is _DEFAULT_WORKER_LOCKED:
                         lock_busy = probe_worker_lock(out_dir) != "unlocked"
@@ -1751,7 +1751,7 @@ class Jobs:
                 else:
                     pid = record.get("pid")
                     reused = _pid_reused(pid, record.get("pid_identity"))
-                    if not (pid and pid != os.getpid() and not reused and process_alive(pid)):
+                    if not (pid and pid != os.getpid() and not reused and process_alive(pid)) and not worker_locked(out_dir):
                         record.pop("pid", None)
                         record.pop("pid_identity", None)
                         record["cleanup_failed"] = False
@@ -1768,14 +1768,7 @@ class Jobs:
             else:
                 out_dir = record.get("output_dir")
                 if record.get("kind") == "film" and record.get("operation") == "frames" and out_dir:
-                    lock_free = (
-                        os.name == "nt"
-                        or (
-                            not worker_locked(out_dir)
-                            if worker_locked is not _DEFAULT_WORKER_LOCKED
-                            else probe_worker_lock(out_dir) == "unlocked"
-                        )
-                    )
+                    lock_free = not worker_locked(out_dir)
                     if lock_free:
                         self._heal_frame_failure_downgrade_if_needed(out_dir, record)
             if (
@@ -3549,13 +3542,12 @@ class Jobs:
         pid = record.get("pid")
         out_dir = record.get("output_dir")
         cleanup_failed = bool(record.get("cleanup_failed"))
-        may_have_posix_lock = os.name != "nt" and bool(out_dir)
         uncleaned = self._uncleaned_children.get(jid) if jid else None
         uncleaned_lock = self._uncleaned_worker_locks.get(jid) if jid else None
-        if not pid and not cleanup_failed and not may_have_posix_lock and uncleaned is None and uncleaned_lock is None:
+        if not pid and not cleanup_failed and not out_dir and uncleaned is None and uncleaned_lock is None:
             return False, None
+        reused = _pid_reused(pid, record.get("pid_identity"))
         if os.name != "nt":
-            reused = _pid_reused(pid, record.get("pid_identity"))
             if uncleaned_lock is not None:
                 child_alive = False
                 if uncleaned is not None and callable(getattr(uncleaned, "poll", None)):
@@ -3569,46 +3561,52 @@ class Jobs:
                 if child_alive or group_or_pid_alive:
                     return True, pid or jid
                 self._release_uncleaned_worker_lock(jid)
-            skip_self_lock = False
-            if _held_lock_dir is not None and out_dir and worker_locked is _DEFAULT_WORKER_LOCKED:
-                try:
-                    skip_self_lock = os.path.normpath(os.path.abspath(os.fspath(out_dir))) == os.path.normpath(
-                        os.path.abspath(os.fspath(_held_lock_dir))
-                    )
-                except OSError:
-                    skip_self_lock = False
-            if skip_self_lock:
-                lock_state = "unlocked"
-            elif worker_locked is _DEFAULT_WORKER_LOCKED:
-                lock_state = probe_worker_lock(out_dir)
-            else:
-                lock_state = "held" if worker_locked(out_dir) else "unlocked"
-            if lock_state == "held":
-                return True, pid or jid
-            if lock_state == "unreadable":
-                is_archived_settled = (
-                    record.get("status") in SETTLED_STATUSES
-                    and not cleanup_failed
-                    and not record.get("stop_requested")
-                    and not pid
-                    and uncleaned is None
-                )
-                if not is_archived_settled:
+        else:
+            win_job = getattr(uncleaned, "windows_job", None) if uncleaned is not None else None
+            if win_job is not None and callable(getattr(win_job, "has_active_processes", None)):
+                if win_job.has_active_processes():
                     return True, pid or jid
+            if uncleaned is not None and callable(getattr(uncleaned, "poll", None)):
+                try:
+                    if uncleaned.poll() is None:
+                        return True, pid or jid
+                except OSError:
+                    return True, pid or jid
+            if not reused and pid and pid != os.getpid() and process_alive(pid):
+                return True, pid
+            self._release_uncleaned_worker_lock(jid)
+        skip_self_lock = False
+        if _held_lock_dir is not None and out_dir and worker_locked is _DEFAULT_WORKER_LOCKED:
+            try:
+                skip_self_lock = os.path.normcase(os.path.abspath(os.fspath(out_dir))) == os.path.normcase(
+                    os.path.abspath(os.fspath(_held_lock_dir))
+                )
+            except OSError:
+                skip_self_lock = False
+        if skip_self_lock:
+            lock_state = "unlocked"
+        elif worker_locked is _DEFAULT_WORKER_LOCKED:
+            lock_state = probe_worker_lock(out_dir)
+        else:
+            lock_state = "held" if worker_locked(out_dir) else "unlocked"
+        if lock_state == "held":
+            return True, pid or jid
+        if lock_state == "unreadable":
+            is_archived_settled = (
+                record.get("status") in SETTLED_STATUSES
+                and not cleanup_failed
+                and not record.get("stop_requested")
+                and not pid
+                and uncleaned is None
+            )
+            if not is_archived_settled:
+                return True, pid or jid
+        if os.name != "nt":
             if pid and (cleanup_failed or record.get("status") == "interrupted") and not reused and _posix_group_alive(pid):
                 return True, pid or jid
             has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
             skip_pid_probe = record.get("status") in ("interrupted", "stopped", "paused") or (cleanup_failed and has_lock_file)
             if not skip_pid_probe and not reused and pid and pid != os.getpid() and process_alive(pid):
-                return True, pid
-        else:
-            # Windows locks are held by the Workbench parent. Check the PID independently.
-            reused = _pid_reused(pid, record.get("pid_identity"))
-            win_job = getattr(uncleaned, "windows_job", None) if uncleaned is not None else None
-            if win_job is not None and callable(getattr(win_job, "has_active_processes", None)):
-                if win_job.has_active_processes():
-                    return True, pid or jid
-            if not reused and pid and pid != os.getpid() and process_alive(pid):
                 return True, pid
         if mutate_stale:
             if jid and jid in self._uncleaned_children:
@@ -3732,7 +3730,7 @@ class Jobs:
             raise InputError(error_code)
         if self._uncleaned_worker_locks:
             try:
-                target_norm = os.path.normpath(os.path.abspath(os.fspath(out0)))
+                target_norm = os.path.normcase(os.path.abspath(os.fspath(out0)))
             except OSError:
                 target_norm = None
             for other_id in list(self._uncleaned_worker_locks):
@@ -3744,7 +3742,7 @@ class Jobs:
                 same_dir = other_id == record.get("id")
                 if not same_dir and target_norm is not None and other_out:
                     try:
-                        same_dir = os.path.normpath(os.path.abspath(os.fspath(other_out))) == target_norm
+                        same_dir = os.path.normcase(os.path.abspath(os.fspath(other_out))) == target_norm
                     except OSError:
                         same_dir = False
                 if same_dir:
@@ -3986,16 +3984,29 @@ class Jobs:
                 with self._rollback_companion_files(
                     out, record, ("frame-edit.json", "prompt-rewrite.json"), include_state=True
                 ):
-                    if active_pending.get("key") and active_pending.get("key") != key:
+                    active_key = active_pending.get("key")
+                    if isinstance(active_key, str) and re.fullmatch(r"s[0-9]+-[0-9]+", active_key):
                         if active_pending.get("task_failed") or active_pending.get("moderation_error"):
-                            from .storyboard import save_frame_failure
-                            mod_err = active_pending.get("moderation_error")
-                            err_text = active_pending.get("error") or (
-                                str(frames.ContentPolicyError(mod_err)) if mod_err
-                                else message("frame_task_failed", _job_locale(record, request), task=active_pending.get("task"), reason="")
-                            )
-                            save_frame_failure(request, dict(active_pending), err_text, mod_err)
-                        elif (active_pending.get("error") or active_pending.get("submission_unlocked")) and not active_pending.get("task"):
+                            if not request.get("demo"):
+                                from h3ref import film
+                                from .storyboard import save_frame_failure
+                                mod_err = active_pending.get("moderation_error")
+                                err_text = active_pending.get("error") or (
+                                    str(frames.ContentPolicyError(mod_err)) if mod_err
+                                    else message("frame_task_failed", _job_locale(record, request), task=active_pending.get("task"), reason="")
+                                )
+                                save_frame_failure(request, {**active_pending, "prompt": active_pending.get("prompt", "")}, err_text, mod_err)
+                                if active_key == key:
+                                    live = frame_records(request)[key]
+                                    film.clear_prior_billing(pending["previous"])
+                                    for field in ("cny", "billing_complete", "billed_task", "file"):
+                                        if field in live:
+                                            pending["previous"][field] = live[field]
+                                        else:
+                                            pending["previous"].pop(field, None)
+                                    _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
+                        elif (active_key != key and (active_pending.get("error") or active_pending.get("submission_unlocked"))
+                              and not active_pending.get("task")):
                             prev_other = active_pending.get("previous") or {}
                             has_valid_other = (
                                 (out / "frames" / f"{active_pending['key']}.png").is_file()
@@ -4617,7 +4628,8 @@ class Jobs:
                         if unlink_segment:
                             unlink_inputs = ("segment-edit.json",)
                     else:
-                        segments.prepare_assembly(request, version)
+                        if segments.prepare_assembly(request, version, defer_unlink=True):
+                            unlink_inputs = ("segment-edit.json",)
                     return self.restart(record, request, launch_env, unlink_inputs=unlink_inputs)
             finally:
                 leftover = self._pending_worker_locks.pop(identifier, None)
@@ -5550,6 +5562,15 @@ class Jobs:
                         from . import segments
                         if segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True):
                             unlink_inputs.append("segment-edit.json")
+                    elif (intent == "retrieve_only" and request["kind"] == "film" and request.get("operation") == "pipeline"
+                          and not request.get("_restore_operation")):
+                        from . import segments
+                        seg_context = segments.read_context(request)
+                        if (not segments.pending_edit_locked(request, seg_context)
+                                and not seg_context.get("state_unreadable")
+                                and (seg_context.get("staged") or {}).get("terminal_failed")
+                                and segments.reconcile_pending_segment(out_dir, drain_siblings=has_inflight_segments, defer_unlink=True)):
+                            unlink_inputs.append("segment-edit.json")
                     if remaining_pipeline:
                         segments.reconcile_pending_prompt_rewrite(out_dir, request, archive_single_except=0, clear_all=True, drain_siblings=has_inflight_segments)
                     if unblock_pipeline:
@@ -5571,16 +5592,25 @@ class Jobs:
                         and _drain_restore_edit_name(request.get("_restore_operation")) != "segment-edit.json"
                         and request.get("operation") != "frame"
                         and (remaining_frames or (remaining_pipeline and original_operation == "frame")
-                             or (resuming_pipeline and any((pending_frame or {}).get(field)
-                                  for field in ("applied", "submission_unlocked"))))
+                             or (resuming_pipeline and (pending_frame or {}).get("applied")))
                         and pending_frame is not None
                     )
-                    if request.get("operation") == "frames" and not preserve_frame_edit_draft and request.get("_restore_operation") != "frame":
-                        discard_frame_edit |= _unsubmitted_frame_edit(pending_frame)
-                    if discard_frame_edit and _frame_edit_safe_to_route_away(pending_frame, frame_edit_bad):
+                    safe_to_discard = _frame_edit_safe_to_route_away(pending_frame, frame_edit_bad)
+                    if safe_to_discard and pending_frame and not pending_frame.get("applied"):
+                        try:
+                            safe_to_discard = not _pending_frame_has_output(out_dir, pending_frame.get("revision"))
+                        except (ValueError, OSError):
+                            safe_to_discard = False
+                    if (request.get("operation") == "frames" and pending_frame is not None
+                            and not preserve_frame_edit_draft and request.get("_restore_operation") != "frame"
+                            and _drain_restore_edit_name(request.get("_restore_operation")) != "segment-edit.json"):
+                        discard_frame_edit |= (not request.get("drain_only") or bool(
+                            pending_frame.get("task_failed") or pending_frame.get("moderation_error")
+                        ))
+                    if discard_frame_edit and safe_to_discard:
                         from h3ref import film, frames
                         from .storyboard import save_frame_failure
-                        if pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
+                        if not request.get("demo") and pending_frame and not pending_frame.get("applied") and pending_frame.get("key"):
                             if pending_frame.get("task_failed") or pending_frame.get("moderation_error"):
                                 mod_err = pending_frame.get("moderation_error")
                                 err_text = pending_frame.get("error") or (
@@ -5591,7 +5621,7 @@ class Jobs:
                             elif (pending_frame.get("error") or pending_frame.get("submission_unlocked")) and not pending_frame.get("task"):
                                 prev_frame = pending_frame.get("previous") or {}
                                 has_valid_png = (
-                                    (out_dir / "frames" / f"{pending_frame['key']}.png").is_file()
+                                    control.has_nonempty_regular_file(out_dir, f"frames/{pending_frame['key']}.png")
                                     and not prev_frame.get("error") and not prev_frame.get("moderation_error")
                                 )
                                 if not has_valid_png:

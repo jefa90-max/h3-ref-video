@@ -753,7 +753,7 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
                 blips = _TRANSIENT_COUNTS.get((base, task), 0) + 1
                 if blips <= 3:
                     _TRANSIENT_COUNTS[(base, task)] = blips
-                    return {"state": "running", "queued": False}
+                    return {"state": "running", "queued": False, "unconfirmed": True}
                 _TRANSIENT_COUNTS.pop((base, task), None)
         raise
     if not isinstance(hist, dict):
@@ -797,7 +797,7 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
                 blips = _TRANSIENT_COUNTS.get((base, task), 0) + 1
                 if blips <= 3:
                     _TRANSIENT_COUNTS[(base, task)] = blips
-                    return {"state": "running", "queued": False}
+                    return {"state": "running", "queued": False, "unconfirmed": True}
                 _TRANSIENT_COUNTS.pop((base, task), None)
         raise
     if not isinstance(q, dict):
@@ -828,7 +828,7 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
             _MISSING_COUNTS.pop((base, task), None)
             return {"state": "failed", "error": message("comfy_prompt_lost", task=task), "prompt_lost": True}
         _MISSING_COUNTS[(base, task)] = misses
-    return {"state": "running", "queued": False}
+    return {"state": "running", "queued": False, "unconfirmed": True}
 
 
 def download(url: str, out: Path, *, api_key: str | None = None) -> Path:

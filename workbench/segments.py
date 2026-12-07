@@ -633,6 +633,8 @@ def preview_reconciled_segments(out, records=None, *, keep_pending=False, supers
         _archive_segment_edit(rec, pending, staged)
         changed = True
         should_unlink = True
+    elif staged.get('terminal_failed'):
+        changed = _mark_failed_staged_billing(rec, pending, staged, out=out)
     if changed:
         base_records[index] = rec
     return base_records, changed, should_unlink
@@ -1823,17 +1825,22 @@ def _require_unlocked_pending_edit(request, context, *, publishing_error=True):
         raise InputError('segment_locked', number=pending['number'])
 
 
-def prepare_assembly(request, version):
-    require_committed_publication(request)
+def prepare_assembly(request, version, *, defer_unlink=False):
+    context = read_context(request)
+    _require_unlocked_pending_edit(request, context)
     summary = assembly_status(request)
     if not summary["ready"]:
         raise InputError("assembly_missing")
     if not version or version != summary["version"]:
         raise InputError("assembly_changed")
     out = Path(request["output_dir"])
+    unlink_segment_edit = False
+    if (context.get("staged") or {}).get("terminal_failed"):
+        unlink_segment_edit = reconcile_pending_segment(out, keep_pending=False, supersede=False, defer_unlink=defer_unlink)
     reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
     write_json(out / "inputs" / "assembly-edit.json", {
         "version": version, "revision": uuid.uuid4().hex, "applied": False})
+    return unlink_segment_edit
 
 
 def assemble(request):

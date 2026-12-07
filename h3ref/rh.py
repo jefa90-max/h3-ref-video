@@ -190,7 +190,7 @@ def poll(task: str, *, report_billing: bool = False) -> dict:
     if code == 0 and not out.get("data"):
         return {"state": "failed", "error": "completed without output media"}
     if code != 0 or not out.get("data"):
-        return {"state": "running", "note": f"{code} {out.get('msg', '')}"[:60]}
+        return {"state": "running", "unconfirmed": True, "note": f"{code} {out.get('msg', '')}"[:60]}
     items = out["data"]
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         return {"state": "failed", "error": "completed with invalid output list"}

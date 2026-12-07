@@ -703,7 +703,7 @@ def move_regular_file(source: Path, target: Path) -> None:
             if src_dfd is not None and dst_dfd is not None and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
                 _replace_at(src, dst, src_dfd, dst_dfd=dst_dfd)
             else:
-                os.replace(source, target)
+                config.atomic_replace(Path(source), Path(target))
 
 
 def publish_staged_regular_file(source: Path, target: Path) -> None:
