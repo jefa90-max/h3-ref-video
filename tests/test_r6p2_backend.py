@@ -256,15 +256,22 @@ class BackendRunSixPassTwo(unittest.TestCase):
 
     def test_redo_keeps_media_removed_when_state_restore_fails(self):
         self.paid_clip()
+        original_state = self.job.file.read_bytes()
         sync = control.fsync_directory
+        write_bytes = control.atomic_write_bytes_safe
 
         def sync_directory(path):
             if path == self.out:
                 raise OSError(errno.EIO, "state directory sync")
             sync(path)
 
+        def deny_state_restore(path, raw):
+            if path == self.job.file and raw == original_state:
+                raise OSError("restore denied")
+            write_bytes(path, raw)
+
         with mock.patch.object(control, "fsync_directory", side_effect=sync_directory), \
-             mock.patch.object(control, "atomic_write_json_safe", side_effect=OSError("restore denied")):
+             mock.patch.object(control, "atomic_write_bytes_safe", side_effect=deny_state_restore):
             with self.assertRaisesRegex(OSError, "state directory sync"):
                 film.invalidate_segments(self.job, "shot", [1])
         self.assertEqual(self.live(), self.job.state["segs"]["0"])
@@ -512,15 +519,11 @@ class BackendRunSixPassTwo(unittest.TestCase):
                     self.assertEqual(response.status_code, status)
 
     def test_ffmpeg_retains_only_stderr_tail(self):
-        def fail(_command, *, stderr, **_kwargs):
-            error_output = b"x" * 100000 + b"tail"
-            if stderr == subprocess.PIPE:
-                raise subprocess.CalledProcessError(1, "ffmpeg", stderr=error_output)
-            stderr.write(error_output)
-            raise subprocess.CalledProcessError(1, "ffmpeg")
-
+        child = mock.Mock(stderr=io.BytesIO(b"x" * 100000 + b"tail"))
+        child.wait.return_value = 1
+        child.poll.return_value = 1
         output = io.StringIO()
-        with mock.patch.object(media.subprocess, "run", side_effect=fail), contextlib.redirect_stderr(output):
+        with mock.patch.object(media.subprocess, "Popen", return_value=child), contextlib.redirect_stderr(output):
             with self.assertRaises(subprocess.CalledProcessError) as raised:
                 media.ff("input")
         self.assertEqual(len(raised.exception.stderr), 65536)

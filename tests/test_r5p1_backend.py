@@ -117,7 +117,7 @@ class BackendPassOne(unittest.TestCase):
         job.put("segs", "0", task="paid", provider="runninghub")
         (self.out / "clips" / "seg1.mp4").write_bytes(b"truncated")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
-            media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg")
+            media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
         ) as extract, mock.patch.object(media, "duration", return_value=8):
             with self.assertRaisesRegex(RuntimeError, "expired"):
                 film._generate_segment(job, {}, {"idx": 0}, [])
@@ -416,7 +416,7 @@ class BackendPassOne(unittest.TestCase):
         billing = {"cny": 1.25, "coins": 20, "run_s": 8, "billing_complete": True}
         job.put("segs", "0", task="paid", phase="tail", file=str(clip), provider="runninghub", **billing)
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}) as poll, mock.patch.object(
-            media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg")
+            media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
         ) as extract:
             with self.assertRaisesRegex(RuntimeError, "expired"):
                 film._generate_segment(job, {}, {"idx": 0}, [])
@@ -441,7 +441,7 @@ class BackendPassOne(unittest.TestCase):
 
         def extract(source, tail):
             if source.read_bytes() != b"valid":
-                raise subprocess.CalledProcessError(1, "ffmpeg")
+                raise subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
             tail.write_bytes(b"tail")
 
         for corrupt in (False, True):

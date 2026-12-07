@@ -942,6 +942,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                 self.assertEqual(rec.get("pid"), 43210)
             # Once windows_process_alive returns False, stale pid is cleared and cleanup_resolved set.
             with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 runner.available()
                 self.assertNotIn("pid", rec)
@@ -2644,12 +2645,15 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             runner.records["win-desc"] = w_rec
             runner._uncleaned_children["win-desc"] = mock.Mock(pid=61234, windows_job=fake_wjob)
             with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 with self.assertRaises(jobs.InputError):
                     runner.available()
                 fake_wjob.close_handle.assert_not_called()
             fake_wjob.has_active_processes.return_value = False
+            runner._uncleaned_children["win-desc"].poll.return_value = 0
             with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 runner.available()
             fake_wjob.close_handle.assert_called_once()
@@ -3705,6 +3709,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             (st2 / "jobs" / "winself2.json").write_text(json.dumps({**base_rec, "id": "winself2", "status": "interrupted", "pid": os.getpid()}), encoding="utf-8")
             (st2 / "jobs" / "winself3.json").write_text(json.dumps({**base_rec, "id": "winself3", "status": "stopped", "cleanup_failed": True, "pid": os.getpid()}), encoding="utf-8")
             with mock.patch.object(jobs.os, "name", "nt"), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=True):
                 r2 = jobs.Jobs(root, st2)
                 self.addCleanup(r2.close)

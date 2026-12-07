@@ -117,7 +117,7 @@ class BackendRunSix(unittest.TestCase):
 
                 def extract(source, out):
                     if bad_tail and source.read_bytes() == b"broken":
-                        raise subprocess.CalledProcessError(1, "ffmpeg")
+                        raise subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
                     out.write_bytes(b"new tail")
 
                 with mock.patch.object(media, "last_frame", side_effect=extract), mock.patch.object(
