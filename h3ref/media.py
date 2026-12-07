@@ -13,13 +13,16 @@ from .i18n import message
 
 
 def ff(*args):
-    try:
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
-                       check=True, stderr=subprocess.PIPE, timeout=900)
-    except subprocess.CalledProcessError as exc:
-        if exc.stderr:
-            print(exc.stderr.decode("utf-8", errors="replace"), file=sys.stderr, end="")
-        raise
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
+                           check=True, stderr=stderr, timeout=900)
+        except subprocess.CalledProcessError as exc:
+            stderr.seek(max(0, stderr.seek(0, os.SEEK_END) - 65536))
+            exc.stderr = stderr.read(65536) or (exc.stderr or b"")[-65536:]
+            if exc.stderr:
+                print(exc.stderr.decode("utf-8", errors="replace"), file=sys.stderr, end="")
+            raise
 
 
 def duration(path: Path) -> float:
@@ -198,6 +201,14 @@ def join(paths: list[Path], out: Path, *, cleanup_stale: bool = False, stale_pre
     try:
         with (tmp_dir / _JOIN_MARKER).open("xb") as marker:
             marker.write(_JOIN_SIGNATURE)
+    except BaseException:
+        try:
+            control.safe_unlink_child(tmp_dir, _JOIN_MARKER)
+            tmp_dir.rmdir()
+        except OSError:
+            pass
+        raise
+    try:
         tmp = tmp_dir / "joined.mp4"
         ff(*args, "-filter_complex", ";".join(chains), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "18", "-preset", "fast",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(tmp))

@@ -687,6 +687,25 @@ def atomic_copy_regular_file(source_root: Path | str, source_path: Path | str, t
         os.close(source_fd)
 
 
+def move_regular_file(source: Path, target: Path) -> None:
+    """Atomically move a confined regular file on the same filesystem."""
+    with _safe_child_location(source.parent, source.name) as (src, src_dfd):
+        with _safe_child_location(target.parent, target.name) as (dst, dst_dfd):
+            if not stat.S_ISREG(os.lstat(src, dir_fd=src_dfd).st_mode):
+                raise OSError(f"Refusing non-regular move source: {source}")
+            try:
+                target_mode = os.lstat(dst, dir_fd=dst_dfd).st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(target_mode):
+                    raise OSError(f"Refusing non-regular move target: {target}")
+            if src_dfd is not None and dst_dfd is not None and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):
+                _replace_at(src, dst, src_dfd, dst_dfd=dst_dfd)
+            else:
+                os.replace(source, target)
+
+
 def publish_staged_regular_file(source: Path, target: Path) -> None:
     """Publish a completed file from a private staging directory."""
     if _supports_posix_dir_fd_ops() and (_POSIX_DIR_FD_CAPABLE or _POSIX_RENAME_AT_CAPABLE):

@@ -1785,6 +1785,10 @@ def create_app(storage=None, env_path=None):
         pending_frame = pending_frame or {}
         active_pending = pending_frame if pending_frame and not pending_frame.get("applied") and pending_frame.get("key") == key else {}
         raw_characters = active_pending.get("character_reference_paths") if "character_reference_paths" in active_pending else frame_records(safe_saved).get(key, {}).get("character_reference_paths", default_char_paths)
+        if raw_characters is None:
+            raw_characters = []
+        if not isinstance(raw_characters, list) or any(not isinstance(path, str) for path in raw_characters):
+            raise InputError("film_invalid", detail="invalid character_reference_paths")
         characters = film.deduplicate_paths(raw_characters)
         ref_paths = ([script["board"]] if script.get("board") else []) + list(characters)
         if not (0 <= index < len(ref_paths)):

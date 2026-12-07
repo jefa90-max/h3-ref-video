@@ -281,6 +281,10 @@ def _check_downgrade_billing(records, location: str, *, demo: bool = False) -> N
 def _check_record_billing(record: dict, location: str, *, has_output: bool = False) -> None:
     if film.has_prior_billing(record):
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+    if "file" in record and not record["file"] and any(
+        record.get(field) is not None for field in ("cny", "coins", "run_s")
+    ):
+        raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     cny = record.get("cny")
     if cny is not None and frames.finite_nonnegative_number(cny) is None:
         raise ValueError(_downgrade_message("downgrade_invalid_cost", location=location))
@@ -448,8 +452,9 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
                 raise ValueError(_downgrade_message("downgrade_request_mismatch"))
             previous = segment_edit.get("previous")
             location = "inputs/segment-edit.json"
-            if isinstance(previous, dict) and film.has_prior_billing(previous):
-                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+            if not isinstance(previous, dict):
+                raise ValueError(_downgrade_message("downgrade_request_mismatch"))
+            _check_record_billing(previous, f"{location}:previous")
             index = str(number - 1)
             live = (live_segments or {}).get(index, {})
             staged_record = ((staged or {}).get("segs") or {}).get(index, {})
@@ -482,9 +487,12 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
 
 
 def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
-    if os.name == "nt":
-        return control.acquire_windows_worker_lock(out_dir, create=True)
     try:
+        if os.name == "nt":
+            inputs = out_dir / "inputs"
+            if _probe_output_dir_state(inputs) != "dir":
+                raise FileNotFoundError(_downgrade_message("downgrade_changed_inputs", path=inputs))
+            return control.acquire_windows_worker_lock(out_dir, create=True)
         handle = _acquire_posix_worker_lock(out_dir)
     except OSError as exc:
         if restore_request or exc.errno not in (errno.EACCES, errno.EROFS):

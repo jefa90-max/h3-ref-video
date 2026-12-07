@@ -30,7 +30,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["preflight"]:
 
 
 from h3ref import preflight  # noqa: E402
-from h3ref import check, comfy, config, control, film, http, media, rewrite, rh  # noqa: E402
+from h3ref import check, comfy, config, control, film, frames, http, media, rewrite, rh  # noqa: E402
 from h3ref.i18n import message  # noqa: E402
 
 
@@ -55,6 +55,7 @@ def _cmd_one_locked(a, out: Path):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
     if film.video_download_recorded(st) and control.has_nonempty_regular_file(out, "clip.mp4"):
         return
+    resumed_task = bool(st.get("task"))
     drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
     if drain_only and not st.get("task"):
         raise control.JobPaused(control_path=control.control_file(out))
@@ -169,6 +170,7 @@ def _cmd_one_locked(a, out: Path):
     last_progress_sig = None
     last_progress_log = 0.0
     last_progress_save = 0.0
+    saw_running = False
     for _ in range(poll_limit):
         try:
             res = backend.poll(st["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(st["task"])
@@ -178,6 +180,7 @@ def _cmd_one_locked(a, out: Path):
             raise control.JobPaused(control_path=control.control_file(out)) from exc
         if res["state"] != "running":
             break
+        saw_running = True
         if provider_name == "comfyui":
             now = time.time()
             elapsed = max(0.0, now - t0)
@@ -200,17 +203,28 @@ def _cmd_one_locked(a, out: Path):
         st.pop("live_progress", None)
         save()
     if res["state"] == "failed":
-        st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"))
-        save()
-        raise RuntimeError(message("one_terminal_failed", path=state_file))
-    if provider_name == "comfyui":
-        comfy.download(res["url"], clip)
+        dur = (media.duration(clip) if resumed_task and not saw_running and not res.get("moderation_failed")
+               and control.has_nonempty_regular_file(out, "clip.mp4") else 0)
+        if dur <= 0:
+            st.update(terminal_failed=True, submission_unknown=False, error=res.get("error"))
+            save()
+            raise RuntimeError(message("one_terminal_failed", path=state_file))
+        known_cny = frames.finite_nonnegative_number(st.get("cny"))
+        res = {**res, "cny": (known_cny if known_cny is not None
+                              else frames.finite_nonnegative_number(res.get("cny"))),
+               "run_seconds": st.get("run_s"), "billing_complete": False}
+        st.pop("error", None)
     else:
-        http.download(res["url"], clip)
-    dur = media.duration(clip)
+        if provider_name == "comfyui":
+            comfy.download(res["url"], clip)
+        else:
+            http.download(res["url"], clip)
+        dur = media.duration(clip)
     if dur <= 0:
         clip.unlink(missing_ok=True)
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
+    if "file" in st:
+        st["file"] = str(clip)
     st.update(cny=res["cny"], run_s=res.get("run_seconds"), wall_s=round(time.time() - t0),
               billing_complete=res.get("billing_complete", True) is True and res["cny"] is not None,
               submission_unknown=False)

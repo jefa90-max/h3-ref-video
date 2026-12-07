@@ -384,9 +384,15 @@ def save_frame_failure(request, pending, error, moderation_error):
     job = film.Job(out)
     with job.lock:
         entry = job.state["frames"].setdefault(pending["key"], {})
-        if entry.get("prior_billing_complete") is False:
-            entry["billing_complete"] = False
-        film.clear_prior_billing(entry)
+        film.collapse_prior_billing(entry)
+        task = pending.get("task")
+        cny = frames.finite_nonnegative_number(pending.get("cny"))
+        if cny is not None and task and entry.get("billed_task") != task:
+            frame_rel = f"frames/{pending['key']}.png"
+            previous = ({**entry, "file": frame_rel}
+                        if not entry.get("file") and control.has_nonempty_regular_file(out, frame_rel)
+                        else entry)
+            entry.update(film.accumulate_billing(previous, {"cny": cny}), billed_task=task)
         entry.update(error=error, task=pending.get("task"), task_failed=True,
                      moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
         job.save(durable=True)
@@ -429,7 +435,15 @@ def regenerate(request):
     target = Path(description["path"])
     control.safe_child_exists(target.parent, target.name)
 
+    settled_cny = None
+
+    def settle(cny):
+        nonlocal settled_cny
+        settled_cny = frames.finite_nonnegative_number(cny)
+
     def record(**values):
+        if values.get("task_failed") and settled_cny is not None:
+            values["cny"] = settled_cny
         pending.update(values)
         write_json(pending_path, pending)
 
@@ -459,6 +473,7 @@ def regenerate(request):
                 if pending.get("task") and not published:
                     status = frames.poll(pending["task"])
                     if status["state"] == "failed":
+                        settle(status.get("cny"))
                         if status.get("moderation_failed") or frames.is_moderation_error(status.get("error")):
                             raise frames.ContentPolicyError(status.get("error"))
                         record(task_failed=True, error=str(status.get("error")))
@@ -466,14 +481,18 @@ def regenerate(request):
                 draw_options = {"published": True} if published else {}
                 with control.admission_scope(pause_check if not pending.get("task") else None):
                     cost = frames.draw(pending["prompt"], [Path(p) for p in pending.get("reference_paths", description["reference_paths"])], script["aspect"], temporary,
-                                       record=record, task=pending.get("task"), **draw_options)
+                                       record=record, task=pending.get("task"), settle=settle, **draw_options)
             except control.JobPaused:
                 raise
             except frames.ContentPolicyError as exc:
+                if settled_cny is not None:
+                    pending["cny"] = settled_cny
                 save_frame_failure(request, pending, str(exc), exc.reason)
                 raise
             except (Exception, SystemExit) as exc:
                 if pending.get("task_failed"):
+                    if settled_cny is not None:
+                        pending["cny"] = settled_cny
                     save_frame_failure(request, pending, str(exc), None)
                 else:
                     record(error=str(exc))
@@ -496,7 +515,8 @@ def regenerate(request):
         control.fsync_directory(temporary.parent)
     if not control.safe_child_exists(target.parent, target.name):
         raise RuntimeError(message("frame_missing", request["lang"], path=target))
-    previous = pending["previous"]
+    previous = dict(pending["previous"])
+    film.collapse_prior_billing(previous)
     if (not request.get("demo") and not previous.get("file") and pending.get("backup_ready")
             and control.has_nonempty_regular_file(out, Path("inputs") / backup.name)):
         previous = {**previous, "file": str(target)}
@@ -586,7 +606,17 @@ def run(request):
             ) is None
             paused = control.should_pause(out)
             if can_reset and not paused:
-                skipped = film.invalidate_segments(fjob, request["frames"], request.get("redo", []))
+                from . import segments
+                redo = request.get("redo", [])
+                edit, bad = control.safe_read_json(out / "inputs" / "segment-edit.json", require_dict=True)
+                number = (edit or {}).get("number")
+                if not bad and segments._valid_segment_number(number) and any(
+                    number == n or (request["frames"] != "shot" and number > n) for n in redo
+                ):
+                    if segments.reconcile_pending_segment(out, supersede=True, defer_unlink=True):
+                        control.safe_unlink_child(out / "inputs", "segment-edit.json")
+                        fjob = film.Job(out)
+                skipped = film.invalidate_segments(fjob, request["frames"], redo)
                 if skipped:
                     request["reset_skipped_segments"] = skipped
                 else:

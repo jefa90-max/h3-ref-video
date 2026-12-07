@@ -411,7 +411,9 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
         except SubmissionRejected:
             record(submission_unknown=False, submission_attempt=None)
             raise
-        except control.JobPaused:
+        except json.JSONDecodeError:
+            raise
+        except (control.JobPaused, ValueError, config.MissingConfiguration):
             if marked_unknown:
                 record(submission_unknown=False, submission_attempt=None)
             raise
@@ -429,7 +431,14 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
         if settle is not None and st["state"] in ("done", "failed"):
             settle(cny)
         if st["state"] == "done":
-            if not published:
+            if published:
+                if st.get("url"):
+                    try:
+                        http.download(st["url"], out)
+                    except (RuntimeError, OSError):
+                        if not control.has_nonempty_regular_file(out.parent, out.name):
+                            raise
+            else:
                 http.download(st["url"], out)
             return cny
         if st["state"] == "failed":

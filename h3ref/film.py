@@ -17,7 +17,6 @@ import math
 import os
 import random
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -474,18 +473,32 @@ def clear_prior_billing(record: dict) -> None:
         record.pop(f"prior_{field}", None)
 
 
+def collapse_prior_billing(record: dict, *, segment: bool = False) -> None:
+    if not has_prior_billing(record):
+        return
+    fields = ("cny", "coins", "run_s") if segment else ("cny",)
+    for field in fields:
+        if record.get(field) is None:
+            prior = frames.finite_nonnegative_number(record.get(f"prior_{field}"))
+            if prior is not None:
+                record[field] = prior
+    if "prior_billing_complete" in record and record["prior_billing_complete"] is not True:
+        record["billing_complete"] = False
+    clear_prior_billing(record)
+
+
 def _stash_billing(record: dict, *, segment: bool = False) -> dict:
     fields = _SEGMENT_BILLING_FIELDS if segment else _FRAME_BILLING_FIELDS
-    if not (record.get("file") or record.get("revision") or record.get("billing_complete") is False
+    if not (record.get("file") or record.get("revision") or record.get("billing_complete", True) is not True
             or any(record.get(field) is not None for field in fields if field != "billing_complete")
             or has_prior_billing(record)):
         return {}
     # Legacy outputs without a recorded charge already have incomplete billing.
-    prior_complete = record.get(
-        "prior_billing_complete",
-        record.get("billing_complete", True) is True
-        and (not record.get("file") or frames.finite_nonnegative_number(record.get("cny")) is not None),
-    )
+    prior_complete = (record.get("prior_billing_complete", True) is True
+                      and record.get("billing_complete", True) is True
+                      and (not record.get("file") or frames.finite_nonnegative_number(
+                          record.get("cny") if record.get("cny") is not None else record.get("prior_cny")
+                      ) is not None))
     return {
         **{f"prior_{field}": record.get(f"prior_{field}", record.get(field, True if field == "billing_complete" else None))
            for field in fields},
@@ -520,8 +533,9 @@ def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segme
     same_task = resumed and task and (record.get("billed_task") == task or (
         downloaded and record.get("billed_task") is None and not has_prior_billing(record)
     ))
-    previous = {field: record.get(f"prior_{field}", record.get(field, True if field == "billing_complete" else None))
-                for field in fields}
+    previous = {field: record.get(field) for field in fields if field in record}
+    previous.update({f"prior_{field}": record[f"prior_{field}"] for field in fields if f"prior_{field}" in record})
+    collapse_prior_billing(previous, segment=segment)
     previous["file"] = record.get("file")
     if resumed and task and not downloaded and not has_prior_billing(record) and not record.get("revision"):
         previous["file"] = None
@@ -548,9 +562,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
         if isinstance(exc, frames.ContentPolicyError):
             with job.lock:
                 current = job.state["frames"].setdefault(key, {})
-                if current.get("prior_billing_complete") is False:
-                    current["billing_complete"] = False
-                clear_prior_billing(current)
+                collapse_prior_billing(current)
                 current.update(error=reason, moderation_error=exc.reason)
                 job.save()
         else:
@@ -570,15 +582,25 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
             rec = frames_snapshot.get(key) or {}
             published = task and not rec.get('file') and _published_frame(out)
             draw_options = {"published": True} if published else {}
-            stashed = _stash_billing(rec) if not task else {}
+            stashed = {"file": None, **_stash_billing(rec)} if not task else {}
+            settled_cny = None
+
+            def settle(cny):
+                nonlocal settled_cny
+                settled_cny = frames.finite_nonnegative_number(cny)
 
             def record_draw(**updates):
                 if updates.get("task_failed"):
                     with job.lock:
                         current = job.state["frames"].setdefault(key, {})
-                        if current.get("prior_billing_complete") is False:
-                            updates["billing_complete"] = False
-                        clear_prior_billing(current)
+                        collapse_prior_billing(current)
+                        failed_task = current.get("task")
+                        if settled_cny is not None and failed_task and current.get("billed_task") != failed_task:
+                            frame_rel = f"frames/{key}.png"
+                            previous = ({**current, "file": frame_rel}
+                                        if not current.get("file") and control.has_nonempty_regular_file(job.dir, frame_rel)
+                                        else current)
+                            current.update(accumulate_billing(previous, {"cny": settled_cny}), billed_task=failed_task)
                         current.update(updates)
                         job.save()
                     return
@@ -600,8 +622,8 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 job.put("frames", key, **updates)
 
             with control.admission_scope(pause_check if not task else None):
-                cny = frames.draw(text, references, film['aspect'], out, record=record_draw, task=task, **draw_options)
-            if not out.is_file():
+                cny = frames.draw(text, references, film['aspect'], out, record=record_draw, task=task, settle=settle, **draw_options)
+            if not control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
                 raise RuntimeError(message('frame_output_missing', path=out))
             with job.lock:
                 current = job.state["frames"][key]
@@ -638,7 +660,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 out = job.dir / 'frames' / f'{key}.png'
                 if not rec.get('task') or rec.get('task_failed') or rec.get('moderation_error'):
                     continue
-                if out.exists() and not frames.task_pending(rec):
+                if control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)) and not frames.task_pending(rec):
                     continue
                 if (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec)):
                     continue
@@ -656,7 +678,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 saved = effective.get(key)
                 composition = staging.scope_wearable_look(saved, film, shot, changing)
                 out = job.dir / 'frames' / f'{key}.png'
-                skip = (key in scheduled_keys or (i, j) not in wanted_set or (out.exists() and not frames.task_pending(rec))
+                skip = (key in scheduled_keys or (i, j) not in wanted_set or (control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)) and not frames.task_pending(rec))
                         or ((rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec))))
                 if not skip:
                     if drain_only or pause_check():
@@ -763,13 +785,13 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
             future.result()
     incomplete = [
         _frame_key(i, j) for i, j in wanted
-        if not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
+        if not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')
         or frames.task_pending(job.state['frames'].get(_frame_key(i, j), {}))
     ]
     if (paused or pause_check()) and incomplete:
         raise control.JobPaused(control_path=control.control_file(job.dir))
     if drain_only and any(
-        not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()
+        not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')
         and not job.state['frames'].get(_frame_key(i, j), {}).get('error')
         and not job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
         for i, j in wanted
@@ -778,7 +800,7 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
     failures = [_frame_key(i, j) for i, j in wanted
                 if job.state['frames'].get(_frame_key(i, j), {}).get('error')
                 or job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
-                or not (job.dir / 'frames' / f'{_frame_key(i, j)}.png').is_file()]
+                or not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')]
     job.state['frame_failures'] = failures
     job.save()
     return failures
@@ -1106,7 +1128,7 @@ def _generate_segment(
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
                 raise RuntimeError(message(unknown_key, number=i + 1, path=str(job.file)))
             prior_rec = dict(rec)
-            stashed = _stash_billing(prior_rec, segment=True)
+            stashed = {"file": None, **_stash_billing(prior_rec, segment=True)}
 
             paths = _picture_paths(job, seg, pics) if reference_paths is None else reference_paths
             missing = [str(p) for p in paths if not p.exists()]
@@ -1130,14 +1152,42 @@ def _generate_segment(
 
             def submit_segment(backend, graph, endpoint_fields, endpoint_kwargs):
                 control.check_pause(ctrl_dir, should_pause=pause_check)
-                for leftover in (out, tail):
-                    control.safe_unlink_child(leftover.parent, leftover.name)
                 with control.admission_scope(pause_check):
-                    return backend.submit_with_retry(
-                        graph, log=lambda detail: job.log(f"seg{i + 1}", detail),
-                        record_submission=lambda unknown: record_submission(unknown, endpoint_fields),
-                        **endpoint_kwargs,
-                    )
+                    if ("file" not in prior_rec and prior_rec.get("cny") is None
+                            and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
+                        stashed.update(_stash_billing({**prior_rec, "file": str(out), "billing_complete": False}, segment=True))
+                    leftovers = [path for path in (out, tail) if control.safe_child_exists(path.parent, path.name)]
+                    backup = Path(tempfile.mkdtemp(prefix=".submit-", dir=out.parent)) if leftovers else None
+                    accepted = False
+                    try:
+                        for path in leftovers:
+                            control.move_regular_file(path, backup / path.name)
+                        task_id = backend.submit_with_retry(
+                            graph, log=lambda detail: job.log(f"seg{i + 1}", detail),
+                            record_submission=lambda unknown: record_submission(unknown, endpoint_fields),
+                            **endpoint_kwargs,
+                        )
+                        accepted = bool(task_id)
+                        return task_id
+                    finally:
+                        if backup is not None:
+                            restore_failed = False
+                            if not accepted and not job.state["segs"].get(str(i), {}).get("submission_unknown"):
+                                for path in leftovers:
+                                    source = backup / path.name
+                                    try:
+                                        if control.safe_child_exists(backup, source.name):
+                                            control.move_regular_file(source, path)
+                                    except OSError as exc:
+                                        restore_failed = True
+                                        job.log("[WARN]", message("film_assembly_cleanup_failed", path=backup, detail=exc))
+                            if not restore_failed:
+                                try:
+                                    for path in leftovers:
+                                        control.safe_unlink_child(backup, path.name)
+                                    backup.rmdir()
+                                except OSError as exc:
+                                    job.log("[WARN]", message("film_assembly_cleanup_failed", path=backup, detail=exc))
 
             if provider_name == "comfyui" and node_pool is not None:
                 tried: set[str] = set()
@@ -1257,6 +1307,7 @@ def _generate_segment(
         last_progress_sig = None
         last_progress_log = 0.0
         last_progress_save = 0.0
+        saw_running = False
         for _ in range(poll_limit):
             try:
                 st = backend.poll(rec["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(rec["task"])
@@ -1268,6 +1319,7 @@ def _generate_segment(
                 raise
             if st["state"] != "running":
                 break
+            saw_running = True
             if provider_name == "comfyui":
                 now = time.time()
                 elapsed = max(0.0, now - started_at)
@@ -1295,7 +1347,7 @@ def _generate_segment(
                 job.save()
         if st["state"] == "failed":
             err = st.get("error")
-            if (resumed_task and prior_phase in (None, "download", "tail") and not local_tail_failed
+            if (resumed_task and not saw_running and prior_phase in (None, "download", "tail") and not local_tail_failed
                     and control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
                 try:
                     valid_duration = media.duration(out) > 0
@@ -1323,7 +1375,7 @@ def _generate_segment(
                     leased_endpoint = None
             with job.lock:
                 cur = job.state["segs"][str(i)]
-                clear_prior_billing(cur)
+                collapse_prior_billing(cur, segment=True)
                 cur.update(terminal_failed=True, submission_unknown=False, error=err, **extra_provider)
                 job.save()
             if err:
@@ -1896,11 +1948,14 @@ def invalidated_segment_records(records: dict, mode: str, redo: list[int] | None
             invalidated[key] = dict(rec)
             continue
         replacement = {field: rec[field] for field in
-                       ("zh", "h3", "h3_source", "h3_reference_version", "prompt_override", "manual_rewrite")
+                       ("zh", "h3", "h3_source", "h3_reference_version", "prompt_override", "manual_rewrite", "billed_edit_revision")
                        if field in rec}
-        if (rec.get("file") or rec.get("billing_complete") is False or has_prior_billing(rec)
+        clip_path = f"clips/seg{number}.mp4"
+        has_clip = job_dir is not None and control.has_nonempty_regular_file(job_dir, clip_path)
+        if (has_clip or rec.get("file") or rec.get("billing_complete", True) is not True or has_prior_billing(rec)
                 or any(rec.get(field) is not None for field in ("cny", "coins", "run_s"))):
-            billing = _settled_billing(rec, {}, None, resumed=False, segment=True)
+            previous = {**rec, "file": clip_path} if has_clip and not rec.get("file") else rec
+            billing = _settled_billing(previous, {}, None, resumed=False, segment=True)
             billing.pop("billed_task")
             replacement.update(file=None, **billing)
         invalidated[key] = replacement
@@ -1922,11 +1977,37 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
     return preexisting_segment_blocker(job, unaffected)
 
 
+def _cleanup_redo_backups(clips: Path) -> None:
+    if not clips.is_dir():
+        return
+    for backup in clips.glob(".redo-*"):
+        try:
+            if control.is_reparse_or_symlink(backup) or not backup.is_dir():
+                continue
+            fd, marker = control.open_safe_regular_file(backup, ".committed")
+            with os.fdopen(fd, "rb") as signature:
+                if time.time() - marker.st_mtime < 86400 or signature.read(10) != b"h3-redo\n":
+                    continue
+            children = [child for child in backup.iterdir() if child.name != ".committed"]
+            if any(not re.fullmatch(r"seg[0-9]+(?:\.mp4|-last\.jpg)", child.name)
+                   or not control.safe_child_exists(backup, child.name) for child in children):
+                continue
+            for child in children:
+                control.safe_unlink_child(backup, child.name)
+            control.safe_unlink_child(backup, ".committed")
+            backup.rmdir()
+        except OSError:
+            # Unmarked or unrestorable backups require inspection.
+            continue
+
+
 def invalidate_segments(job: Job, mode: str, redo: list[int] | None, *, defer_all_on_skip: bool = False) -> list[int]:
     """Apply --redo and return the segment numbers preserved for paid task recovery."""
     clips = job.dir / "clips"
-    if control._has_symlink_ancestor(clips) or (clips.exists() and not clips.is_dir()):
+    if (control._has_symlink_ancestor(clips) or control.is_reparse_or_symlink(clips)
+            or (clips.exists() and not clips.is_dir())):
         raise OSError(f"Unsafe clips directory: {clips}")
+    _cleanup_redo_backups(clips)
     skipped = []
     invalidated = []
     for k, rec in invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir).items():
@@ -1941,33 +2022,66 @@ def invalidate_segments(job: Job, mode: str, redo: list[int] | None, *, defer_al
                  for filename in (f"seg{number}.mp4", f"seg{number}-last.jpg")
                  if control.safe_child_exists(clips, filename)]
     previous = {key: job.state["segs"][key] for key, _, _ in invalidated}
+    if not invalidated:
+        return sorted(skipped)
+    disk_before, state_bad = control.safe_read_state_json(job.file, require_dict=True)
+    if state_bad:
+        raise OSError(message("segment_publication_pending", path=job.file))
     backup = Path(tempfile.mkdtemp(prefix=".redo-", dir=clips)) if filenames else None
-    removed = []
+    save_started = False
     try:
         for filename in filenames:
-            # Keep a rollback copy until both the media removals and the state write succeed.
-            control.atomic_copy_regular_file(clips, filename, backup / filename)
-        for filename in filenames:
-            control.safe_unlink_child(clips, filename)
-            removed.append(filename)
+            control.move_regular_file(clips / filename, backup / filename)
+        if backup is not None:
+            control.fsync_directory(backup)
+            control.fsync_directory(clips)
         job.state["segs"].update((key, record) for key, record, _ in invalidated)
-        job.save(durable=bool(invalidated))
-    except BaseException:
-        job.state["segs"].update(previous)
-        restore_failed = False
-        for filename in removed:
+        save_started = True
+        job.save(durable=True)
+    except BaseException as save_error:
+        restore_error = None
+        disk_now, state_bad = control.safe_read_state_json(job.file, require_dict=True) if save_started else (disk_before, False)
+        if not state_bad and disk_now != disk_before:
             try:
-                control.publish_staged_regular_file(backup / filename, clips / filename)
-            except OSError:
-                restore_failed = True
-        if (backup is not None and not restore_failed
-                and not control._has_symlink_ancestor(backup)
-                and not control.is_reparse_or_symlink(backup)):
-            shutil.rmtree(backup, ignore_errors=True)
+                if disk_before is None:
+                    control.safe_unlink_child(job.dir, job.file.name)
+                else:
+                    control.atomic_write_json_safe(job.file, disk_before)
+                control.fsync_directory(job.dir)
+            except BaseException as exc:
+                # A sync error can happen after the rollback replacement too.
+                restore_error = exc
+            disk_now, state_bad = control.safe_read_state_json(job.file, require_dict=True)
+        if not state_bad and disk_now == disk_before:
+            job.state["segs"].update(previous)
+            if backup is not None:
+                media_restore_failed = False
+                for filename in filenames:
+                    try:
+                        if control.safe_child_exists(backup, filename):
+                            control.move_regular_file(backup / filename, clips / filename)
+                    except OSError as exc:
+                        restore_error = exc
+                        media_restore_failed = True
+                if not media_restore_failed:
+                    try:
+                        backup.rmdir()
+                    except OSError as exc:
+                        restore_error = exc
+        elif not state_bad and disk_now is not None:
+            job.state = disk_now
+        if restore_error is not None:
+            raise save_error from restore_error
         raise
-    if (backup is not None and not control._has_symlink_ancestor(backup)
-            and not control.is_reparse_or_symlink(backup)):
-        shutil.rmtree(backup, ignore_errors=True)
+    if backup is not None:
+        try:
+            control.atomic_write_text_safe(backup / ".committed", "h3-redo\n")
+            for filename in filenames:
+                control.safe_unlink_child(backup, filename)
+            control.safe_unlink_child(backup, ".committed")
+            backup.rmdir()
+        except OSError as exc:
+            job.log("[WARN]", message("film_assembly_cleanup_failed", path=backup, detail=exc))
     return sorted(skipped)
 
 
@@ -2050,6 +2164,10 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
             return pending_path
         if staged is None and pending.get("generated"):
             return pending_path
+        in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
+        clip_path = f"clips/seg{number}.mp4"
+        if not in_wb and control.has_nonempty_regular_file(staged_file.parent, clip_path):
+            return pending_path
         if staged is not None:
             staged_segs = staged.get("segs")
             if staged_segs is not None and not isinstance(staged_segs, dict):
@@ -2060,7 +2178,13 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
             rec_dict = staged_rec or {}
             if pending.get("generated") and not rec_dict.get("terminal_failed"):
                 return pending_path
-            if _segment_task_unresolved(rec_dict, job_dir=staged_file.parent, clip_path=f"clips/seg{number}.mp4"):
+            if _segment_task_unresolved(rec_dict, job_dir=staged_file.parent, clip_path=clip_path):
+                return pending_path
+            if not in_wb and (
+                rec_dict.get("file") or rec_dict.get("billing_complete", True) is not True
+                or has_prior_billing(rec_dict)
+                or any(rec_dict.get(field) is not None for field in ("cny", "coins", "run_s"))
+            ):
                 return pending_path
             if not rec_dict.get("terminal_failed") and (rec_dict.get("file") or video_download_recorded(rec_dict)):
                 return pending_path
