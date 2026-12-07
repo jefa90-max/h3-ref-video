@@ -2922,7 +2922,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                         segments.prepare_rewrite_segment(request, 1, prompt="Walk.", prompt_format="source",
                                                          prompt_version=card["prompt_version"])
                     record = film.Job(self.out).state["segs"]["0"]
-                    self.assertNotIn("billing_complete", record)
+                    self.assertIs(record["billing_complete"], False)
                     self.assertEqual(bool(record.get("terminal_failed")), bool(staged))
                     self.assertIsNone(record.get("file"))
 

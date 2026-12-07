@@ -77,7 +77,7 @@ class BackendPassOne(unittest.TestCase):
         (self.out / "clips" / "seg1.mp4").write_bytes(b"complete video")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=lambda _, out: out.write_bytes(b"tail")
-        ):
+        ), mock.patch.object(media, "duration", return_value=8):
             result = film._generate_segment(job, {}, {"idx": 0}, [])
         self.assertIs(result["billing_complete"], False)
         self.assertIsNone(result["cny"])
@@ -394,7 +394,7 @@ class BackendPassOne(unittest.TestCase):
         self.assertEqual(job.state["segs"]["0"]["phase"], "download")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=lambda _, out: out.write_bytes(b"tail")
-        ):
+        ), mock.patch.object(media, "duration", return_value=8):
             self.assertFalse(film._generate_segment(job, {}, {"idx": 0}, [])["billing_complete"])
 
     def test_r5p2_legacy_nonempty_tail_stays_complete(self):

@@ -17652,14 +17652,14 @@ class Run4WorkbenchRegressions(unittest.TestCase):
             segments.prepare_prompt(job, self.request, pending, film.plan(self.script["shots"])[0])
         self.assertEqual(job.state["segs"]["0"]["task"], "accepted")
 
-    def test_run4_clipless_reconcile_removes_unknown_billing_marker(self):
+    def test_run4_clipless_reconcile_preserves_unknown_billing_marker(self):
         live = {"file": "missing.mp4", "cny": None, "billing_complete": False}
         for staged in ({}, {"task": "failed", "terminal_failed": True}):
             with self.subTest(staged=staged):
                 self.staged(live, staged, version=None)
                 records, changed, _ = segments.preview_reconciled_segments(self.out)
                 self.assertTrue(changed)
-                self.assertNotIn("billing_complete", records["0"])
+                self.assertIs(records["0"]["billing_complete"], False)
                 self.assertFalse(film.video_download_recorded(records["0"]))
 
     def test_run4_batch_rewrite_latches_abort_before_queued_worker_starts(self):
