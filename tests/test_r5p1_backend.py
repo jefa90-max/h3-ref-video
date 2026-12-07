@@ -118,7 +118,7 @@ class BackendPassOne(unittest.TestCase):
         (self.out / "clips" / "seg1.mp4").write_bytes(b"truncated")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg")
-        ) as extract:
+        ) as extract, mock.patch.object(media, "duration", return_value=8):
             with self.assertRaisesRegex(RuntimeError, "expired"):
                 film._generate_segment(job, {}, {"idx": 0}, [])
         extract.assert_called_once()

@@ -2804,6 +2804,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
             ({"cny": 1e308}, 1e308, None, False),
         ):
             with self.subTest(previous=previous, charge=charge):
+                (self.out / "frames/s1-1.png").unlink(missing_ok=True)
                 Image.new("RGB", (8, 8)).save(self.out / "inputs" / f"frame-{revision}.png")
                 self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": revision, "prompt": "new",
                                 "previous": previous, "task": "accepted", "downloaded": True, "cny": charge})
@@ -2970,7 +2971,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.assertFalse(self.runner.snapshot("job", include_logs=False)["billing_complete"])
         self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
         self.staged_segment({"file": "clip.mp4", "billing_complete": False}, superseded=True)
-        self.assertTrue(self.runner._compute_disk_summary(record)["billing_complete"])
+        self.assertFalse(self.runner._compute_disk_summary(record)["billing_complete"])
 
     def test_run4p2_legacy_one_clip_without_file_field_has_unknown_billing(self):
         _, record = self.register_job(kind="one", status="succeeded")
@@ -3103,7 +3104,7 @@ print(json.dumps(prepare_downgrade(Path(sys.argv[1]))))
         first.update(has_unsettled_tasks=False, state_unreadable=False)
         original_request = {"_restore_operation": "frame", "operation": "frames", "drain_only": True}
         original = self.write_json("inputs/request.json", original_request)
-        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "task_failed": True})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "task_failed": True, "previous": {}})
         other = self.root / "second"
         (other / "inputs").mkdir(parents=True)
         self.runner.save(first | {"id": "second", "output_dir": str(other), "demo": True})
@@ -3410,7 +3411,7 @@ print(json.dumps(prepare_downgrade(Path(sys.argv[1]))))
         record.update(has_unsettled_tasks=False, state_unreadable=False)
         old_request = {"operation": "frames", "drain_only": True, "_restore_operation": "frame"}
         request_path = self.write_json("inputs/request.json", old_request)
-        self.write_json("inputs/frame-edit.json", {"key": "s1-1"})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "previous": {}})
         second = self.root / "second"
         (second / "inputs").mkdir(parents=True)
         self.runner.save(record | {"id": "second", "output_dir": str(second)})

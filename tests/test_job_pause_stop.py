@@ -2375,7 +2375,7 @@ class DowngradeAndWindowsPackageTest(unittest.TestCase):
 
             # 2. Once frame-edit task is settled (downloaded=True), --dry-run exits 0 and modifies zero job files on disk.
             fe_path.write_text(
-                json.dumps({"key": "s1-2", "task": "t-fe-paid", "applied": False, "downloaded": True, "cny": 0.2}),
+                json.dumps({"key": "s1-2", "task": "t-fe-paid", "applied": False, "downloaded": True, "cny": 0.2, "previous": {}}),
                 encoding="utf-8",
             )
             before_snapshots = {
@@ -11422,7 +11422,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             req_c = self._seed_two_shot_film(out_c)
             req_c.update(operation="pipeline", drain_only=True, drain_no_assemble=True, _restore_operation="frame")
             (out_c / "inputs" / "request.json").write_text(json.dumps(req_c), encoding="utf-8")
-            (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {}}), encoding="utf-8")
             (out_c / "state.json").write_text(
                 json.dumps({"frames": {"s1-1": {"cny": 0.1}, "s2-1": {"cny": 0.1}}, "segs": {}}),
                 encoding="utf-8",
@@ -13639,7 +13639,7 @@ class ShipPass1RedTeamFixesRegressionsTest(unittest.TestCase):
             out3 = root / "jobs" / "pd-order"
             (out3 / "inputs").mkdir(parents=True)
             (out3 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
-            (out3 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out3 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {}}), encoding="utf-8")
             (out3 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             pd_req = {
                 "kind": "film", "demo": False, "frames": "shot", "operation": "pipeline",
@@ -13756,7 +13756,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             out = root / "jobs" / "pd-retry"
             (out / "inputs").mkdir(parents=True)
             (out / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
-            (out / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {}}), encoding="utf-8")
             (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             req_path = out / "inputs" / "request.json"
             req_path.write_text(json.dumps({
@@ -13809,7 +13809,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             out2 = root / "jobs" / "pd-failed"
             (out2 / "inputs").mkdir(parents=True)
             (out2 / "inputs" / "film.json").write_text(json.dumps(film_doc), encoding="utf-8")
-            (out2 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False}), encoding="utf-8")
+            (out2 / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {}}), encoding="utf-8")
             (out2 / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             req2 = out2 / "inputs" / "request.json"
             req2.write_text(json.dumps({
@@ -15873,7 +15873,7 @@ class ShipPass3Batch2SecurityDowngradeRegressionsTest(unittest.TestCase):
                 '{"operation":"pipeline","_restore_operation":"frame","drain_only":true}',
                 encoding="utf-8",
             )
-            (out / "inputs" / "frame-edit.json").write_text('{"applied":false}', encoding="utf-8")
+            (out / "inputs" / "frame-edit.json").write_text('{"applied":false,"previous":{}}', encoding="utf-8")
         return out, record_path
 
     # Value: node warnings preserve the classifier's newline boundary and existing priority.
@@ -17020,7 +17020,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
         (out / "state.json").write_text('{"frames": {}, "segs": {}}', encoding="utf-8")
         pending_path = out / "inputs" / "frame-edit.json"
         pending_path.write_text(json.dumps({
-            "key": "s1-1", "applied": False, "submission_unknown": True, "task": None,
+            "key": "s1-1", "applied": False, "submission_unknown": True, "task": None, "previous": {},
         }), encoding="utf-8")
         before = pending_path.read_bytes()
         count, identifiers, blockers = prepare_downgrade(self.jobs.storage, dry_run=True)
