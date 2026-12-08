@@ -145,15 +145,15 @@ def valid_revision(value) -> bool:
 
 def is_reparse_or_symlink(path: Path | str) -> bool:
     """Return True if path is a POSIX symlink or Windows NTFS junction/symlink."""
-    if isinstance(path, Path):
-        if path.is_symlink():
-            return True
-    elif os.path.islink(path):
-        return True
-    is_junc = getattr(path, "is_junction", None)
-    if callable(is_junc):
-        return bool(is_junc())
     try:
+        if isinstance(path, Path):
+            if path.is_symlink():
+                return True
+        elif os.path.islink(path):
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc):
+            return bool(is_junc())
         st = os.lstat(path)
     except OSError:
         return False

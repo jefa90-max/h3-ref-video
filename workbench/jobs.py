@@ -945,7 +945,10 @@ _DEFAULT_WORKER_LOCKED = worker_locked
 
 def _probe_output_dir_state(path: Path) -> str:
     """Return 'dir', 'missing', or 'unreadable' without swallowing EACCES/ELOOP/EIO like Path.is_dir()."""
-    if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(path):
+    try:
+        if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(path):
+            return "unreadable"
+    except OSError:
         return "unreadable"
     try:
         st = os.stat(path)
