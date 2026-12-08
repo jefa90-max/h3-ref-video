@@ -1446,18 +1446,18 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             part1 = ("A" * 95 + "\n")
             part2 = ("B" * 95 + "\n")
             part3 = ("C" * 99 + "\n") * 50
-            log_path.write_text(part1, encoding="utf-8")
+            log_path.write_text(part1, encoding="utf-8", newline="\n")
             c1 = runner.read_log_chunk("log-1", offset=0, limit=100000)
             self.assertFalse(c1["reset"])
             self.assertIsNotNone(c1["generation"])
             self.assertEqual(c1["chunk"], part1)
-            with log_path.open("a", encoding="utf-8") as fh:
+            with log_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(part2)
             c2 = runner.read_log_chunk("log-1", offset=c1["next_offset"], limit=100000, generation=c1["generation"])
             self.assertFalse(c2["reset"])
             self.assertEqual(c2["generation"], c1["generation"])
             self.assertEqual(c2["chunk"], part2)
-            with log_path.open("a", encoding="utf-8") as fh:
+            with log_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(part3)
             c3 = runner.read_log_chunk("log-1", offset=c2["next_offset"], limit=100000, generation=c2["generation"])
             self.assertFalse(c3["reset"])
@@ -1466,7 +1466,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             # 2. Equal-size replacement changing first line forces reset=True.
             replaced = "Z" * (len(part1) - 1) + "\n" + part2 + part3
             self.assertEqual(len(replaced), len(part1 + part2 + part3))
-            log_path.write_text(replaced, encoding="utf-8")
+            log_path.write_text(replaced, encoding="utf-8", newline="\n")
             c_rot = runner.read_log_chunk("log-1", offset=c1["next_offset"], limit=100000, generation=c1["generation"])
             self.assertTrue(c_rot["reset"])
             self.assertNotEqual(c_rot["generation"], c1["generation"])
@@ -1474,7 +1474,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
 
             # 3. Single 150KB line with limit=100000 advances past line with truncation marker (even while running).
             big_line = ("X" * 150000) + "\nafter\n"
-            log_path.write_text(big_line, encoding="utf-8")
+            log_path.write_text(big_line, encoding="utf-8", newline="\n")
             c_big = runner.read_log_chunk("log-1", offset=0, limit=100000)
             self.assertIn("[line truncated:", c_big["chunk"])
             self.assertEqual(c_big["next_offset"], 150001)
@@ -1677,7 +1677,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             (f_out / "inputs" / "request.json").write_text(json.dumps({**req_film, "operation": "frame"}), encoding="utf-8")
             f_rec.update(status="paused", operation="frame")
             (f_out / "inputs" / "frame-edit.json").write_text(json.dumps({
-                "key": "s1-1", "task": "fe-paid-1", "applied": False,
+                "key": "s1-1", "revision": "a" * 32, "task": "fe-paid-1", "applied": False,
             }), encoding="utf-8")
             snap_fe_ret = runner.snapshot("film-act", include_logs=False)
             self.assertEqual(snap_fe_ret["recovery_action"], "retrieve_only")
@@ -1948,7 +1948,7 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
 
             # 3. GET /api/jobs/<id>?include_logs=0 does ZERO .log reads & invalidates summary cache.
             log_file = runner.storage / "jobs" / "job-of.log"
-            log_file.write_text("hello log\n", encoding="utf-8")
+            log_file.write_text("hello log\n", encoding="utf-8", newline="\n")
             with mock.patch.object(runner, "_open_safe_log_fd", side_effect=AssertionError("include_logs=0 must not open .log")):
                 g0 = client.get("/api/jobs/job-of?include_logs=0", headers={"Accept-Language": "en"})
             self.assertEqual(g0.status_code, 200)
@@ -4067,7 +4067,7 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
             log_path = runner.storage / "jobs" / "logeof1.log"
 
             # Case 1: "line1\npartial" on active job.
-            log_path.write_text("line1\npartial", encoding="utf-8")
+            log_path.write_text("line1\npartial", encoding="utf-8", newline="\n")
             r1 = runner.read_log_chunk("logeof1", offset=0, limit=4096)
             self.assertEqual(r1["chunk"], "line1\n")
             self.assertEqual(r1["next_offset"], 6)
@@ -4085,7 +4085,7 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
             self.assertFalse(r3["truncated"])
 
             # Case 3: Multi-chunk log with a line exceeding limit still paginates to EOF cleanly.
-            log_path.write_text("head\n" + ("X" * 5000) + "\ntail\n", encoding="utf-8")
+            log_path.write_text("head\n" + ("X" * 5000) + "\ntail\n", encoding="utf-8", newline="\n")
             off = 0
             gen = None
             steps = 0
@@ -4834,7 +4834,8 @@ class ShipReviewPass1FinalRegressionsTest(unittest.TestCase):
             (out_fr / "inputs" / "request.json").write_text(json.dumps(req_fr), encoding="utf-8")
             (out_fr / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             (out_fr / "inputs" / "frame-edit.json").write_text(
-                json.dumps({"key": "s1-1", "prompt": "edited", "downloaded": True, "task": None, "applied": False}),
+                json.dumps({"key": "s1-1", "revision": "a" * 32, "prompt": "edited",
+                            "downloaded": True, "task": None, "applied": False}),
                 encoding="utf-8",
             )
             rec_fr = {
@@ -5481,7 +5482,8 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
             }), encoding="utf-8")
             (out_fr / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             (out_fr / "inputs" / "frame-edit.json").write_text(
-                json.dumps({"key": "s1-1", "prompt": "edited", "downloaded": True, "task": None, "applied": False}),
+                json.dumps({"key": "s1-1", "revision": "a" * 32, "prompt": "edited",
+                            "downloaded": True, "task": None, "applied": False}),
                 encoding="utf-8",
             )
             rec_fr = {
@@ -8613,7 +8615,7 @@ class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCas
         with mock.patch.object(control, "_HOST_IS_DARWIN", False), \
              mock.patch.object(control.sys, "platform", "darwin"):
             norm = control._normalize_platform_root_alias(Path("/tmp/h3ref_linux_case/job"))
-            self.assertEqual(norm, Path("/tmp/h3ref_linux_case/job"))
+            self.assertEqual(norm, Path(os.path.normpath(os.path.abspath("/tmp/h3ref_linux_case/job"))))
 
         # 2. Windows /open-folder allows a resolved local verbatim ancestor junction, while still rejecting '..'.
         with tempfile.TemporaryDirectory() as td:
@@ -16774,7 +16776,8 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                     "frames": {"s1-2": {"submission_unknown": True, "task": None}}, "segs": {},
                 }), encoding="utf-8")
                 (out / "inputs" / "frame-edit.json").write_text(json.dumps({
-                    "key": "s1-1", "prompt": "Edited", "downloaded": True, "task": None, "applied": False,
+                    "key": "s1-1", "revision": "a" * 32, "prompt": "Edited",
+                    "downloaded": True, "task": None, "applied": False,
                 }), encoding="utf-8")
                 self.assertEqual(self.jobs.snapshot(identifier)["recovery_action"], "retrieve_only")
                 with mock.patch.object(self.jobs, "launch") as launch:
@@ -16955,7 +16958,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                                 drain_only=True, _restore_operation="rewrite_segment",
                                 segment=1, segment_revision="prelanding", rewrite_scope="missing")
         (out / "state.json").write_text(json.dumps({
-            "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
+            "frames": {}, "segs": {"1": {"task": "clip-task", "phase": "poll", "provider": "runninghub"}},
         }), encoding="utf-8")
         self._stage_segment(out, 1, {"cny": 0.5}, generated=True, previous={})
         staged_clips = out / "inputs/segment-prelanding/clips"

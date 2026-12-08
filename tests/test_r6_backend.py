@@ -464,7 +464,10 @@ class BackendRunSix(unittest.TestCase):
     def test_r6_duration_falls_back_only_for_empty_or_na_format_duration(self):
         for reported, expected, count in (("N/A", 8, 2), ("", 8, 2), ("0", 0, 1), ("8", 8, 1), ("nan", 0, 1)):
             with self.subTest(reported=reported), mock.patch.object(
-                media.subprocess, "run", side_effect=[mock.Mock(stdout=reported), mock.Mock(stdout="8")]
+                media.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess(["ffprobe"], 0, stdout=reported),
+                    subprocess.CompletedProcess(["ffprobe"], 0, stdout="8"),
+                ],
             ) as probe:
                 self.assertEqual(media.duration(self.clip), expected)
                 self.assertEqual(probe.call_count, count)

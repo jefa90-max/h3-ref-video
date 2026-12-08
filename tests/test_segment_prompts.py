@@ -1301,6 +1301,8 @@ class SegmentPrompts(unittest.TestCase):
                     pending = json.loads(pending_path.read_text())
                     pending.update(generated=True, publishing=False, applied=False, phase='publish')
                     write_json(pending_path, pending)
+                    staged = film.Job(case.out / 'inputs' / f'segment-{rev}')
+                    staged.put('segs', '1', task='generated', file='clips/seg2.mp4', cny=1)
                     expected_code = 'segment_publishing'
                 case.jobs.find(case.identifier).update(status='failed', operation='segment')
                 snap = case.client.get('/api/jobs/job-1').json

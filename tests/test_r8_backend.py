@@ -591,6 +591,7 @@ class RunEightBackendTests(unittest.TestCase):
             self.regenerate_segment()
         saved = film.Job(self.out).state["segs"]["0"]
         self.assertEqual((saved["cny"], saved["run_s"]), (1.5, 4))
+        self.assertIs(saved["unconfirmed_billing"]["prior_complete"], False)
 
     def test_d02_failed_edit_without_valid_revision_over_live_task_raises_and_keeps_edit_rev(self):
         self.job.put("frames", "s1-1", task="live", billed_task="live", cny=2)

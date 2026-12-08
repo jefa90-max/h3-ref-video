@@ -144,7 +144,7 @@ class RunSevenPassOneBackendTests(unittest.TestCase):
     def test_b03_queue_full_crash_backup_restored_before_redo(self):
         backup = self.clip.parent / ".submit-interrupted"
         backup.mkdir()
-        (backup / ".pending").write_text("h3-submit-pending\n0\n")
+        (backup / ".pending").write_bytes(b"h3-submit-pending\n0\n")
         (backup / self.clip.name).write_bytes(b"paid clip")
         self.job.put("segs", "0", file=None, submission_unknown=False)
         with film.hold_posix_worker_lock(self.out):

@@ -1706,7 +1706,8 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
 
     def test_downloaded_frame_ignores_pending_sibling_preflight_and_resume(self):
         request, _ = self.register_job(operation="frame")
-        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "downloaded": True, "prompt": "edited"})
+        self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": "a" * 32,
+                                                  "downloaded": True, "prompt": "edited"})
         self.write_json("state.json", {"frames": {"s1-2": {"task": "paid"}}})
         inputs.preflight({**request, "drain_only": True}, {})
         with mock.patch.object(self.runner, "launch"):
@@ -2456,8 +2457,11 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         self.assertTrue(path.is_file())
 
     def test_run3_linux_zombie_is_dead_for_stop_and_identity(self):
+        from types import SimpleNamespace
+
         proc_stat = "345 (worker (example)) Z " + " ".join(["1"] * 25)
-        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(os, "kill"), \
+        fake_os = SimpleNamespace(**{**vars(os), "name": "posix", "kill": mock.Mock()})
+        with mock.patch.object(jobs, "sys", SimpleNamespace(platform="linux")), mock.patch.object(jobs, "os", fake_os), \
              mock.patch.object(Path, "is_file", return_value=True), mock.patch.object(Path, "read_text", return_value=proc_stat):
             self.assertFalse(jobs.process_alive(345))
             self.assertIsNone(jobs.capture_process_identity(345))

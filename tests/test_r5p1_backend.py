@@ -375,14 +375,17 @@ class BackendPassOne(unittest.TestCase):
         extract.assert_not_called()
 
     def test_r5p2_resumed_poll_phase_does_not_adopt_old_clip(self):
-        (self.out / "clips/seg1.mp4").write_bytes(b"old clip")
+        clip = self.out / "clips/seg1.mp4"
+        clip.write_bytes(b"old clip")
         job = film.Job(self.out)
         job.put("segs", "0", task="paid", media_task="paid", phase="poll", provider="runninghub")
-        with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
+        with mock.patch.object(media, "duration", return_value=8.0), \
+             mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame"
         ) as extract, self.assertRaisesRegex(RuntimeError, "expired"):
             film._generate_segment(job, {}, {"idx": 0}, [])
         extract.assert_not_called()
+        self.assertTrue(clip.exists())
 
     def test_r5p2_resumed_download_phase_survives_poll_interruption(self):
         (self.out / "clips/seg1.mp4").write_bytes(b"paid clip")

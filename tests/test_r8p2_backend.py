@@ -145,11 +145,15 @@ class RunEightPassTwo(unittest.TestCase):
             ({"cny": 1}, {"cny": 1, "prior_cny": 2.0}),
             ({}, {"billing_complete": False}),
             ({"unconfirmed_billing": {"prior_complete": True}}, {"unconfirmed_billing": {"prior_complete": 1}}),
-            ({"cny": float("nan")}, {"cny": float("nan")}),
+            ({"cny": float("nan")}, {"cny": 0.0}),
+            ({"cny": float("nan")}, {"cny": None}),
         ):
             with self.subTest(previous=previous, live=live):
                 self.assertTrue(storyboard.frame_edit_conflicts_with_live({"previous": previous, "task": "paid"}, live))
         self.assertFalse(storyboard.frame_edit_conflicts_with_live({"previous": {"cny": 1}, "task": "paid"}, {"cny": 1.0}))
+        self.assertFalse(storyboard.frame_edit_conflicts_with_live(
+            {"previous": {"cny": float("nan")}, "task": "paid"}, {"cny": float("nan")},
+        ))
 
     def test_f05_delete_translates_input_directory_permission_errors(self):
         runner, _ = self.register()

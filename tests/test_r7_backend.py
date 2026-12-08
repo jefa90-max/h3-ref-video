@@ -177,7 +177,7 @@ class RunSevenBackendTests(unittest.TestCase):
                 backup = self.clip.parent / f".redo-{changed}"
                 backup.mkdir()
                 (backup / self.clip.name).write_bytes(b"saved video")
-                (backup / ".pending").write_text(f"h3-redo-pending\n{token}\n")
+                (backup / ".pending").write_bytes(f"h3-redo-pending\n{token}\n".encode("ascii"))
                 with film.hold_posix_worker_lock(self.out):
                     film.invalidate_segments(self.job, "shot", [])
                 self.assertEqual(self.clip.exists(), not changed)

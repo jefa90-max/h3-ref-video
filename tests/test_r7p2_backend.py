@@ -35,9 +35,9 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def backup(self, prefix, *, pending=None, committed=None, clip=False):
         path = Path(tempfile.mkdtemp(prefix=prefix, dir=self.clip.parent))
         if pending is not None:
-            (path / ".pending").write_text(pending)
+            (path / ".pending").write_text(pending, encoding="utf-8", newline="\n")
         if committed is not None:
-            (path / ".committed").write_text(committed)
+            (path / ".committed").write_text(committed, encoding="utf-8", newline="\n")
         if clip:
             (path / self.clip.name).write_bytes(b"old clip")
         return path
