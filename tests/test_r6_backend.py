@@ -186,6 +186,8 @@ class BackendRunSix(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "seg1.mp4"):
             prepare_downgrade._inspect_film(self.out, {"status": "succeeded"})
         self.clip.unlink()
+        self.job.state["segs"].clear()
+        self.job.save()
         self.stage_edit(cny=1, terminal_failed=True)
         with self.assertRaisesRegex(ValueError, "segment-edit|segment-edit/state"):
             prepare_downgrade._inspect_film(self.out, {"status": "succeeded"})
@@ -273,6 +275,8 @@ class BackendRunSix(unittest.TestCase):
 
     def test_r6_downgrade_blocks_cumulative_unapplied_billing(self):
         self.job.put("segs", "0", cny=1.25)
+        self.clip.write_bytes(b"live clip")
+        self.clip.with_name("seg1-last.jpg").write_bytes(b"tail")
         self.stage_edit(cny=0.25)
         with self.assertRaisesRegex(ValueError, "segment-edit"):
             prepare_downgrade._inspect_film(self.out, {"status": "succeeded"})

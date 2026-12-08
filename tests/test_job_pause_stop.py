@@ -16940,6 +16940,10 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
             "frames": {}, "segs": {"1": {"task": "clip-task", "provider": "runninghub"}},
         }), encoding="utf-8")
         self._stage_segment(out, 1, {"cny": 0.5}, generated=True, previous={})
+        staged_clips = out / "inputs/segment-prelanding/clips"
+        staged_clips.mkdir()
+        (staged_clips / "seg1.mp4").write_bytes(b"downloaded clip")
+        (staged_clips / "seg1-last.jpg").write_bytes(b"tail")
         pending_path = out / "inputs" / "segment-edit.json"
         before = pending_path.read_bytes()
 
@@ -17156,10 +17160,10 @@ class Run4PipelineRegressions(unittest.TestCase):
         pictures = {0: film.refs(script, planned[0], "shot")}
         job = film.Job(self.root)
         contents = image.read_bytes()
-        for status, previous, cost in (
-            ({"state": "failed", "error": "expired"}, {}, None),
-            ({"state": "done", "url": "unused", "cny": 0.25}, {}, 0.25),
-            ({"state": "failed", "error": "expired"}, {"file": str(image), "error": "timeout"}, None),
+        for status, previous, rescued in (
+            ({"state": "failed", "error": "expired", "expired": True}, {}, True),
+            ({"state": "done", "url": "unused", "cny": 0.25}, {}, False),
+            ({"state": "failed", "error": "expired"}, {"file": str(image), "error": "timeout"}, False),
         ):
             with self.subTest(status=status, previous=previous):
                 job.state["frames"] = {"s1-1": {"task": "accepted", **previous}}
@@ -17167,14 +17171,19 @@ class Run4PipelineRegressions(unittest.TestCase):
                      mock.patch.object(http, "download", side_effect=RuntimeError("download unavailable")):
                     failures = film.stage_frames(job, script, planned, pictures, resume_tasks=True)
                 rec = job.state["frames"]["s1-1"]
-                if previous:
+                if not rescued:
                     self.assertEqual(failures, ["s1-1"])
-                    self.assertTrue(rec["task_failed"])
+                    if previous:
+                        self.assertTrue(rec["task_failed"])
+                    else:
+                        self.assertIsNone(rec.get("file"))
+                        self.assertTrue(frames.task_pending(rec))
+                        self.assertEqual(rec["cny"], 0.25)
                 else:
                     self.assertEqual(failures, [])
                     self.assertEqual(rec["file"], str(image))
-                    self.assertEqual(rec["cny"], cost)
-                    self.assertEqual(rec["billing_complete"], cost is not None)
+                    self.assertIsNone(rec["cny"])
+                    self.assertFalse(rec["billing_complete"])
                 self.assertEqual(image.read_bytes(), contents)
 
     def test_run4_cli_redo_waiting_for_paid_clip_does_not_assemble(self):

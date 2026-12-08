@@ -648,6 +648,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                 state = self.write_json("state.json", {"segs": segments_state})
             tail = state.parent / "clips/seg1-last.jpg"
             tail.parent.mkdir()
+            tail.with_name("seg1.mp4").write_bytes(b"complete clip")
             for demo in (False, True):
                 with self.subTest(staged=staged, demo=demo, tail="missing"), self.assertRaisesRegex(ValueError, "seg1-last.jpg"):
                     pd._inspect_film(self.out, {**record, "demo": demo})
@@ -664,6 +665,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
             state.write_text(json.dumps({"segs": {"０": segments_state["0"]}}), encoding="utf-8")
             with self.subTest(staged=staged, tail="invalid index"), self.assertRaisesRegex(ValueError, "０"):
                 pd._inspect_film(self.out, record)
+            tail.with_name("seg1.mp4").unlink()
 
     def test_r5p2_downgrade_staged_frame_requires_billing_for_paid_jobs_only(self):
         from scripts import prepare_downgrade as pd
