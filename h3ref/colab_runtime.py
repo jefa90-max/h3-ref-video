@@ -154,6 +154,8 @@ _STRIPPED_PROJECT_SECRETS = (
     "NGROK_AUTHTOKEN",
 )
 _URL_RE = re.compile(r"(https://accounts\.google\.com/\S+)")
+_DRIVE_AUTH_URL_PREFIX = "https://accounts.google.com/"
+_MAX_DRIVE_AUTH_URL_CHARS = 8192
 _OAUTH_TOKEN_RE = re.compile(
     r"(?:ya29\.[^\s\"'&,}\\)]+|1//[^\s\"'&,}\\)]+|(?i:Bearer)\s+[^\s\"',}]+)"
 )
@@ -2256,9 +2258,16 @@ class ColabRuntimeManager:
         cli_crashed = threading.Event()
 
         def read_output():
-            buf = ""
             saw_rich_box_end = False
             saw_traceback = False
+
+            def _publish_drive_url(url_parts) -> None:
+                if 0 < len(url_parts) - 1 < _MAX_DRIVE_AUTH_URL_CHARS:
+                    with self._lock:
+                        if not st.drive_ack_event.is_set():
+                            st.auth_url = "".join(url_parts)
+                            st.active_state = "awaiting_drive_auth"
+                    prompted.set()
 
             def _emit_drive_line(text: str) -> None:
                 nonlocal saw_rich_box_end, saw_traceback
@@ -2269,14 +2278,7 @@ class ColabRuntimeManager:
                 )
                 if crashed:
                     cli_crashed.set()
-                m = _URL_RE.search(text)
-                if m:
-                    with self._lock:
-                        if not st.drive_ack_event.is_set():
-                            st.auth_url = m.group(1).strip()
-                            st.active_state = "awaiting_drive_auth"
-                    prompted.set()
-                elif "Press Enter after you have granted access" in text:
+                if "Press Enter after you have granted access" in text:
                     with self._lock:
                         if not st.drive_ack_event.is_set() and st.active_state != "awaiting_drive_auth":
                             st.active_state = "awaiting_drive_auth"
@@ -2292,8 +2294,21 @@ class ColabRuntimeManager:
                 overlap_len = 0
                 tail_win = ""
                 discarding = False
+                url_prefix = ""
+                url_parts: list[str] = []
                 while True:
                     ch = proc.stdout.read(1)
+                    if url_parts:
+                        if not ch or ch.isspace() or ch == "\x1b":
+                            _publish_drive_url(url_parts)
+                            url_parts.clear()
+                        elif len(url_parts) <= _MAX_DRIVE_AUTH_URL_CHARS:
+                            url_parts.append(ch)
+                    elif ch:
+                        url_prefix = (url_prefix + ch)[-len(_DRIVE_AUTH_URL_PREFIX):]
+                        if url_prefix == _DRIVE_AUTH_URL_PREFIX:
+                            url_parts.append(url_prefix)
+                            url_prefix = ""
                     if not ch:
                         if pending_head is not None:
                             _emit_drive_line(self._reader_line(pending_head + "".join(overlap_parts), truncated=True))

@@ -902,13 +902,31 @@ def safe_inputs_child(out_dir: Path | str, name: str) -> Path | None:
 
 
 _DIR_FD_SUPPORTS = getattr(os, "supports_dir_fd", set())
+
+
+def _supports_lstat_dir_fd() -> bool:
+    if os.lstat in _DIR_FD_SUPPORTS:
+        return True
+    if os.stat not in _DIR_FD_SUPPORTS:
+        return False
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.lstat(".", dir_fd=fd)
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, NotImplementedError):
+        return False
+
+
 _POSIX_TRAVERSAL_CAPABLE = bool(
     os.open in _DIR_FD_SUPPORTS
-    and os.lstat in _DIR_FD_SUPPORTS
     and os.unlink in _DIR_FD_SUPPORTS
     and os.mkdir in _DIR_FD_SUPPORTS
     and hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
+    and _supports_lstat_dir_fd()
 )
 _POSIX_DIR_FD_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.replace in _DIR_FD_SUPPORTS
 _POSIX_RENAME_AT_CAPABLE = _POSIX_TRAVERSAL_CAPABLE and os.rename in _DIR_FD_SUPPORTS

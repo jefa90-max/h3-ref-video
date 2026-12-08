@@ -10,7 +10,7 @@ from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
 from .inputs import plan_film
-from .jobs import _require_discardable_frame_edit, _valid_frame_key, write_json
+from .jobs import _frame_edit_has_billing, _require_discardable_frame_edit, _valid_frame_key, write_json
 
 
 def _is_drain_only(request) -> bool:
@@ -394,7 +394,8 @@ def save_frame_failure(request, pending, error, moderation_error):
     except OSError:
         staged_has_output = True
     pending_billing = dict(pending)
-    film.collapse_prior_billing(pending_billing, distinct=True)
+    raw_cny = frames.finite_nonnegative_number(pending.get("cny"))
+    film.collapse_prior_billing(pending_billing, distinct=True, has_output=staged_has_output)
     cny = frames.finite_nonnegative_number(pending_billing.get("cny"))
     incoming_complete = (pending_billing.get("billing_complete", True) is True
                          and (cny is not None or not (staged_has_output or pending_billing.get("cny") is not None)))
@@ -407,32 +408,57 @@ def save_frame_failure(request, pending, error, moderation_error):
     job = film.Job(out)
     with job.lock:
         entry = job.state["frames"].setdefault(pending["key"], {})
-        film.collapse_prior_billing(entry)
         frame_rel = f"frames/{pending['key']}.png"
         try:
             has_live_frame = control.require_nonempty_regular_file(out, frame_rel)
         except OSError:
             has_live_frame = True
-        already_billed = (entry.get("billed_task") == task if task else
-                          control.valid_revision(revision) and entry.get("billed_edit_revision") == revision)
+        film.collapse_prior_billing(entry, has_output=has_live_frame)
+        other_live = ((frames.task_pending(entry) and entry.get("task") != task)
+                      or (entry.get("submission_unknown") and not entry.get("task")))
+        bill_by_task = bool(task and not other_live and entry.get("billed_task") in (None, task))
+        billed_revision = control.valid_revision(revision) and entry.get("billed_edit_revision") == revision
+        unconfirmed = entry.get("unconfirmed_billing")
+        unconfirmed = dict(unconfirmed) if isinstance(unconfirmed, dict) else {}
+        late_charge = billed_revision and raw_cny is not None and unconfirmed.get("edit_revision") == revision
+        already_billed = (bool(task and entry.get("billed_task") == task)
+                          or (billed_revision and not late_charge))
+        previous = {**entry}
+        if not previous.get("file") and has_live_frame:
+            previous["file"] = frame_rel
+        incoming = {"cny": raw_cny if billed_revision else cny, "billing_complete": incoming_complete}
         if has_billing and not already_billed:
-            previous = {**entry, "file": frame_rel} if not entry.get("file") and has_live_frame else entry
-            entry.update(film.accumulate_billing(previous, {"cny": cny, "billing_complete": incoming_complete}))
-            if task:
+            if cny is not None and not bill_by_task and not control.valid_revision(revision):
+                raise InputError("frame_operation")
+            entry.update(film.accumulate_billing(previous, incoming))
+            if bill_by_task and raw_cny is not None:
                 entry["billed_task"] = task
-            elif control.valid_revision(revision):
+                if unconfirmed.get("task") == task:
+                    unconfirmed.pop("task", None)
+                    unconfirmed.pop("prior_complete", None)
+            elif control.valid_revision(revision) and (cny is not None or not task):
                 entry["billed_edit_revision"] = revision
+                if task and raw_cny is None:
+                    # Only the historical charge was transferred. A later poll may price the edit.
+                    unconfirmed["edit_revision"] = revision
+            if late_charge:
+                unconfirmed.pop("edit_revision", None)
         elif not incoming_complete:
             entry["billing_complete"] = False
-        pending_unconfirmed = entry.get("unconfirmed_billing")
-        if isinstance(pending_unconfirmed, dict) and not incoming_complete:
-            entry["unconfirmed_billing"] = {**pending_unconfirmed, "prior_complete": False}
+        if unconfirmed.get("task") and not film.accumulate_billing(
+            {**previous, "billing_complete": True}, incoming if not already_billed else {"billing_complete": incoming_complete}
+        )["billing_complete"]:
+            unconfirmed["prior_complete"] = False
+        if unconfirmed:
+            entry["unconfirmed_billing"] = unconfirmed
+        else:
+            entry.pop("unconfirmed_billing", None)
         if (not entry.get("file") and not has_live_frame
                 and (has_billing or entry.get("cny") is not None or entry.get("billing_complete") is False)):
             entry["file"] = None
-        if task or not (frames.task_pending(entry) or (entry.get("submission_unknown") and not entry.get("task"))):
+        if not other_live:
             entry.update(error=error, task=task, task_failed=True,
-                         moderation_error=moderation_error, failed_prompt=pending["prompt"], **recovered)
+                         moderation_error=moderation_error, failed_prompt=pending.get("prompt", ""), **recovered)
         job.save(durable=True)
 
 
@@ -468,7 +494,7 @@ def regenerate(request):
             staged_has_output = control.require_nonempty_regular_file(out, Path("inputs") / temporary.name)
         except OSError as exc:
             raise InputError("frame_operation") from exc
-        if staged_has_output:
+        if staged_has_output or _frame_edit_has_billing(pending):
             raise InputError("frame_operation")
     script, _, _, descriptions = plan(
         request, check_images=False,
@@ -482,7 +508,7 @@ def regenerate(request):
 
     settled_cny = None
 
-    def settle(cny):
+    def settle(cny, *, failed=False):
         nonlocal settled_cny
         value = frames.finite_nonnegative_number(cny)
         if value is not None:
@@ -583,10 +609,12 @@ def regenerate(request):
         if has_backup:
             previous["file"] = str(target)
     incoming = {**pending, "downloaded": True}
+    raw_cny = frames.finite_nonnegative_number(pending.get("cny"))
+    task = pending.get("task")
     film.collapse_prior_billing(incoming, distinct=True)
     billing = film.accumulate_billing(previous, incoming)
     updated = {**previous, **billing, "prompt": pending["prompt"], "file": str(target), "task": pending.get("task"),
-               "billed_task": pending.get("task"), "revision": pending["revision"],
+               "billed_task": task if raw_cny is not None else None, "revision": pending["revision"],
                "error": None, "moderation_error": None, "failed_prompt": None, "task_failed": False}
     film.clear_prior_billing(updated)
     updated.pop("unconfirmed_billing", None)
@@ -607,6 +635,12 @@ def regenerate(request):
             # Keep metadata added since the edit was staged while dropping settled billing markers.
             entry = {**job.state["frames"].get(pending["key"], {}), **updated}
             film.clear_prior_billing(entry)
+            entry.pop("unconfirmed_billing", None)
+            if task and raw_cny is None:
+                prior_edit = {field: pending[field] for field in ("prior_cny", "prior_billing_complete") if field in pending}
+                film.collapse_prior_billing(prior_edit)
+                prior_complete = film.accumulate_billing(previous, prior_edit)["billing_complete"]
+                entry["unconfirmed_billing"] = {"task": task, "prior_complete": prior_complete}
             job.state["frames"][pending["key"]] = entry
             job.save(durable=True)
     record(applied=True, **recovered)

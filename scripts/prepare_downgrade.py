@@ -285,10 +285,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
     if state:
         task = state.get("task")
         cny = state.get("cny")
-        if task and not has_output and (
-            any(state.get(field) is not None for field in ("cny", "coins", "run_s"))
-            or state.get("billing_complete") is False
-        ):
+        if not has_output and _requires_billed_media(state):
             raise ValueError(_downgrade_message("downgrade_incomplete_billing", location="state.json"))
         if clip_exists and ((state.get("terminal_failed") and (cny is not None or state.get("file")))
                             or (not has_output and cny is not None)):
@@ -329,7 +326,27 @@ def _check_record_billing(record: dict, location: str, *, has_output: bool = Fal
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
 
 
-def _check_downgrade_segment_tails(root: Path, records: dict | None, location: str) -> None:
+def _requires_billed_media(record: dict, *, segment=True) -> bool:
+    metrics = ("cny", "coins", "run_s") if segment else ("cny",)
+    return (bool(record.get("task")) or "file" not in record) and (
+        record.get("billing_complete") is False or any(record.get(field) is not None for field in metrics)
+    )
+
+
+def _check_downgrade_frame_media(root: Path, records: dict | None) -> None:
+    for key, rec in (records or {}).items():
+        if not _requires_billed_media(rec, segment=False):
+            continue
+        location = f"state.json:frames.{key}"
+        try:
+            has_output = control.require_nonempty_regular_file(root, f"frames/{key}.png")
+        except OSError as exc:
+            raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location)) from exc
+        if frames.task_pending(rec) or not has_output:
+            raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
+
+
+def _check_downgrade_segment_tails(root: Path, records: dict | None, location: str, *, demo=False) -> None:
     if records is None:
         return
     if not isinstance(records, dict) or any(
@@ -337,17 +354,19 @@ def _check_downgrade_segment_tails(root: Path, records: dict | None, location: s
     ):
         raise ValueError(f"{location} is unreadable; inspect before downgrading")
     for idx, rec in records.items():
-        if not (rec.get("file") or rec.get("cny") is not None or rec.get("billing_complete") is False):
+        requires_media = not demo and _requires_billed_media(rec)
+        if not (rec.get("file") or rec.get("cny") is not None or rec.get("billing_complete") is False or requires_media):
             continue
         if not idx.isascii() or not idx.isdecimal():
             raise ValueError(f"{location} has an invalid segment index {idx!r}; inspect before downgrading")
         number = int(idx) + 1
         clip = f"clips/seg{number}.mp4"
-        if rec.get("cny") is not None or rec.get("file"):
+        if rec.get("cny") is not None or rec.get("file") or requires_media:
             try:
                 fd, st = control.open_safe_regular_file(root, clip)
             except FileNotFoundError:
-                pass
+                if requires_media:
+                    raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=f"{location}.{idx}")) from None
             except OSError as exc:
                 raise ValueError(_downgrade_message("segment_media", path=root / clip)) from exc
             else:
@@ -385,7 +404,9 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     live_frames = (state or {}).get("frames")
     live_segments = (state or {}).get("segs")
     _check_downgrade_billing(live_frames, "state.json:frames", demo=demo)
-    _check_downgrade_segment_tails(out_dir, live_segments, "state.json:segs")
+    if not demo:
+        _check_downgrade_frame_media(out_dir, live_frames)
+    _check_downgrade_segment_tails(out_dir, live_segments, "state.json:segs", demo=demo)
     _check_downgrade_billing(live_segments, "state.json:segs", demo=demo)
     if frame_edit and not frame_edit.get("applied"):
         try:
@@ -486,7 +507,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         if staged is not None:
             staged_segments = staged.get("segs")
             staged_location = f"inputs/segment-{rev}/state.json:segs"
-            _check_downgrade_segment_tails(staged_path.parent, staged_segments, staged_location)
+            _check_downgrade_segment_tails(staged_path.parent, staged_segments, staged_location, demo=demo)
             _check_downgrade_billing(staged_segments, staged_location, demo=demo)
             _check_downgrade_billing(staged.get("frames"), f"inputs/segment-{rev}/state.json:frames", demo=demo)
             if not demo and any(

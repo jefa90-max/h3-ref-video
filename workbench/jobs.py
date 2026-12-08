@@ -979,8 +979,12 @@ def _job_locale(record, request) -> str:
     return lang if isinstance(lang, str) and lang in MESSAGES else "en"
 
 
-def _record_billing_complete(record, *, has_output: bool | None = None) -> bool:
-    if not isinstance(record, dict) or record.get("billing_complete", True) is not True:
+def _record_billing_complete(record, *, has_output: bool | None = None, segment=False) -> bool:
+    if not isinstance(record, dict):
+        return False
+    record = dict(record)
+    film.collapse_prior_billing(record, segment=segment, has_output=bool(has_output))
+    if record.get("billing_complete", True) is not True:
         return False
     cny = record.get("cny")
     if cny is None:
@@ -1027,7 +1031,7 @@ def _film_billing_complete(out, frame_records, segment_records, *, demo=False) -
                 if present:
                     output_ids.add(identifier)
         if not output_ids.issubset(records) or not all(
-            _record_billing_complete(rec, has_output=True if identifier in output_ids else None)
+            _record_billing_complete(rec, has_output=True if identifier in output_ids else None, segment=directory == "clips")
             for identifier, rec in records.items()
         ):
             return False
@@ -1059,8 +1063,12 @@ def _frame_edit_has_billing(pending) -> bool:
             or film.has_prior_billing(pending))
 
 
+def _frame_edit_blocks_discard(edit) -> bool:
+    return bool(edit.get("downloaded") or (edit.get("submission_unknown") and not edit.get("task")))
+
+
 def _require_discardable_frame_edit(out, pending, error_code):
-    if not _valid_frame_key(pending.get("key")):
+    if not _valid_frame_key(pending.get("key")) or _frame_edit_blocks_discard(pending):
         raise InputError(error_code)
     try:
         staged = _pending_frame_has_output(out, pending.get("revision"))
@@ -1088,26 +1096,30 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     frame_cny = 0.0
     if frame_edit and not frame_edit.get("applied"):
         frame_edit = dict(frame_edit)
-        film.collapse_prior_billing(frame_edit, distinct=True)
+        raw_cny = frames.finite_nonnegative_number(frame_edit.get("cny"))
         revision = frame_edit.get("revision")
         try:
             has_output = _pending_frame_has_output(out, revision)
         except (OSError, ValueError):
             complete = False
         else:
+            film.collapse_prior_billing(frame_edit, distinct=True, has_output=bool(has_output))
             complete = _record_billing_complete(frame_edit, has_output=has_output)
             frame_records = state.get("frames")
             frame_name = frame_edit.get("key")
             live = frame_records.get(frame_name) if isinstance(frame_records, dict) and isinstance(frame_name, str) else None
+            billed_revision = isinstance(live, dict) and control.valid_revision(revision) and live.get("billed_edit_revision") == revision
+            unconfirmed = live.get("unconfirmed_billing") if billed_revision else None
+            late_charge = raw_cny is not None and isinstance(unconfirmed, dict) and unconfirmed.get("edit_revision") == revision
             already_counted = isinstance(live, dict) and (
                 (revision is not None and live.get("revision") == revision)
                 or ((frame_edit.get("task_failed") or frame_edit.get("moderation_error")) and (
-                    live.get("billed_task") == frame_edit["task"] if frame_edit.get("task") else
-                    control.valid_revision(revision) and live.get("billed_edit_revision") == revision
+                    (frame_edit.get("task") and live.get("billed_task") == frame_edit["task"])
+                    or (billed_revision and not late_charge)
                 ))
             )
             if not already_counted:
-                frame_cny, cost_bad = _safe_finite_float(frame_edit.get("cny"))
+                frame_cny, cost_bad = _safe_finite_float(raw_cny if late_charge else frame_edit.get("cny"))
                 complete &= not cost_bad
         complete &= not _safe_finite_float(frame_edit.get("run_s"))[1]
 
@@ -1137,16 +1149,16 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
         return False, frame_cny, 0.0, 0.0
     target = str(number - 1)
     staged_records = {identifier: dict(rec) for identifier, rec in staged_records.items()}
-    for rec in staged_records.values():
-        film.collapse_prior_billing(rec, segment=True)
     pending = staged_records.get(target, {})
     edit_has_output = bool(segments._staged_publication_pending(edit, pending) or clip_present)
+    for identifier, rec in staged_records.items():
+        film.collapse_prior_billing(rec, segment=True, has_output=identifier == target and edit_has_output)
     if edit_has_output and target not in staged_records:
         return False, frame_cny, 0.0, 0.0
     already_counted = (live.get("revision") == edit["revision"]
                        or segments.failed_staged_billing_transferred(live, edit, pending))
     complete &= all(
-        _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None)
+        _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None, segment=True)
         and not _safe_finite_float(rec.get("run_s"))[1]
         for identifier, rec in staged_records.items()
     )
@@ -1373,7 +1385,8 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tupl
     state = state or {}
 
     def bad_billing(record):
-        return any(_safe_finite_float(record.get(field))[1] for field in ("cny", "run_s"))
+        return any(_safe_finite_float(record.get(field))[1]
+                   for field in ("cny", "run_s", "prior_cny", "prior_run_s", "prior_coins"))
 
     if kind == "one":
         if control.is_reparse_or_symlink(out / "clip.mp4"):
@@ -1476,7 +1489,9 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tupl
                 "provider": "apimart", "state": "task_pending",
                 "task_id": str(frame_edit["task"]), "file": "inputs/frame-edit.json",
             })
-        elif staged_frame and not (frame_edit.get("task_failed") or frame_edit.get("moderation_error")):
+        elif (staged_frame or (not demo and _frame_edit_has_billing(frame_edit))) and not (
+            frame_edit.get("task_failed") or frame_edit.get("moderation_error")
+        ):
             blocking.append({
                 "kind": "frame_edit", "key_or_number": fkey,
                 "provider": "apimart", "state": "downloaded",
@@ -1612,6 +1627,8 @@ def _frame_edit_safe_to_route_away(edit, bad, *, out_dir=None):
         return False
     if not edit or edit.get("applied"):
         return True
+    if _frame_edit_blocks_discard(edit):
+        return False
     staged = None
     if out_dir is not None:
         try:
@@ -1623,9 +1640,7 @@ def _frame_edit_safe_to_route_away(edit, bad, *, out_dir=None):
             not _frame_edit_has_billing(edit) or bool(edit.get("task")) or control.valid_revision(edit.get("revision"))
         )
     return not (
-        staged or edit.get("downloaded") or _frame_edit_has_billing(edit)
-        or (edit.get("submission_unknown") and not edit.get("task"))
-        or frame_edit_task_pending(edit)
+        staged or _frame_edit_has_billing(edit) or frame_edit_task_pending(edit)
     )
 
 
@@ -2871,7 +2886,7 @@ class Jobs:
             if record["kind"] == "one":
                 result["cost"]["video_cny"] = offline_cost
         if record["kind"] == "one":
-            one_state = context["state"] if isinstance(context.get("state"), dict) else {}
+            one_state = dict(context["state"]) if isinstance(context.get("state"), dict) else {}
             if record["status"] in ACTIVE_STATUSES and isinstance(one_state.get("live_progress"), dict):
                 result["live_progress"] = dict(one_state["live_progress"])
             if out_is_dir:
@@ -2889,8 +2904,9 @@ class Jobs:
                 else:
                     one_clip = _probe_nonempty_regular_file(out, "clip.mp4")
                     billing_complete = one_clip is not None and _record_billing_complete(
-                        one_state, has_output=bool(one_state.get("file") or one_clip),
+                        one_state, has_output=bool(one_state.get("file") or one_clip), segment=True,
                     )
+            film.collapse_prior_billing(one_state, segment=True)
             raw_cny, bad_cny = _safe_finite_float(one_state.get("cny"))
             raw_run_s, bad_run_s = _safe_finite_float(one_state.get("run_s"))
             billing_unreadable |= bad_cny or bad_run_s
@@ -3070,6 +3086,8 @@ class Jobs:
             frames_sum = 0.0
             for r in (raw_frames_state or {}).values():
                 if isinstance(r, dict):
+                    r = dict(r)
+                    film.collapse_prior_billing(r)
                     val, bad = _safe_finite_float(r.get("cny"))
                     billing_unreadable |= bad
                     frames_sum += val
@@ -3085,6 +3103,8 @@ class Jobs:
             gpu_sum = 0.0
             for r in (raw_segs_state or {}).values():
                 if isinstance(r, dict):
+                    r = dict(r)
+                    film.collapse_prior_billing(r, segment=True)
                     val_cny, bad_cny = _safe_finite_float(r.get("cny"))
                     val_gpu, bad_gpu = _safe_finite_float(r.get("run_s"))
                     billing_unreadable |= bad_cny or bad_gpu
@@ -3148,7 +3168,10 @@ class Jobs:
                     number=pending_seg.get('number'),
                 )
                 and not (pending_staged.get('submission_unknown') and not pending_staged.get('task'))
-                and not segments._staged_clip_uncommitted(pending_staged)
+                and not segments._staged_clip_uncommitted(
+                    pending_staged, staged_dir=control.safe_staged_dir(out, pending_seg.get('revision')),
+                    number=pending_seg.get('number'), demo=saved.get('demo'),
+                )
                 and (
                     (pending_staged.get('terminal_failed') and (has_inflight_sibling or (pending_has_clip and has_runnable_clipless_sibling)))
                     or (record['status'] in RESUMABLE_STATUSES and not pending_staged.get('task')
@@ -3394,7 +3417,9 @@ class Jobs:
             state = state or {}
             cost_bad = bool(state_bad or dir_bad)
             if record["kind"] == "one":
-                val, bad = _safe_finite_float(state.get("cny"))
+                totals = dict(state)
+                film.collapse_prior_billing(totals, segment=True)
+                val, bad = _safe_finite_float(totals.get("cny"))
                 cost_bad = cost_bad or bad
                 cost_cny = round(val, 4)
                 if record.get("demo"):
@@ -3402,7 +3427,7 @@ class Jobs:
                 else:
                     one_clip = _probe_nonempty_regular_file(out, "clip.mp4")
                     billing_complete = one_clip is not None and _record_billing_complete(
-                        state, has_output=bool(state.get("file") or one_clip),
+                        state, has_output=bool(state.get("file") or one_clip), segment=True,
                     )
             elif not record.get("demo"):
                 raw_fr = state.get("frames")
@@ -3416,12 +3441,16 @@ class Jobs:
                 fr = 0.0
                 for r in (raw_fr or {}).values():
                     if isinstance(r, dict):
+                        r = dict(r)
+                        film.collapse_prior_billing(r)
                         val, bad = _safe_finite_float(r.get("cny"))
                         cost_bad = cost_bad or bad
                         fr += val
                 vid = 0.0
                 for r in (raw_sg or {}).values():
                     if isinstance(r, dict):
+                        r = dict(r)
+                        film.collapse_prior_billing(r, segment=True)
                         val, bad = _safe_finite_float(r.get("cny"))
                         cost_bad = cost_bad or bad
                         vid += val

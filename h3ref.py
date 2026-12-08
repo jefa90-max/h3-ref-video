@@ -35,7 +35,7 @@ from h3ref.i18n import message  # noqa: E402
 
 
 def cmd_one(a):
-    out = Path(a.out).resolve()
+    out = film.validated_job_dir(Path(a.out))
     out.mkdir(parents=True, exist_ok=True)
     with film.hold_posix_worker_lock(out):
         _cmd_one_locked(a, out)
@@ -169,8 +169,9 @@ def _cmd_one_locked(a, out: Path):
         try:
             save(durable=True)
         except BaseException:
-            st.clear()
-            st.update(before_accept)
+            if not film.accepted_task_saved(state_file, task):
+                st.clear()
+                st.update(before_accept)
             try:
                 print(f"Accepted task {task} for clip.mp4; state save failed", file=sys.stderr)
             except OSError:
@@ -269,6 +270,8 @@ def _cmd_one_locked(a, out: Path):
                and not res.get("moderation_failed") and not frames.is_moderation_error(res.get("error"))
                and control.require_nonempty_regular_file(out, clip.name) else 0)
         if dur <= 0:
+            if incoming["cny"] is None and st.get("billing_complete") is False:
+                incoming["billing_complete"] = False
             billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
             film.clear_prior_billing(st)
             st.update(file=None, terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
@@ -283,9 +286,9 @@ def _cmd_one_locked(a, out: Path):
         billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
         film.clear_prior_billing(st)
         has_clip = control.has_nonempty_regular_file(out, clip.name)
-        if prior_phase in (None, "download") and not had_prior and st.get("file") == str(clip) and has_clip:
+        if not saw_running and st.get("phase") in (None, "download") and not had_prior and st.get("file") == str(clip) and has_clip:
             st["media_task"] = st["task"]
-        if prior_phase == "poll" or had_prior or not film.video_download_recorded(st) or not has_clip:
+        if saw_running or st.get("phase") == "poll" or prior_phase == "poll" or had_prior or not film.video_download_recorded(st) or not has_clip:
             st["file"] = None
         st.update(phase="download", **billing)
         save(durable=True)
@@ -352,7 +355,7 @@ def main():
         try:
             cmd_one(a)
         except control.JobPaused as exc:
-            control.emit_paused_diagnostic(exc, job_dir=Path(a.out).resolve())
+            control.emit_paused_diagnostic(exc, job_dir=control._normalize_platform_root_alias(Path(a.out)))
             raise SystemExit(control.EXIT_CODE_PAUSED) from exc
     elif a.cmd == "preflight":
         raise SystemExit(preflight.cli(sys.argv[2:]))
@@ -365,7 +368,7 @@ def main():
                 drain_only=(os.environ.get("H3_DRAIN_ONLY") == "1"),
             )
         except control.JobPaused as exc:
-            control.emit_paused_diagnostic(exc, job_dir=a.job.resolve())
+            control.emit_paused_diagnostic(exc, job_dir=control._normalize_platform_root_alias(a.job))
             raise SystemExit(control.EXIT_CODE_PAUSED) from exc
         except film.FilmValidationError as exc:
             raise SystemExit(str(exc)) from exc

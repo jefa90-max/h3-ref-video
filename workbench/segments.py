@@ -468,9 +468,9 @@ def _transfer_failed_staged_billing(live, pending, staged, *, out=None):
     committed_legacy_clip = has_live_clip and not unrecorded_task and not live.get('file')
     previous = {**live, 'file': live.get('file') or (clip_path if committed_legacy_clip else None)}
     incoming = dict(staged)
-    film.collapse_prior_billing(incoming, segment=True)
     if has_staged_clip and not incoming.get('file'):
         incoming['file'] = clip_path
+    film.collapse_prior_billing(incoming, segment=True)
     if film.has_prior_billing(live):
         for field in ('cny', 'coins', 'run_s'):
             if live.get(f'prior_{field}') is not None:
@@ -483,8 +483,18 @@ def _transfer_failed_staged_billing(live, pending, staged, *, out=None):
     if film.has_prior_billing(live):
         live.update({f'prior_{field}': value for field, value in totals.items()})
     pending_billing = live.get('unconfirmed_billing')
-    if isinstance(pending_billing, dict) and not film.accumulate_billing({}, incoming, segment=True)['billing_complete']:
-        live['unconfirmed_billing'] = {**pending_billing, 'prior_complete': False}
+    if isinstance(pending_billing, dict):
+        prior = pending_billing.get('prior')
+        prior_totals = film.accumulate_billing(
+            {**previous, 'billing_complete': not (committed_legacy_clip and live.get('cny') is None)},
+            incoming, segment=True,
+        )
+        live['unconfirmed_billing'] = {
+            **pending_billing,
+            'prior_complete': pending_billing.get('prior_complete') is True and prior_totals['billing_complete'],
+            **({'prior': {f: v for f, v in film.accumulate_billing(prior, incoming, segment=True).items() if f != 'billing_complete'}}
+               if isinstance(prior, dict) else {}),
+        }
     live.update(totals)
     if not has_live_clip or unrecorded_task:
         live['file'] = None
@@ -1290,15 +1300,17 @@ def view(request, artifacts, editable, *, context=None, editable_numbers=None):
         attempted = staged if pending else record
         unknown = bool((record.get('submission_unknown') and not record.get('task'))
                        or (staged.get('submission_unknown') and not staged.get('task')))
+        staged_dir = control.safe_staged_dir(out, pending.get('revision')) if pending else None
         staged_task_pending = bool(pending and staged_task_unresolved(
-            staged, staged_dir=control.safe_staged_dir(out, pending.get('revision')), number=number,
+            staged, staged_dir=staged_dir, number=number,
         ))
         task_pending = staged_task_pending or task_unresolved(
             record, out_dir=out, clip_path=f'clips/seg{number}.mp4',
         )
         publishing = bool(pending and (staged_clip_ready(pending, staged, out_dir=out)
                                        or _staged_publication_pending(pending, staged)
-                                       or (not staged_task_pending and _staged_clip_uncommitted(staged))))
+                                       or (not staged_task_pending and _staged_clip_uncommitted(
+                                           staged, staged_dir=staged_dir, number=number, demo=request.get("demo")))))
         live_pending = bool(pending and (publishing or task_pending or unknown))
         rw_active = bool(rw_pending and not live_pending)
         error = (rw_pending.get('error') if rw_active else None) or pending.get('error') or rw_pending.get('error') or attempted.get('error') or unapplied.get('error')
@@ -1805,13 +1817,23 @@ def _regenerate(request):
         publish_file(source, path)
     active = film.Job(out)
     staged_rec = staged.state["segs"][index]
-    billing = film.accumulate_billing(previous, {**staged_rec, "file": str(candidate)}, segment=True)
+    incoming = {**staged_rec, "file": str(candidate)}
+    film.collapse_prior_billing(incoming, segment=True)
+    billing = film.accumulate_billing(previous, incoming, segment=True)
     if request.get("demo"):
         billing["billing_complete"] = True
     published = {**staged_rec, **billing, "file": str(target), "revision": pending["revision"], "error": None}
+    if frames.finite_nonnegative_number(staged_rec.get("cny")) is None and "billed_task" in published:
+        published["billed_task"] = None
     pending_billing = published.get("unconfirmed_billing")
-    if isinstance(pending_billing, dict) and not film.accumulate_billing(previous, {}, segment=True)["billing_complete"]:
-        published["unconfirmed_billing"] = {**pending_billing, "prior_complete": False}
+    if isinstance(pending_billing, dict):
+        prior = pending_billing.get("prior")
+        prior_totals = film.accumulate_billing(previous, prior if isinstance(prior, dict) else {}, segment=True)
+        published["unconfirmed_billing"] = {
+            **pending_billing,
+            "prior_complete": pending_billing.get("prior_complete") is True and prior_totals["billing_complete"],
+            **({"prior": {f: prior_totals.get(f) for f in ("cny", "coins", "run_s")}} if isinstance(prior, dict) else {}),
+        }
     film.clear_prior_billing(published)
     published.pop("phase", None)
     published.pop("error_code", None)
@@ -1820,7 +1842,8 @@ def _regenerate(request):
     try:
         film._recover_segment_submit_backups(out, index)
     except OSError as exc:
-        print(message("film_assembly_cleanup_failed", path=target, detail=exc), file=sys.stderr)
+        with use_lang(request["lang"]):
+            print(film.message("film_assembly_cleanup_failed", path=target, detail=exc), file=sys.stderr)
     film._retire_submit_backups(target, key=index, duration=duration)
     reconcile_pending_prompt_rewrite(out, clear_number=number)
     pending.update(
@@ -1872,7 +1895,10 @@ def _require_unlocked_pending_edit(request, context, *, publishing_error=True):
         pending = context['pending']
         staged = context.get('staged') or {}
         out = Path(request['output_dir'])
-        if publishing_error and (staged_clip_ready(pending, staged, out_dir=out) or _staged_clip_uncommitted(staged)):
+        if publishing_error and (staged_clip_ready(pending, staged, out_dir=out) or _staged_clip_uncommitted(
+            staged, staged_dir=control.safe_staged_dir(out, pending.get("revision")),
+            number=pending.get("number"), demo=request.get("demo"),
+        )):
             raise InputError('segment_publishing', number=pending['number'])
         raise InputError('segment_locked', number=pending['number'])
 
@@ -2151,6 +2177,7 @@ def prepare_rewrite_prompts(request, scope='missing', *, defer_unlink=False):
         raise InputError('segment_value', field='scope', value=json.dumps(scope, ensure_ascii=False)[:100],
                          expected=message('segment_expected_scope', request['lang']))
     out = Path(request['output_dir'])
+    film._recover_redo_backups(out, out / "state.json")
     context = read_context(request)
     _ensure_no_locked_segments(request, context)
     planned = plan_film(request['film']['shots'])
@@ -2240,8 +2267,9 @@ def prepare_rewrite_prompts(request, scope='missing', *, defer_unlink=False):
 
 
 def _execute_rewrite_targets(request):
-    require_committed_publication(request)
     out = Path(request['output_dir'])
+    film._recover_redo_backups(out, out / "state.json")
+    require_committed_publication(request)
     plan_path = out / 'inputs' / 'prompt-rewrite.json'
     plan_data = read_json(plan_path, {})
     if not plan_data or plan_data.get('revision') != request.get('segment_revision') or not isinstance(plan_data.get('targets'), list):

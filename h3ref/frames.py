@@ -352,7 +352,8 @@ def poll(task: str) -> dict:
         if is_moderation_error(st.get("error") or out):
             raise ContentPolicyError(json.dumps(st, ensure_ascii=False))
         if http_status == 404:
-            return {"state": "failed", "error": json.dumps(out, ensure_ascii=False)[:300], "moderation_failed": False}
+            return {"state": "failed", "error": json.dumps(out, ensure_ascii=False)[:300],
+                    "moderation_failed": False, "expired": True}
         raise RuntimeError(f"APIMart poll HTTP {http_status}: {json.dumps(out, ensure_ascii=False)[:260]}")
     bad_code = isinstance(out.get("code"), int) and out["code"] not in (0, 200)
     gateway_error = not has_data and not st.get("id") and raw_status == "error"
@@ -365,10 +366,11 @@ def poll(task: str) -> dict:
             err_code = err_payload.get("code") if isinstance(err_payload, dict) else out.get("code")
             detail = json.dumps(err_payload, ensure_ascii=False) if isinstance(err_payload, dict) else str(err_payload)
             low_detail = detail.lower()
-            if err_code in (404, "not_found", "task_not_found") or any(
-                tok in low_detail for tok in ("not exist", "not found", "cancelled", "canceled", "expired")
-            ):
-                return {"state": "failed", "error": detail[:300], "moderation_failed": False}
+            expired = err_code in (404, "not_found", "task_not_found") or any(
+                tok in low_detail for tok in ("not exist", "not found", "expired")
+            )
+            if expired or "cancelled" in low_detail or "canceled" in low_detail:
+                return {"state": "failed", "error": detail[:300], "moderation_failed": False, "expired": expired}
             raise RuntimeError(f"APIMart poll transient/auth error: {detail[:300]}")
     usd = st.get("cost")
     cny_val = None
@@ -390,7 +392,8 @@ def poll(task: str) -> dict:
     elif st.get("status") in ("failed", "cancelled", "canceled", "expired", "error"):
         err = st.get("error") or {}
         detail = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err or st.get("status"))
-        res.update(state="failed", error=detail, moderation_failed=is_moderation_error(err))
+        res.update(state="failed", error=detail, moderation_failed=is_moderation_error(err),
+                   expired=raw_status == "expired")
     return res
 
 
@@ -415,9 +418,10 @@ def is_valid_image(path: Path) -> bool:
 
 
 def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k: None, task: str | None = None,
-         *, settle=None, should_pause=None, published: bool = False) -> float | None:
+         *, settle=None, should_pause=None, published: bool = False, verified_publication: bool = True) -> float | None:
     """Draw one frame to `out`; `record(task=…)` is called with the task id before waiting, so a rerun resumes it.
-    Returns the cost in CNY, or None when the provider could not confirm it."""
+    Returns the cost in CNY, or None when the provider could not confirm it.
+    A published but unverified batch image is eligible only for legacy expiry recovery."""
     if not task:
         submit_kw = {"should_pause": should_pause} if should_pause is not None else {}
         marked_unknown = False
@@ -445,12 +449,15 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
         except ContentPolicyError:
             raise
         except (RuntimeError, config.MissingConfiguration):
-            if published:
+            if published and verified_publication:
                 return None
             raise
         cny = finite_nonnegative_number(st.get("cny"))
-        if settle is not None and (st["state"] == "done" or (st["state"] == "failed" and cny is not None)):
-            settle(cny)
+        if settle is not None:
+            if st["state"] == "done":
+                settle(cny)
+            elif st["state"] == "failed" and cny is not None:
+                settle(cny, failed=True)
         if st["state"] == "done":
             if published:
                 if st.get("url"):
@@ -467,7 +474,7 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                         control.move_regular_file(temporary, out)
                         temporary = None
                     except (RuntimeError, OSError):
-                        if not is_valid_image(out):
+                        if not verified_publication or not is_valid_image(out):
                             raise
                     finally:
                         if temporary is not None:
@@ -475,6 +482,8 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                                 control.safe_unlink_child(temporary.parent, temporary.name)
                             except OSError:
                                 pass
+                elif not verified_publication:
+                    raise RuntimeError(message("frame_output_missing", path=out))
             else:
                 http.download(st["url"], out)
             return cny
@@ -483,13 +492,13 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 error = ContentPolicyError(st.get("error"))
                 record(task_failed=True, moderation_error=error.reason, error=str(error))
                 raise error
-            if published:
+            if published and (verified_publication or (st.get("expired") and cny is None)):
                 return None
             error = "frame failed: " + str(st.get("error"))
             record(task_failed=True, moderation_error=None, error=error)
             raise RuntimeError(error)
         published = False
         time.sleep(6)
-    if published:
+    if published and verified_publication:
         return None
     raise RuntimeError(f"frame poll timed out for task {task}")

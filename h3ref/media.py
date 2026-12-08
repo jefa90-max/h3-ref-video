@@ -15,39 +15,71 @@ from .i18n import message
 
 def ff(*args):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args]
-    proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, bufsize=0)
     tail = bytearray()
     tail_lock = threading.Lock()
+    process_exited = threading.Event()
+    stop_reader = threading.Event()
 
     def drain_stderr():
-        try:
-            while chunk := proc.stderr.read(8192):
-                with tail_lock:
-                    overflow = len(tail) + len(chunk) - 65536
-                    if overflow > 0:
-                        del tail[:overflow]
-                    tail.extend(chunk)
-        except (OSError, ValueError):
-            pass
+        with proc.stderr as stderr:
+            try:
+                try:
+                    fd = stderr.fileno()
+                except OSError:
+                    fd = None  # In-memory streams have no pipe to configure.
+                if fd is not None:
+                    if os.name == "nt":
+                        from _winapi import PeekNamedPipe
+                        from msvcrt import get_osfhandle
+
+                        handle = get_osfhandle(fd)
+                    else:
+                        os.set_blocking(fd, False)
+                while not stop_reader.is_set():
+                    exited = process_exited.is_set()
+                    if fd is not None and os.name == "nt":
+                        available, _ = PeekNamedPipe(handle)
+                        chunk = stderr.read(min(8192, available)) if available else None
+                    else:
+                        chunk = stderr.read(8192)
+                    if chunk is None:
+                        # An inherited writer can keep the pipe open after FFmpeg exits.
+                        if exited:
+                            break
+                        process_exited.wait(0.02)
+                        continue
+                    if not chunk:
+                        break
+                    with tail_lock:
+                        overflow = len(tail) + len(chunk) - 65536
+                        if overflow > 0:
+                            del tail[:overflow]
+                        tail.extend(chunk)
+            except (OSError, ValueError):
+                pass
 
     reader = threading.Thread(target=drain_stderr, daemon=True)
     timed_out = False
-    with proc.stderr:
+    try:
+        reader.start()
         try:
-            reader.start()
+            rc = proc.wait(timeout=900)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    finally:
+        if timed_out or proc.poll() is None:
             try:
-                rc = proc.wait(timeout=900)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-        finally:
-            if timed_out or proc.poll() is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-            if reader.ident is not None:
-                reader.join(timeout=5)
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        process_exited.set()
+        if reader.ident is None:
+            proc.stderr.close()
+        else:
+            reader.join(timeout=5)
+            stop_reader.set()
     with tail_lock:
         stderr_bytes = bytes(tail)
     if timed_out:

@@ -341,11 +341,28 @@ def compile_prompt(film: dict, seg: dict, pics: list[dict], count: int, *,
 
 # ------------------------------------------------------------------ the run
 
+def validated_job_dir(path: Path) -> Path:
+    normalized = control._normalize_platform_root_alias(path)
+    if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(normalized):
+        raise OSError(f"Unsafe job directory: {path}")
+    return normalized
+
+
+def accepted_task_saved(state_file: Path, task, *, kind=None, key=None) -> bool:
+    saved, bad = control.safe_read_state_json(state_file, require_dict=True)
+    if bad:
+        # A read error cannot establish that rolling back a paid ID is safe.
+        return True
+    record = saved or {}
+    if kind is not None:
+        records = record.get(kind)
+        record = records.get(key) if isinstance(records, dict) else None
+    return isinstance(record, dict) and record.get("task") == task
+
+
 class Job:
     def __init__(self, path: Path):
-        if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(path):
-            raise OSError(f"Unsafe job directory: {path}")
-        self.dir = control._normalize_platform_root_alias(path)
+        self.dir = validated_job_dir(path)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.file = self.dir / "state.json"
         state, bad = control.safe_read_state_json(self.file, require_dict=True)
@@ -462,10 +479,13 @@ def clear_prior_billing(record: dict) -> None:
         record.pop(f"prior_{field}", None)
 
 
-def collapse_prior_billing(record: dict, *, segment: bool = False, distinct: bool = False) -> None:
+def collapse_prior_billing(record: dict, *, segment: bool = False, distinct: bool = False,
+                           has_output: bool = False) -> None:
     """Collapse stashed totals, or add the independent charge of a pending frame edit."""
     if not has_prior_billing(record):
         return
+    if record.get("cny") is None and (has_output or record.get("file") or record.get("downloaded")):
+        record["billing_complete"] = False
     fields = ("cny", "coins", "run_s") if segment else ("cny",)
     for field in fields:
         raw_prior = record.get(f"prior_{field}")
@@ -552,10 +572,32 @@ def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segme
     metrics = ("coins", "run_s") if segment else ()
     has_cny = "cny" in incoming
     incoming = dict(incoming)
-    if pending_for_task:
+    partial = pending.get("partial") if pending_for_task else None
+    prior_base = pending.get("prior") if pending_for_task else None
+    if isinstance(partial, dict):
+        if incoming_cny is None or not isinstance(prior_base, dict):
+            return {
+                **{field: previous.get(field) for field in ("cny", *metrics)},
+                "billing_complete": False,
+                "billed_task": task,
+                "unconfirmed_billing": pending,
+            }
+        previous = {**prior_base, "billing_complete": pending.get("prior_complete") is True}
+        incoming = {**partial, **{field: value for field, value in incoming.items() if value is not None}}
+        for field in metrics:
+            if pending.get(field) is True:
+                incoming.pop(field, None)
+        partial_cny = frames.finite_nonnegative_number(partial.get("cny"))
+        if incoming.get("billing_complete", True) is not True and partial_cny is not None and incoming_cny < partial_cny:
+            incoming["cny"] = partial_cny
+    elif pending_for_task:
         # Retain the prior ledger's completeness and any provider metrics counted
         # while CNY was still unknown, so a later poll can fill only missing values.
-        previous.update(file=None, billing_complete=(pending.get("prior_complete") is True))
+        previous["file"] = None
+        if incoming_cny is not None:
+            previous["billing_complete"] = pending.get("prior_complete") is True
+        else:
+            incoming["billing_complete"] = False
         for field in metrics:
             if pending.get(field) is True:
                 incoming.pop(field, None)
@@ -571,17 +613,33 @@ def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segme
                     if frames.finite_nonnegative_number(previous.get(field)) is None}
     result = accumulate_billing(previous, incoming, segment=segment)
     result["billed_task"] = task if task and (incoming_cny is not None or (same_task and current_cny is not None)) else None
-    if task and not (same_task and current_cny is not None) and incoming_cny is None and (
+    if segment and task and (not same_task or pending_for_task) and incoming_cny is not None and (
+        incoming.get("billing_complete", True) is not True
+    ):
+        result["unconfirmed_billing"] = {
+            "task": task,
+            "prior_complete": accumulate_billing(previous, {}, segment=True)["billing_complete"],
+            "prior": {field: previous.get(field) for field in ("cny", *metrics)},
+            "partial": {field: incoming.get(field) for field in ("cny", *metrics)},
+            **{field: True for field in metrics if pending_for_task and pending.get(field) is True},
+        }
+    elif task and not (same_task and current_cny is not None) and incoming_cny is None and (
         has_cny or pending_for_task
     ):
         result["unconfirmed_billing"] = {
-            "task": task, "prior_complete": accumulate_billing(previous, {}, segment=segment)["billing_complete"],
+            "task": task,
+            "prior_complete": (pending.get("prior_complete") is True if pending_for_task else
+                               accumulate_billing(previous, {}, segment=segment)["billing_complete"]),
             **{field: bool((pending_for_task and pending.get(field) is True)
                            or (same_task and frames.finite_nonnegative_number(previous.get(field)) is not None)
                            or frames.finite_nonnegative_number(incoming.get(field)) is not None) for field in metrics},
         }
     elif "unconfirmed_billing" in record:
         result["unconfirmed_billing"] = None
+    if isinstance(pending, dict) and "edit_revision" in pending:
+        result["unconfirmed_billing"] = {
+            **(result.get("unconfirmed_billing") or {}), "edit_revision": pending["edit_revision"],
+        }
     return result
 
 
@@ -623,12 +681,13 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
             # Manual edits publish from inputs/frame-<revision>.png and retain the
             # previous file in state while their task is pending.
             rec = frames_snapshot.get(key) or {}
+            had_prior = has_prior_billing(rec)
             published = task and not rec.get('file') and _published_frame(out)
-            draw_options = {"published": True} if published else {}
+            draw_options = {"published": True, "verified_publication": False} if published else {}
             stashed = {"file": None, **_stash_billing(rec)} if not task else {}
             settled_cny = None
 
-            def settle(cny):
+            def settle(cny, *, failed=False):
                 nonlocal settled_cny
                 settled_cny = frames.finite_nonnegative_number(cny)
                 with job.lock:
@@ -636,19 +695,30 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                     accepted = current.get("task")
                     if not accepted:
                         return
-                    has_live_frame = False
+                    probe_error = None
                     try:
                         has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
-                    finally:
-                        billing = _settled_billing(
-                            current, {"cny": settled_cny, "billing_complete": settled_cny is not None},
-                            accepted, resumed=bool(task),
-                        )
-                        if not has_live_frame:
-                            current["file"] = None
-                        current.update(billing)
-                        clear_prior_billing(current)
-                        job.save(durable=True)
+                    except OSError as exc:
+                        has_live_frame = True
+                        probe_error = exc
+                    billing = _settled_billing(
+                        current, {"cny": settled_cny, "billing_complete": settled_cny is not None},
+                        accepted, resumed=bool(task),
+                    )
+                    if not has_live_frame:
+                        current["file"] = None
+                    if probe_error is not None or (
+                        failed and (has_live_frame or rec.get("file"))
+                        and frames.finite_nonnegative_number(rec.get("cny")) is None
+                    ):
+                        billing["billing_complete"] = False
+                        if isinstance(billing.get("unconfirmed_billing"), dict):
+                            billing["unconfirmed_billing"]["prior_complete"] = False
+                    current.update(billing)
+                    clear_prior_billing(current)
+                    if probe_error is not None:
+                        raise probe_error
+                    job.save(durable=True)
 
             def record_draw(**updates):
                 if updates.get("task_failed"):
@@ -669,7 +739,15 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                         job.save(durable=True)
                     return
                 if updates.get("task") and not task:
-                    updates = {**stashed, "error": None, **updates}
+                    try:
+                        job.put("frames", key, durable=True, **{**stashed, "error": None, **updates})
+                    except BaseException:
+                        try:
+                            print(f"Accepted task {updates['task']} for frame {key}; state save failed", file=sys.stderr)
+                        except OSError:
+                            pass
+                        raise
+                    return
                 elif updates.get("submission_unknown") is True:
                     with job.lock:
                         frame_records = job.state["frames"]
@@ -706,9 +784,9 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 billing = _settled_billing(current, {"cny": cny if cny is not None else settled_cny,
                                                     "billing_complete": cny is not None},
                                            current.get("task") or task, resumed=bool(task))
-                if cny is None and settled_cny is not None:
+                if cny is None:
                     billing["billing_complete"] = False
-                if not task or has_prior_billing(current):
+                if not task or had_prior or has_prior_billing(current):
                     current["revision"] = None
                 clear_prior_billing(current)
                 current.update(file=str(out), error=None, moderation_error=None, **billing)
@@ -723,7 +801,12 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 raise
             failure(key, exc)
         except Exception as exc:
-            failure(key, exc)
+            try:
+                failure(key, exc)
+            except OSError as save_error:
+                if isinstance(exc, OSError):
+                    raise exc from save_error
+                raise
 
     futures = []
     scheduled_keys: set[str] = set()
@@ -1275,10 +1358,11 @@ def _generate_segment(
                         try:
                             job.save(durable=True)
                         except BaseException:
-                            if existed:
-                                records[key] = previous
-                            else:
-                                records.pop(key, None)
+                            if not accepted_task_saved(job.file, task, kind="segs", key=key):
+                                if existed:
+                                    records[key] = previous
+                                else:
+                                    records.pop(key, None)
                             try:
                                 print(f"Accepted task {task} for seg{i + 1}; state save failed", file=sys.stderr)
                             except OSError:
@@ -2583,6 +2667,8 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
     if frame_bad:
         return frame_pending_path
     if frame_pending and not frame_pending.get("applied"):
+        failed = frame_pending.get("task_failed")
+        moderated = frame_pending.get("moderation_error")
         if (frame_pending.get("downloaded")
                 or (frame_pending.get("submission_unknown") and not frame_pending.get("task"))
                 or (frame_pending.get("task") and not frame_pending.get("task_failed") and not frame_pending.get("moderation_error"))):
@@ -2592,16 +2678,19 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
             if not control.valid_revision(revision):
                 return frame_pending_path
             try:
-                if control.require_nonempty_regular_file(job_dir, f"inputs/frame-{revision}.png") and not in_wb:
+                if (control.require_nonempty_regular_file(job_dir, f"inputs/frame-{revision}.png")
+                        and (not in_wb or not (failed or moderated))):
                     return frame_pending_path
             except OSError:
                 return frame_pending_path
-        if not in_wb:
+        if in_wb and not (failed or moderated):
+            if (has_prior_billing(frame_pending) or frame_pending.get("billing_complete", True) is not True
+                    or frame_pending.get("cny") is not None):
+                return frame_pending_path
+        elif not in_wb:
             if has_prior_billing(frame_pending) or frame_pending.get("billing_complete", True) is not True:
                 return frame_pending_path
             charge = frame_pending.get("cny")
-            failed = frame_pending.get("task_failed")
-            moderated = frame_pending.get("moderation_error")
             if charge is not None or failed or moderated:
                 state, bad = control.safe_read_state_json(job_dir / "state.json", require_dict=True)
                 live_frames = (state or {}).get("frames", {})
@@ -2623,7 +2712,7 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
 def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
         *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
         should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
-    resolved_dir = Path(job_dir).resolve()
+    resolved_dir = validated_job_dir(Path(job_dir))
     resolved_dir.mkdir(parents=True, exist_ok=True)
     with hold_posix_worker_lock(resolved_dir):
         return _run_locked(
