@@ -439,7 +439,8 @@ class BackendRunSixPassOne(unittest.TestCase):
                                  generated=True, version=version)
         (staged.dir / "clips/seg1.mp4").write_bytes(b"replacement")
         (staged.dir / "clips/seg1-last.jpg").write_bytes(b"tail")
-        segments.regenerate({**self.request, "operation": "segment", "segment_revision": "edit"})
+        with mock.patch.object(media, "duration", return_value=8):
+            segments.regenerate({**self.request, "operation": "segment", "segment_revision": "edit"})
         self.assertEqual(self.clip.read_bytes(), b"replacement")
         self.assertIs(film.Job(self.out).state["segs"]["0"]["billing_complete"], False)
 
@@ -460,6 +461,8 @@ class BackendRunSixPassOne(unittest.TestCase):
         # Only simulated liveness and signals are used on every host.
         fake_os = SimpleNamespace(name="posix", getpid=lambda: 2, getpgrp=lambda: 3, killpg=mock.Mock(), kill=mock.Mock())
         with mock.patch.object(jobs, "os", fake_os), mock.patch.object(
+            jobs, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9)
+        ), mock.patch.object(
             jobs, "_pid_reused", return_value=False
         ), mock.patch.object(jobs, "_pid_identity_matches", return_value=True), mock.patch.object(
             jobs, "_posix_group_alive", side_effect=[False, True, True]

@@ -992,7 +992,8 @@ class SegmentPrompts(unittest.TestCase):
             res = self.client.post('/api/jobs/job-1/resume', json={}, headers=self.headers)
         self.assertEqual(res.status_code, 200, res.json)
         with patch.object(rewrite, 'rewrite', side_effect=AssertionError('rewrote on publish resume')), \
-             patch.object(rh, 'submit_with_retry', side_effect=AssertionError('resubmitted on publish resume')):
+             patch.object(rh, 'submit_with_retry', side_effect=AssertionError('resubmitted on publish resume')), \
+             patch.object(media, 'duration', return_value=8):
             segments.regenerate(json.loads((self.out / 'inputs/request.json').read_text()))
         pending = json.loads((self.out / 'inputs/segment-edit.json').read_text())
         self.assertTrue(pending['applied'])

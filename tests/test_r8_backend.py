@@ -168,7 +168,7 @@ class RunEightBackendTests(unittest.TestCase):
 
     def test_d04_expired_rescue_keeps_billing_incomplete(self):
         Image.new("RGB", (1, 1)).save(self.frame)
-        self.job.put("frames", "s1-1", task="paid", billed_task="paid", cny=1)
+        self.job.put("frames", "s1-1", task="paid")
         with mock.patch.object(frames, "poll", return_value={"state": "failed", "error": "expired", "expired": True}):
             self.assertEqual(self.stage_frames(), [])
         self.assertFalse(self.live_frame()["billing_complete"])
@@ -451,18 +451,28 @@ class RunEightBackendTests(unittest.TestCase):
     def test_d21_stderr_reader_timeout_never_waits_for_inherited_pipe(self):
         real_popen, real_join = subprocess.Popen, threading.Thread.join
         signal_file = self.out / "child-exited"
+        inherited_writer = None
         child_script = (
             "import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); "
-            "end=time.monotonic()+2; "
+            "end=time.monotonic()+10; "
             "exec('while not p.exists() and time.monotonic()<end:\\n time.sleep(0.01)')"
         )
-        wrapper = ("import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
-                   "cwd=sys.argv[3], env=dict(H3_SKIP_DOTENV='1', SystemRoot=sys.argv[4]))")
-
         def spawn(_cmd, **kwargs):
-            child_env = {"H3_SKIP_DOTENV": "1", "SystemRoot": os.environ.get("SystemRoot", "")}
-            return real_popen([sys.executable, "-c", wrapper, child_script, str(signal_file), str(self.out),
-                               child_env["SystemRoot"]], cwd=self.out, env=child_env, **kwargs)
+            nonlocal inherited_writer
+            read_fd, write_fd = os.pipe()
+            try:
+                # Keep a separate handle so cleanup can wait for and reap the inherited writer.
+                inherited_writer = real_popen([sys.executable, "-c", child_script, str(signal_file)],
+                                              cwd=ROOT, stderr=write_fd)
+                proc = real_popen([sys.executable, "-c", "pass"], cwd=ROOT,
+                                  **{**kwargs, "stderr": write_fd})
+                proc.stderr = os.fdopen(read_fd, "rb", buffering=0)
+                return proc
+            except BaseException:
+                os.close(read_fd)
+                raise
+            finally:
+                os.close(write_fd)
 
         def short_join(reader, timeout=None):
             return real_join(reader, timeout=min(timeout, 0.1) if timeout is not None else None)
@@ -474,10 +484,17 @@ class RunEightBackendTests(unittest.TestCase):
             start = time.monotonic()
             try:
                 media.ff("input")
+                elapsed = time.monotonic() - start
             finally:
                 signal_file.touch()
+                if inherited_writer is not None:
+                    try:
+                        inherited_writer.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        inherited_writer.kill()
+                        inherited_writer.wait(timeout=3)
             # gstack-timing-ok: Returning before the inherited pipe reaches EOF is the regression contract.
-            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertLess(elapsed, 1.5)
 
     def test_d22_drive_auth_url_survives_reader_truncation(self):
         url = "https://accounts.google.com/o/oauth2/auth?client_id=fixture"
@@ -513,7 +530,7 @@ class RunEightBackendTests(unittest.TestCase):
 
     def test_c02_failed_edit_transfer_preserves_incomplete_prior_media(self):
         self.job.put("frames", "s1-1", task="live", billing_complete=False,
-                     unconfirmed_billing={"task": "live", "prior_complete": True})
+                     unconfirmed_billing={"task": "another", "prior_complete": True})
         Image.new("RGB", (1, 1)).save(self.frame)
         draft = self.pending_frame(task="failed", cny=1, prompt="edit")
         storyboard.save_frame_failure(self.request, draft, "failed", None)

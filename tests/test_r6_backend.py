@@ -77,7 +77,7 @@ class BackendRunSix(unittest.TestCase):
             out.write_bytes(b"partial")
             raise OSError("interrupted download")
 
-        with mock.patch.object(media, "last_frame", side_effect=RuntimeError("decode")), mock.patch.object(
+        with mock.patch.object(media, "last_frame", side_effect=RuntimeError("last_frame failed to extract a frame from clip.mp4")), mock.patch.object(
             film.rh, "poll", return_value={"state": "done", "url": "offline", "cny": 1}
         ), mock.patch.object(film.http, "download", side_effect=interrupted):
             with self.assertRaisesRegex(OSError, "interrupted download"):

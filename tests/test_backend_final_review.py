@@ -1323,7 +1323,8 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         reference = other_dir / "reference.txt"
         reference.write_text("original", encoding="utf-8")
         self.symlink_or_skip(prompt, reference)
-        with self.assertRaises(OSError), mock.patch.object(segments, "publish_file") as publish:
+        with self.assertRaises(OSError), mock.patch.object(segments, "publish_file") as publish, \
+             mock.patch.object(media, "duration", return_value=8):
             segments._regenerate(request)
         publish.assert_not_called()
         self.assertFalse((self.out / "prompts" / prompt.name).exists())
@@ -1335,7 +1336,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                 if destination.is_dir():
                     destination.rmdir()
                 self.symlink_or_skip(destination, other_dir, directory=True)
-                with self.assertRaises(OSError):
+                with self.assertRaises(OSError), mock.patch.object(media, "duration", return_value=8):
                     segments._regenerate(request)
                 self.assertEqual(list(other_dir.iterdir()), [reference])
                 self.assertEqual(reference.read_text(encoding="utf-8"), "original")
@@ -1486,7 +1487,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                                      "consumeMoney": invalid, "consumeCoins": invalid, "taskCostTime": invalid}],
             }):
                 result = rh.poll("task", report_billing=True)
-                self.assertEqual((result["cny"], result["run_seconds"]), (None, 0))
+                self.assertEqual((result["cny"], result["run_seconds"]), (None, None))
                 self.assertFalse(result["billing_known"])
                 self.assertFalse(result["billing_complete"])
                 json.dumps(result, allow_nan=False)
@@ -3586,10 +3587,16 @@ print(json.dumps(prepare_downgrade(Path(sys.argv[1]))))
             Image.new("RGB", (8, 8)).save(output, format=image_format)
             with self.subTest(image_format=image_format):
                 self.assertTrue(film._published_frame(output))
+        def download_frame(_url, path):
+            self.assertNotEqual(path, output)
+            Image.new("RGB", (10, 10)).save(path)
+
         with mock.patch.object(frames, "poll", side_effect=[{"state": "running"}, {"state": "done", "url": "result", "cny": 1}]), \
-             mock.patch.object(frames.time, "sleep"), mock.patch.object(frames.http, "download") as download:
+             mock.patch.object(frames.time, "sleep"), mock.patch.object(frames.http, "download", side_effect=download_frame) as download:
             frames.draw("draw", [], "9:16", output, task="paid", published=True)
-        download.assert_called_once_with("result", output)
+        download.assert_called_once()
+        with Image.open(output) as replacement:
+            self.assertEqual(replacement.size, (10, 10))
         with mock.patch.object(frames, "poll", return_value={"state": "failed", "moderation_failed": True, "error": "rejected"}):
             with self.assertRaises(frames.ContentPolicyError):
                 frames.draw("draw", [], "9:16", output, task="paid", published=True)

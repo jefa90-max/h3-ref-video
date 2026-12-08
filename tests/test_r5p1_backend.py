@@ -163,7 +163,7 @@ class BackendPassOne(unittest.TestCase):
 
                 kernel.GetFileInformationByHandleEx.side_effect = info
                 kernel.GetFinalPathNameByHandleW.side_effect = path
-                kernel.GetDriveTypeW.return_value = drive
+                kernel.GetDriveTypeW.side_effect = [3, drive]
 
                 def launch(*_):
                     kernel.CloseHandle.assert_not_called()
@@ -198,7 +198,7 @@ class BackendPassOne(unittest.TestCase):
 
     def test_r5p1_windows_atomic_write_rejects_stream_name(self):
         target = self.out / "request.json:stream"
-        with mock.patch.object(control.os, "name", "nt"):
+        with mock.patch.object(control, "os", SimpleNamespace(**{**vars(os), "name": "nt"})):
             with self.assertRaisesRegex(OSError, "invalid write target"):
                 control.atomic_write_bytes_safe(target, b"{}")
 
@@ -317,7 +317,7 @@ class BackendPassOne(unittest.TestCase):
                 jobs, "_pid_reused", return_value=False
             ), mock.patch.object(jobs, "_pid_identity_matches", side_effect=[True, identity_matches]), mock.patch.object(
                 jobs, "_posix_group_alive", side_effect=[True, False]
-            ), mock.patch.object(jobs, "process_alive", side_effect=[True, True, False]), mock.patch.object(
+            ), mock.patch.object(jobs, "process_alive", side_effect=[True, True, not identity_matches]), mock.patch.object(
                 jobs, "_signal_posix_group", side_effect=ProcessLookupError
             ) as signal_group, mock.patch.object(jobs.os, "kill") as kill:
                 if identity_matches:

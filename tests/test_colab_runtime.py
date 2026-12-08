@@ -1233,7 +1233,7 @@ class ColabRuntimeTest(unittest.TestCase):
 
             # 7) Windows _kill_process_tree invokes taskkill /T /F /PID
             fake_proc = MagicMock(pid=43210)
-            with patch.object(colab_runtime.os, "name", "nt"), \
+            with patch.object(colab_runtime, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  patch.object(colab_runtime.subprocess, "run") as run_mock:
                 colab_runtime._kill_process_tree(fake_proc)
             run_mock.assert_called_once()
@@ -1450,7 +1450,7 @@ class ColabRuntimeTest(unittest.TestCase):
         # On Linux glibc, os.killpg(1, SIGKILL) executes kill(-1, SIGKILL) and kills
         # every process owned by the current user (including the CI runner when a
         # MagicMock's default __index__() == 1 leaks into _kill_process_tree).
-        with patch.object(colab_runtime.os, "name", "posix"), \
+        with patch.object(colab_runtime, "os", SimpleNamespace(**{**vars(os), "name": "posix"})), \
              patch.object(colab_runtime.os, "getpgrp", return_value=7777, create=True), \
              patch.object(colab_runtime.os, "killpg", create=True) as killpg_mock, \
              patch.object(colab_runtime.signal, "SIGKILL", 9, create=True):
@@ -1474,7 +1474,7 @@ class ColabRuntimeTest(unittest.TestCase):
             killpg_mock.assert_called_once_with(99999, 9)
             safe_proc.kill.assert_called_once()
 
-        with patch.object(colab_runtime.os, "name", "nt"), \
+        with patch.object(colab_runtime, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
              patch.object(colab_runtime.subprocess, "run") as run_mock:
             for proc in (MagicMock(), SimpleNamespace(pid=1, kill=MagicMock()), SimpleNamespace(pid=0, kill=MagicMock())):
                 colab_runtime._kill_process_tree(proc)

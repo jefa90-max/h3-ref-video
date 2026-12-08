@@ -9,7 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -935,13 +937,13 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             }
             runner.records[rec["id"]] = rec
             runner.save(rec)
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "process_alive", return_value=True):
                 with self.assertRaises(jobs.InputError):
                     runner.available()
                 self.assertEqual(rec.get("pid"), 43210)
             # Once windows_process_alive returns False, stale pid is cleared and cleanup_resolved set.
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 runner.available()
@@ -1000,7 +1002,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
     def test_stop_a_resume_b_race_returns_immutable_a_outcome_and_leaked_stdout_settles(self):
         from workbench import jobs
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             out = root / "out"
             (out / "inputs").mkdir(parents=True)
@@ -1008,8 +1010,8 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                 json.dumps({"kind": "one", "demo": True, "output_dir": str(out), "lang": "en", "operation": "pipeline"}),
                 encoding="utf-8",
             )
-            runner = jobs.Jobs(root, root / "storage")
-            self.addCleanup(runner.close)
+            runner = jobs.Jobs(ROOT, root / "storage")
+            cleanup.callback(runner.close)
             worker = root / "sleeper.py"
             worker.write_text("import time, sys\nprint('ready', flush=True)\ntime.sleep(30)\n", encoding="utf-8")
             rec = {
@@ -1154,14 +1156,14 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
     def test_cleanup_failed_with_zero_exit_blocks_post_exit_mutations(self):
         from workbench import jobs
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             out = root / "film-out"
             (out / "inputs").mkdir(parents=True)
             (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": [1]}), encoding="utf-8")
             (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
             runner = jobs.Jobs(root, root / "storage")
-            self.addCleanup(runner.close)
+            cleanup.callback(runner.close)
             rec = {
                 "id": "cf-zero", "kind": "film", "demo": False, "output_dir": str(out),
                 "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
@@ -2644,7 +2646,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             fake_wjob.has_active_processes.return_value = True
             runner.records["win-desc"] = w_rec
             runner._uncleaned_children["win-desc"] = mock.Mock(pid=61234, windows_job=fake_wjob)
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 with self.assertRaises(jobs.InputError):
@@ -2652,7 +2654,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
                 fake_wjob.close_handle.assert_not_called()
             fake_wjob.has_active_processes.return_value = False
             runner._uncleaned_children["win-desc"].poll.return_value = 0
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=False):
                 runner.available()
@@ -3350,7 +3352,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                 "lang": "en", "operation": "pipeline", "operation_id": "op-w1", "pid": 99999,
             }
             (storage / "jobs" / "winlive1.json").write_text(json.dumps(rec), encoding="utf-8")
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "process_alive", return_value=True):
                 runner = jobs.Jobs(root, storage)
                 self.addCleanup(runner.close)
@@ -3369,9 +3371,10 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             storage2 = root / "storage-posix"
             (storage2 / "jobs").mkdir(parents=True)
             (storage2 / "jobs" / "poslive1.json").write_text(json.dumps({**rec, "id": "poslive1", "pid": 88888}), encoding="utf-8")
-            with mock.patch.object(jobs.os, "name", "posix"), \
-                 mock.patch.object(jobs, "worker_locked", return_value=False), \
-                 mock.patch.object(jobs, "_posix_group_alive", return_value=True):
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "posix", "getpgrp": lambda: 1})), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
+                 mock.patch.object(jobs, "_posix_group_alive", return_value=True), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
                 runner2 = jobs.Jobs(root, storage2)
                 self.addCleanup(runner2.close)
                 self.assertEqual(runner2.records["poslive1"]["status"], "interrupted")
@@ -3402,11 +3405,20 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             release = threading.Event()
             rs = jobs.RunState("op-su1")
             runner._run_states["stpun1"] = rs
-            runner.children["stpun1"] = mock.Mock(pid=12345)
+            runner.children["stpun1"] = mock.Mock(pid=None)
+            self.addCleanup(runner.children.pop, "stpun1", None)
+            stop_entered = threading.Event()
 
-            with mock.patch.object(jobs, "stop_child", side_effect=lambda c: release.wait(timeout=2.0)):
-                code, body = runner.stop("stpun1", operation_id="op-su1", wait_seconds=0.05)
-            release.set()
+            def wait_to_stop(child):
+                stop_entered.set()
+                release.wait(timeout=2.0)
+
+            with mock.patch.object(jobs, "stop_child", side_effect=wait_to_stop):
+                try:
+                    code, body = runner.stop("stpun1", operation_id="op-su1", wait_seconds=0.05)
+                    self.assertTrue(stop_entered.wait(timeout=2.0))
+                finally:
+                    release.set()
             self.assertEqual(code, 202)
             self.assertEqual(body["status"], "stopping")
             self.assertEqual(body["poll_url"], "/api/jobs/stpun1")
@@ -3683,9 +3695,10 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             (st1 / "jobs").mkdir(parents=True)
             (st1 / "jobs" / "poslive1.json").write_text(json.dumps({**base_rec, "id": "poslive1", "status": "stopping", "pid": 88888}), encoding="utf-8")
             group_alive = {"v": True}
-            with mock.patch.object(jobs.os, "name", "posix"), \
-                 mock.patch.object(jobs, "worker_locked", return_value=False), \
-                 mock.patch.object(jobs, "_posix_group_alive", side_effect=lambda p: group_alive["v"]):
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "posix", "getpgrp": lambda: 1})), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
+                 mock.patch.object(jobs, "_posix_group_alive", side_effect=lambda p: group_alive["v"]), \
+                 mock.patch.object(jobs, "process_alive", return_value=False):
                 r1 = jobs.Jobs(root, st1)
                 self.addCleanup(r1.close)
                 self.assertEqual(r1.records["poslive1"]["status"], "interrupted")
@@ -3708,7 +3721,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             (st2 / "jobs" / "winself1.json").write_text(json.dumps({**base_rec, "id": "winself1", "status": "stopping", "pid": os.getpid()}), encoding="utf-8")
             (st2 / "jobs" / "winself2.json").write_text(json.dumps({**base_rec, "id": "winself2", "status": "interrupted", "pid": os.getpid()}), encoding="utf-8")
             (st2 / "jobs" / "winself3.json").write_text(json.dumps({**base_rec, "id": "winself3", "status": "stopped", "cleanup_failed": True, "pid": os.getpid()}), encoding="utf-8")
-            with mock.patch.object(jobs.os, "name", "nt"), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "nt"})), \
                  mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "process_alive", return_value=True):
                 r2 = jobs.Jobs(root, st2)
@@ -3727,8 +3740,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             (st3 / "jobs").mkdir(parents=True)
             (st3 / "jobs" / "posself1.json").write_text(json.dumps({**base_rec, "id": "posself1", "status": "stopping", "pid": os.getpid()}), encoding="utf-8")
             (st3 / "jobs" / "posself2.json").write_text(json.dumps({**base_rec, "id": "posself2", "status": "stopped", "cleanup_failed": True, "pid": os.getpid()}), encoding="utf-8")
-            with mock.patch.object(jobs.os, "name", "posix"), \
-                 mock.patch.object(jobs, "worker_locked", return_value=False), \
+            with mock.patch.object(jobs, "os", SimpleNamespace(**{**vars(os), "name": "posix", "getpgrp": lambda: 1})), \
+                 mock.patch.object(jobs, "probe_worker_lock", return_value="unlocked"), \
                  mock.patch.object(jobs, "_posix_group_alive", return_value=False), \
                  mock.patch.object(jobs, "process_alive", return_value=True):
                 r3 = jobs.Jobs(root, st3)
@@ -4360,7 +4373,9 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
                 "id": "p1", "kind": "one", "demo": False, "output_dir": str(out1),
                 "status": "paused",
             }), encoding="utf-8")
-            with mock.patch.object(pd.os, "name", "posix"), \
+            with mock.patch.object(pd, "os", SimpleNamespace(**{**vars(os), "name": "posix"})), \
+                 mock.patch.object(pd, "single_instance", return_value=nullcontext()), \
+                 mock.patch.object(pd, "_acquire_downgrade_lock", return_value=None), \
                  mock.patch.object(pd, "worker_locked", return_value=False), \
                  mock.patch.object(pd, "_posix_group_alive", side_effect=lambda p: p == 88888):
                 count, ids, blockers = pd.prepare_downgrade(st1)
@@ -7308,6 +7323,8 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             ch_bg = mock.Mock(pid=44441)
             ch_bg.poll.return_value = None
             jobs.children["bge1"] = ch_bg
+            self.addCleanup(jobs.children.pop, "bge1", None)
+            self.addCleanup(jobs._uncleaned_children.pop, "bge1", None)
             with mock.patch.object(jobs_mod, "SUBMISSION_STOP_GRACE_MAX_SECONDS", 0.05), \
                  mock.patch.object(jobs_mod, "stop_child", side_effect=OSError("kill failed")):
                 jobs.stop("bge1", operation_id="op-bge1", wait_seconds=1.0)
@@ -8078,7 +8095,7 @@ class Step11Batch2StateLockPrefillRegressionsTest(unittest.TestCase):
                  mock.patch.object(seg_mod, "reconcile_pending_segment", side_effect=_spy_reconcile), \
                  mock.patch.object(runner, "_sync_completed_outputs_on_zero_exit", side_effect=_spy_sync), \
                  mock.patch.object(jobs_mod.subprocess, "Popen", side_effect=_QuickChild), \
-                 mock.patch.object(jobs_mod, "stop_posix_descendants_on_exit"):
+                 mock.patch.object(jobs_mod, "stop_child"):
                 runner.resume("lkr1", {})
                 rs = runner._run_states.get("lkr1")
                 if rs is not None:
@@ -8490,7 +8507,8 @@ class Step11Batch3StateMachineRedactionDowngradeRegressionsTest(unittest.TestCas
                  mock.patch.object(jobs_mod, "_posix_group_alive", return_value=True), \
                  mock.patch.object(jobs_mod, "_pid_identity_matches", return_value=True), \
                  mock.patch.object(jobs_mod, "probe_worker_lock", return_value="held"), \
-                 mock.patch.object(jobs_mod.os, "killpg", side_effect=ProcessLookupError()):
+                 mock.patch.object(jobs_mod.os, "killpg", side_effect=ProcessLookupError()), \
+                 mock.patch.object(jobs_mod.os, "kill", side_effect=ProcessLookupError()):
                 with self.assertRaises(TimeoutError):
                     jobs_mod._terminate_verified_orphan(42424, "posix:old", out_dir=out)
 
@@ -11911,7 +11929,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
                 "lang": "en", "operation": "pipeline", "operation_id": "op-rw1",
             }
             jobs.records["relwin1"] = rec_rel
-            with mock.patch.object(srv_mod.os, "name", "nt"), \
+            with mock.patch.object(srv_mod, "_is_windows", return_value=True), \
                  mock.patch.object(srv_mod, "_has_unsafe_windows_reparse_ancestor", side_effect=lambda p: seen_paths.append(p) or True):
                 r_win = client.post("/api/jobs/relwin1/open-folder", headers=headers)
             self.assertEqual(r_win.status_code, 400)
@@ -12493,11 +12511,11 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
         import subprocess
         from workbench.jobs import Jobs
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             storage = root / ".workbench"
             jobs = Jobs(root, storage)
-            self.addCleanup(jobs.close)
+            cleanup.callback(jobs.close)
 
             # 1. Jobs.run() injects H3_WORKBENCH_OUTPUT_DIR/KIND/DEMO and scrubs API keys on demo=True jobs.
             demo_out = root / "jobs" / "demo-scrub"
@@ -12520,7 +12538,7 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
             class _FakeProc:
                 pid = 999999
                 stdout = io.StringIO("")
-                def wait(self):
+                def wait(self, timeout=None):
                     return 0
                 def poll(self):
                     return 0
@@ -12538,9 +12556,11 @@ class ShipPass2WorkerToctouAndServerPinningRegressionsTest(unittest.TestCase):
                 "CUSTOM_API_KEY": "dummy-cust-val",
             }
             with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_fake_start), \
-                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch("workbench.jobs.stop_child"), \
                  mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="succeeded"):
                 jobs.run(rec_demo, req_demo, live_env)
+            self.assertEqual(rec_demo["status"], "succeeded")
+            self.assertFalse(rec_demo.get("cleanup_failed"))
 
             self.assertEqual(captured_env.get("H3_WORKBENCH_OUTPUT_DIR"), str(demo_out))
             self.assertEqual(captured_env.get("H3_WORKBENCH_KIND"), "film")
@@ -12771,7 +12791,7 @@ class ShipPass3BlockingFixesRegressionsTest(unittest.TestCase):
             jobs.records["drpin1"] = rec_drain
             jobs.save(rec_drain)
             with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_capture_popen), \
-                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch("workbench.jobs.stop_child"), \
                  mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="paused"):
                 jobs.run(rec_drain, req_drain, {"PATH": os.environ.get("PATH", "")})
 
@@ -12798,7 +12818,7 @@ class ShipPass3BlockingFixesRegressionsTest(unittest.TestCase):
                 "H3_WORKBENCH_OPERATION": "pipeline",
             }
             with mock.patch("workbench.jobs.subprocess.Popen", side_effect=_capture_popen), \
-                 mock.patch("workbench.jobs.stop_posix_descendants_on_exit"), \
+                 mock.patch("workbench.jobs.stop_child"), \
                  mock.patch.object(jobs, "_sync_completed_outputs_on_zero_exit", return_value="succeeded"):
                 jobs.run(rec_normal, req_normal, stale_env)
 
@@ -14903,7 +14923,8 @@ class ShipStep7FinalEdgeCoverageTest(unittest.TestCase):
                     (out / "frames").mkdir(parents=True)
                     (out / "inputs" / "film.json").write_text(json.dumps(script), encoding="utf-8")
                     (out / "inputs" / "review.json").write_text(json.dumps({"dirty_segments": []}), encoding="utf-8")
-                    (out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
+                    (out / "state.json").write_text(
+                        json.dumps({"frames": {"s1-1": {"cny": prev_cny}}, "segs": {}}), encoding="utf-8")
                     pending = {
                         "key": "s1-1", "prompt": "clean frame prompt", "revision": f"rev-{case_name}",
                         "previous": {"cny": prev_cny}, "task": None, "applied": False,
@@ -16216,31 +16237,25 @@ class ShipPass3Batch3IoOrphanGraceLogRegressionsTest(unittest.TestCase):
                 self.assertEqual(accepted.status_code, 200, accepted.get_data(as_text=True))
                 self.jobs.find(identifier)["status"] = "paused"
 
-    # Value: a non-regular companion is skipped entirely, even if its path later becomes a regular file.
+    # Value: unsafe companions abort before any transaction writes.
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO")
     def test_companion_snapshot_does_not_treat_fifo_as_missing(self):
         out = self.root / "fifo-job"
         (out / "inputs").mkdir(parents=True)
         edit = out / "inputs" / "frame-edit.json"
         os.mkfifo(edit)
-        with self.jobs.lock, self.assertRaisesRegex(OSError, "restart failed"):
+        with self.jobs.lock, self.assertRaises(OSError):
             with self.jobs._rollback_companion_files(out, {"id": "fifo-job"}, (edit.name,), include_state=False):
-                edit.unlink()
-                edit.write_bytes(b"replacement")
-                raise OSError("restart failed")
-        self.assertTrue(edit.is_file(), "a skipped FIFO snapshot must not delete the replacement")
-        self.assertEqual(edit.read_bytes(), b"replacement")
+                self.fail("FIFO must abort before mutation")
+        self.assertTrue(edit.is_fifo())
         secret = self.root / "external-secret.txt"
         secret.write_bytes(b"TOP_SECRET_OUTSIDE_DATA")
         edit.unlink()
         os.symlink(secret, edit)
-        with self.jobs.lock, self.assertRaisesRegex(OSError, "restart failed"):
+        with self.jobs.lock, self.assertRaises(OSError):
             with self.jobs._rollback_companion_files(out, {"id": "fifo-job"}, (edit.name,), include_state=False):
-                edit.unlink()
-                edit.write_bytes(b"local-only")
-                raise OSError("restart failed")
-        self.assertEqual(edit.read_bytes(), b"local-only")
-        self.assertNotIn(b"TOP_SECRET_OUTSIDE_DATA", edit.read_bytes())
+                self.fail("symlink must abort before mutation")
+        self.assertTrue(edit.is_symlink())
 
     # Value: a failed continue preserves state and both prompt formats, and removes a newly written prompt.
     def test_continue_rolls_back_reconciled_prompt_files(self):

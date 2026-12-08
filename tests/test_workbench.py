@@ -220,7 +220,7 @@ class ReviewState(unittest.TestCase):
             Image.new("RGB", (10, 10), "green").save(target)
             original_anchor, original_target = anchor.read_bytes(), target.read_bytes()
             request = {"kind": "film", "demo": False, "operation": "frame", "frames": "shot", "output_dir": str(out), "lang": "en"}
-            previous = {"task": "old-cloud-task", "prompt": "old prompt", "cny": 0.2}
+            previous = {"task": "old-cloud-task", "prompt": "old prompt", "cny": 0.2, "file": str(target)}
             pending = {"key": "s1-2", "prompt": "new image prompt", "revision": "revision-1", "previous": previous, "task": None}
             (out / "inputs" / "frame-edit.json").write_text(json.dumps(pending))
             film.Job(out).put("frames", "s1-2", **previous)
