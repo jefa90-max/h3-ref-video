@@ -1,8 +1,10 @@
 """Offline regressions for the Run 8 Pass 3 P0 closure."""
 from contextlib import contextmanager
+import errno
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 import unittest
@@ -40,6 +42,23 @@ class RunEightPassThree(unittest.TestCase):
         app = server.create_app(self.out / "storage", self.out / "unused.env")
         self.addCleanup(app.extensions["jobs"].close)
         return app
+
+    def test_output_dir_is_unreadable_when_link_checks_raise_permission_error(self):
+        denied = PermissionError(errno.EACCES, "Permission denied", self.out)
+        real_stat = os.stat
+
+        def stat_with_denied_output(path, *args, **kwargs):
+            if path == self.out and kwargs.get("follow_symlinks", True):
+                raise denied
+            return real_stat(path, *args, **kwargs)
+
+        for check in ("is_symlink", "is_junction"):
+            if not hasattr(Path, check):
+                continue
+            with self.subTest(check=check), mock.patch.object(Path, check, side_effect=denied):
+                self.assertFalse(control.is_reparse_or_symlink(self.out))
+                with mock.patch.object(jobs.os, "stat", side_effect=stat_with_denied_output):
+                    self.assertEqual(jobs._probe_output_dir_state(self.out), "unreadable")
 
     def test_p01_config_and_redaction_do_not_invert_locks(self):
         app = self.app()

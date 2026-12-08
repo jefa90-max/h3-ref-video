@@ -2112,7 +2112,8 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 probed_envs.append(dict(p_env))
                 return {"online": True, "configured": True, "nodes": [{"url": saved_url, "online": True}]}
 
-            with mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe_online), \
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe_online), \
                  mock.patch.object(runner1, "launch") as m_launch:
                 resp1 = client1.post(
                     "/api/jobs/drain-bad-url/resume",
@@ -2141,7 +2142,8 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             _seed_comfy_job(root2, runner2, "drain-no-autostart", "op-dp2", saved_url)
             client2 = app2.test_client()
 
-            with mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
                  mock.patch.object(colab_runtime, "find_colab_bin", return_value="/usr/local/bin/colab"), \
                  mock.patch.object(runtime2, "start_async", side_effect=AssertionError("must not auto-start Colab on retrieve_only")):
                 resp2 = client2.post(
@@ -2752,7 +2754,8 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             runner.save(runner.records["ret-pipe"])
             auto_start_spy = mock.Mock()
             runner.before_video_launch = lambda req, env: auto_start_spy(req) if not req.get("drain_only") else None
-            with mock.patch.object(runner, "launch") as m_launch2:
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(runner, "launch") as m_launch2:
                 res_p = runner.resume(
                     "ret-pipe",
                     {"RUNNINGHUB_API_KEY": "rh-key-1234567890", "VIDEO_PROVIDER": "comfyui", "COMFYUI_URLS": "http://127.0.0.1:8188"},
@@ -3014,7 +3017,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
                 json.dumps({"confirmed_version": rev_ver, "dirty_segments": []}), encoding="utf-8"
             )
             runner.env_provider = None
-            with mock.patch.object(runner, "launch"):
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), mock.patch.object(runner, "launch"):
                 runner.resume("seg-paid", {"RUNNINGHUB_API_KEY": "rh-key-12345678", "LLM_API_KEY": "llm-key-12345678"}, intent="retrieve_only", operation_id="op-sp")
             # Must stay operation="segment" and NOT erase segment-edit.json!
             self.assertEqual(json.loads((out_s / "inputs" / "request.json").read_text(encoding="utf-8"))["operation"], "segment")
@@ -3033,7 +3036,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
                 "lang": "en", "operation": "pipeline", "operation_id": "op-mp",
             }
             runner.save(runner.records["miss-pipe"])
-            with mock.patch.object(runner, "launch"):
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), mock.patch.object(runner, "launch"):
                 runner.resume(
                     "miss-pipe",
                     {"RUNNINGHUB_API_KEY": "rh-key-12345678", "COMFYUI_PRESET": "broken"},
@@ -3146,7 +3149,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             (seg_out / "inputs" / "segment-rev1" / "state.json").write_text(json.dumps({
                 "segs": {"0": {"task": "comfy-s1", "provider": "comfyui", "comfyui_url": saved_url, "comfyui_key_fp": old_fp}}
             }), encoding="utf-8")
-            segments.preflight(seg_req, broken_preset_env)
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"):
+                segments.preflight(seg_req, broken_preset_env)
 
     # Value: protects=end-to-end ComfyUI drain_only execution in film.stage_generate and h3ref.cmd_one when global video_settings are invalid; fails_when=worker crashes with ValueError on invalid COMFYUI_URL/COMFYUI_PRESET or skips key_fp verification during drain; why_new=prior tests mocked runner.launch and never executed real stage_generate or cmd_one drain under broken global video_settings; seam=none; no_claim=live ComfyUI HTTP calls (mocked comfy.poll/download and media.duration/last_frame; unit only)
     def test_drain_only_comfy_worker_survives_invalid_global_config_film_and_one(self):
@@ -3628,7 +3632,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                 "kind": "film", "demo": False, "operation": "pipeline", "frames": "none",
                 "output_dir": str(out), "film": script, "drain_only": True, "lang": "en",
             }
-            inputs.preflight(film_req, {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": "newkey"})
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"):
+                inputs.preflight(film_req, {"VIDEO_PROVIDER": "comfyui", "COMFYUI_URL": "not-a-valid-url", "COMFYUI_API_KEY": "newkey"})
 
             # Offline ComfyUI drain_only with invalid COMFYUI_PRESET + valid trycloudflare relocation URL returns HTTP 400 comfy_offline (not 500 KeyError).
             out2 = root / "offline-comfy"
@@ -5066,11 +5071,24 @@ class ShipReviewPass1FinalRegressionsTest(unittest.TestCase):
                 "seconds": 5, "aspect": "9:16", "output_dir": str(out_demo), "lang": "en",
             }), encoding="utf-8")
             _write_control(out_demo, "pause", "op-demo-75")
+            # Demo checks tool availability before reading the pause signal.
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
             env_demo = {
                 **os.environ,
+                "PATH": str(bin_dir),
                 "H3_WORKBENCH_WORKER": "1",
                 "H3_WORKBENCH_OPERATION_ID": "op-demo-75",
             }
+            if os.name == "nt":
+                env_demo["PATHEXT"] = ".CMD"
+                for name in ("ffmpeg", "ffprobe"):
+                    (bin_dir / f"{name}.cmd").write_text("@exit /b 99\n", encoding="ascii")
+            else:
+                for name in ("ffmpeg", "ffprobe"):
+                    executable = bin_dir / name
+                    executable.write_text("#!/bin/sh\nexit 99\n", encoding="ascii")
+                    executable.chmod(0o755)
             proc_demo = subprocess.run(
                 [sys.executable, "-m", "workbench.demo", str(req_demo)],
                 cwd=str(ROOT), capture_output=True, text=True, env=env_demo, timeout=20,
@@ -5292,11 +5310,13 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
             runner.save(rec)
 
             # Real unmocked preflight with EMPTY env must pass because candidate clip + cny are already staged!
-            segments.preflight({**req, "drain_only": True}, {})
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"):
+                segments.preflight({**req, "drain_only": True}, {})
             snap = client.get("/api/jobs/segst1?include_logs=0", headers=headers).get_json()
             self.assertEqual(snap["recovery_action"], "retrieve_only")
             launched = []
-            with mock.patch.object(runner, "launch", side_effect=lambda r, rq, e: launched.append(dict(rq))):
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(runner, "launch", side_effect=lambda r, rq, e: launched.append(dict(rq))):
                 r_res = client.post("/api/jobs/segst1/resume", json={"intent": "retrieve_only"}, headers=headers)
             self.assertEqual(r_res.status_code, 200, r_res.get_data(as_text=True))
             self.assertEqual(len(launched), 1)
@@ -5866,7 +5886,8 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
                 "COMFYUI_URL": "https://pool-offline.example",
                 "COMFYUI_API_KEY": "demo-aaaaaaaaaaaa",
             }
-            with mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe), \
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(colab_runtime, "probe_comfyui", side_effect=fake_probe), \
                  mock.patch.object(runner, "launch"):
                 r_ret = client.post("/api/jobs/cmix1/resume", json={"intent": "retrieve_only"}, headers=headers)
             self.assertEqual(r_ret.status_code, 200, (probed, r_ret.get_data(as_text=True)))
@@ -7044,7 +7065,8 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             # Replace .log file with a directory to force JobLogUnsafeError on include_logs=True.
             (jobs.storage / "jobs" / "badlog1.log").mkdir(parents=True, exist_ok=True)
 
-            with mock.patch.object(jobs, "launch") as m_launch:
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(jobs, "launch") as m_launch:
                 resp = client.post(
                     "/api/jobs/badlog1/resume",
                     headers=headers,
@@ -7360,7 +7382,8 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
                 "COMFYUI_API_KEY": "test-key",
                 "COMFYUI_PRESET": "broken_preset_value",
             }
-            wb_inputs.preflight(cm_req, bad_env)
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"):
+                wb_inputs.preflight(cm_req, bad_env)
 
             # 7. storyboard.run() re-checks pause right before invalidate_segments() so mid-plan pause never deletes clips.
             sb_out = root / "sb_pause_reset"
@@ -7656,7 +7679,7 @@ class ShipReviewPass1HardeningRegressionsTest(unittest.TestCase):
     def test_drain_only_preflight_tolerates_invalid_comfy_preset_and_malformed_env_url(self):
         from workbench import inputs as wb_inputs, segments as seg_mod
         from workbench.i18n import InputError
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch("shutil.which", return_value="/fake/ffmpeg"):
             root = Path(td)
             script = _sample_film(root, shots=2)
 
@@ -8994,7 +9017,7 @@ class ShipStep7FinalCoverageGapsTest(unittest.TestCase):
         from h3ref import control, film as film_mod
         from workbench import jobs as jobs_mod
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch("shutil.which", return_value="/fake/ffmpeg"):
             root = Path(td)
             app, client, headers = self._make_app(root)
             runner = app.extensions["jobs"]
@@ -10250,7 +10273,8 @@ class ShipPass3BlockersAndStateMatrixRegressionsTest(unittest.TestCase):
             rec.update(status="succeeded", operation="pipeline")
             runner.save(rec)
             asm_ver = runner.snapshot("logres1", include_logs=False)["assembly"]["version"]
-            with mock.patch.object(runner, "launch") as m_launch:
+            with mock.patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 mock.patch.object(runner, "launch") as m_launch:
                 res_asm = runner.start_video_operation("logres1", "assemble", {}, version=asm_ver)
             self.assertEqual(res_asm["operation"], "assemble")
             m_launch.assert_called_once()
@@ -13215,7 +13239,7 @@ class ShipPass3BlockingFixesRegressionsTest(unittest.TestCase):
         from PIL import Image
         from workbench.jobs import Jobs
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("shutil.which", return_value="/fake/ffmpeg"):
             root = Path(tmp)
             storage = root / ".workbench"
             jobs = Jobs(root, storage)
@@ -14359,7 +14383,8 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
             runner.invalidate_summary_cache("cr1")
             snap_seg = client.get("/api/jobs/cr1", headers=headers).get_json()
             seg_card = snap_seg["segments"][0]
-            with patch.object(runner, "save", side_effect=OSError("disk full")), patch.object(runner, "launch"):
+            with patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 patch.object(runner, "save", side_effect=OSError("disk full")), patch.object(runner, "launch"):
                 r_seg = client.post(
                     "/api/jobs/cr1/segments/1/regenerate",
                     json={"version": seg_card["version"]},
@@ -14371,7 +14396,8 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
 
             # D) start_video_operation(operation='assemble') failure removes orphaned assembly-edit.json.
             asm_ver = snap_seg["assembly"]["version"]
-            with patch.object(runner, "save", side_effect=OSError("disk full")), patch.object(runner, "launch"):
+            with patch("shutil.which", return_value="/fake/ffmpeg"), \
+                 patch.object(runner, "save", side_effect=OSError("disk full")), patch.object(runner, "launch"):
                 r_asm = client.post(
                     "/api/jobs/cr1/assemble",
                     json={"version": asm_ver},
