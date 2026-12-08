@@ -4794,7 +4794,8 @@ class ShipReviewPass1FinalRegressionsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (out_seg / "inputs" / "segment-edit.json").write_text(
-                json.dumps({"number": 1, "revision": "revpub1", "generated": True, "publishing": True, "applied": False}),
+                json.dumps({"number": 1, "revision": "revpub1", "generated": True, "publishing": True, "applied": False,
+                            "previous": {}, "files": {"clips/seg1.mp4": {"previous": None, "next": str(staged_clip)}}}),
                 encoding="utf-8",
             )
             rec_seg = {
@@ -6508,7 +6509,7 @@ except RuntimeError:
             }), encoding="utf-8")
             r_file = client.get("/api/jobs/sart1/files/clips/seg1.mp4", headers=headers)
             try:
-                self.assertEqual(r_file.status_code, 200)
+                self.assertEqual(r_file.status_code, 404)
             finally:
                 r_file.close()
 
@@ -11445,7 +11446,7 @@ class OrphanDowngradeRedactionDeadlockRegressionsTest(unittest.TestCase):
             req_c = self._seed_two_shot_film(out_c)
             req_c.update(operation="pipeline", drain_only=True, drain_no_assemble=True, _restore_operation="frame")
             (out_c / "inputs" / "request.json").write_text(json.dumps(req_c), encoding="utf-8")
-            (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {}}), encoding="utf-8")
+            (out_c / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "applied": False, "previous": {"cny": 0.1}}), encoding="utf-8")
             (out_c / "state.json").write_text(
                 json.dumps({"frames": {"s1-1": {"cny": 0.1}, "s2-1": {"cny": 0.1}}, "segs": {}}),
                 encoding="utf-8",
@@ -16743,7 +16744,7 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
         staged_dir = inputs_dir / f"segment-{revision}"
         staged_dir.mkdir()
         (inputs_dir / "segment-edit.json").write_text(json.dumps({
-            "number": number, "revision": revision, "applied": False, **pending_fields,
+            "number": number, "revision": revision, "applied": False, "previous": {}, **pending_fields,
         }), encoding="utf-8")
         (staged_dir / "state.json").write_text(json.dumps({"segs": {str(number - 1): staged}}), encoding="utf-8")
 
@@ -16798,7 +16799,9 @@ class PreLandingRecoveryRegressionsTest(unittest.TestCase):
                     if edit_state == "submission_unknown":
                         self._stage_segment(out, 2, {"submission_unknown": True, "task": None})
                     else:
-                        self._stage_segment(out, 2, {"cny": 0.5}, **{edit_state: True})
+                        staged_clip = out / "inputs/segment-prelanding/clips/seg2.mp4"
+                        self._stage_segment(out, 2, {"cny": 0.5}, **{edit_state: True},
+                                            files={"clips/seg2.mp4": {"previous": None, "next": str(staged_clip)}})
                         staged_clips = out / "inputs" / "segment-prelanding" / "clips"
                         staged_clips.mkdir()
                         (staged_clips / "seg2.mp4").write_bytes(b"clip")
@@ -17267,6 +17270,8 @@ class Run4PipelineRegressions(unittest.TestCase):
         self.assertTrue(keep.exists())
 
     def test_run4_frame_billing_keeps_unknown_and_rejects_negative_charge(self):
+        from PIL import Image
+
         with mock.patch.object(config, "apimart_key", return_value="fixture"), \
              mock.patch.object(http, "request", return_value={"status": "completed", "cost": -1,
                                                                "result": {"images": [{"url": ["fixture"]}]}}):
@@ -17274,7 +17279,7 @@ class Run4PipelineRegressions(unittest.TestCase):
         for charge in (None, -1, True, float("inf"), "unknown"):
             with self.subTest(charge=charge), \
                  mock.patch.object(frames, "poll", return_value={"state": "done", "url": "fixture", "cny": charge}), \
-                 mock.patch.object(http, "download") as download:
+                 mock.patch.object(http, "download", side_effect=lambda _, path: Image.new("RGB", (2, 2)).save(path)) as download:
                 settled = mock.Mock()
                 self.assertIsNone(frames.draw("prompt", [], "9:16", self.root / "frame.png",
                                               task="accepted", settle=settled))

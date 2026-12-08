@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image
+
 from h3ref import frames, http, rewrite, rh
 from scripts import ab_eval, ab_variants
 from scripts.ab_state import ExperimentError, Journal, money
@@ -15,7 +17,7 @@ class ABRecoveryRegressions(unittest.TestCase):
         self.root = Path(directory.name)
         self.journal_path = self.root / "ab_state.json"
         self.picture = self.root / "opening.png"
-        self.picture.write_bytes(b"opening")
+        Image.new("RGB", (2, 2)).save(self.picture)
 
     def run_session(self, *, resume=False, cap="10"):
         journal = Journal(self.journal_path, "run", "rules", money(cap), resume=resume)
@@ -28,7 +30,7 @@ class ABRecoveryRegressions(unittest.TestCase):
             return {"url": "https://example.invalid/opening.jpg"}
 
         def download(url, path):
-            path.write_bytes(b"completed image")
+            path.write_bytes(self.picture.read_bytes())
 
         with patch.object(frames.media, "shrink", return_value=self.picture), \
              patch.object(frames.config, "apimart_key", return_value="test-key"), \
@@ -44,7 +46,7 @@ class ABRecoveryRegressions(unittest.TestCase):
             self.assertEqual(resumed.journal.committed_cny(), money("0.5"))
             upload_request.side_effect = upload
             result = resumed.image("side/image-1", "Opening scene", [self.picture], "16:9")
-            self.assertEqual(result.read_bytes(), b"completed image")
+            self.assertEqual(result.read_bytes(), self.picture.read_bytes())
             self.assertEqual(resumed.journal.committed_cny(), money("0.2"))
             submit.assert_called_once()
 
@@ -146,7 +148,7 @@ class ABRecoveryRegressions(unittest.TestCase):
 
     def assert_resumed_charge_blocks_next_submission(self, kind):
         def download(url, path):
-            path.write_bytes(b"completed media")
+            path.write_bytes(self.picture.read_bytes() if kind == "image" else b"completed media")
 
         sent = {"data": [{"task_id": "image-task"}]} if kind == "image" else "video-task"
         provider = frames if kind == "image" else rh
@@ -168,7 +170,8 @@ class ABRecoveryRegressions(unittest.TestCase):
             resumed = self.run_session(resume=True, cap="1.00")
             fetch.side_effect = download
             media_path = getattr(resumed, kind)("first", *arguments)
-            self.assertEqual(media_path.read_bytes(), b"completed media")
+            expected = self.picture.read_bytes() if kind == "image" else b"completed media"
+            self.assertEqual(media_path.read_bytes(), expected)
             with self.assertRaisesRegex(ExperimentError, "budget_exhausted"):
                 getattr(resumed, kind)("second", *arguments)
             self.assertEqual(resumed.journal.committed_cny(), money("0.80"))

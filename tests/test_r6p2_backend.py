@@ -413,7 +413,8 @@ class BackendRunSixPassTwo(unittest.TestCase):
 
     def test_manual_frame_failure_accounts_for_confirmed_charge_once(self):
         target = self.out / "frames/s1-1.png"
-        pending = {"key": "s1-1", "revision": "a" * 32, "prompt": "Revised", "task": "new", "previous": {}}
+        pending = {"key": "s1-1", "revision": "a" * 32, "prompt": "Revised", "task": "new",
+                   "previous": {"prior_cny": 1, "prior_billing_complete": False}}
         jobs.write_json(self.out / "inputs/frame-edit.json", pending)
         self.job.put("frames", "s1-1", prior_cny=1, prior_billing_complete=False)
         with mock.patch.object(storyboard, "plan", return_value=(self.script, None, None, [

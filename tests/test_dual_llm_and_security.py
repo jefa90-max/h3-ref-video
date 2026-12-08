@@ -1317,7 +1317,7 @@ class DirectoriesPackagingAndPerfTest(unittest.TestCase):
             fjob.put("segs", "0", revision="orig1", file=str(job_out / "clips" / "seg1.mp4"), cny=0.1, zh="s1", h3="h3-1")
             from workbench.storyboard import review_state
             (job_out / "inputs" / "segment-edit.json").write_text(
-                json.dumps({"number": 1, "revision": "revdead", "applied": False, "previous": {"revision": "orig1"}, "prompt": "retry s1", "prompt_format": "source"}),
+                json.dumps({"number": 1, "revision": "revdead", "applied": False, "previous": fjob.state["segs"]["0"], "prompt": "retry s1", "prompt_format": "source"}),
                 encoding="utf-8",
             )
             (job_out / "inputs" / "segment-revdead" / "state.json").write_text(

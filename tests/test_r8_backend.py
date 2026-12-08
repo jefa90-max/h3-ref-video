@@ -213,8 +213,9 @@ class RunEightBackendTests(unittest.TestCase):
         self.assertEqual((saved["task"], saved["billed_task"], saved["cny"]), ("live", "live", 9))
 
     def test_d05_frame_publish_replaces_stale_unconfirmed_ledger(self):
-        self.job.put("frames", "s1-1", unconfirmed_billing={"task": "older", "prior_complete": True})
-        self.pending_frame(task="paid", prompt="edit", downloaded=True, previous={"cny": 2}, prior_cny=1)
+        previous = {"cny": 2, "unconfirmed_billing": {"task": "older", "prior_complete": True}}
+        self.job.put("frames", "s1-1", **previous)
+        self.pending_frame(task="paid", prompt="edit", downloaded=True, previous=previous, prior_cny=1)
         (self.out / "inputs" / f"frame-{REVISION}.png").write_bytes(b"unpriced")
         storyboard.regenerate(self.request)
         saved = self.live_frame()
@@ -547,7 +548,7 @@ class RunEightBackendTests(unittest.TestCase):
     def test_c03_resumed_frame_settlement_clears_old_revision(self):
         self.job.put("frames", "s1-1", task="paid", revision=REVISION, prior_cny=2)
         with mock.patch.object(frames, "poll", return_value={"state": "done", "cny": 1, "url": "new"}), \
-             mock.patch.object(http, "download", side_effect=lambda _, path: path.write_bytes(b"new")):
+             mock.patch.object(http, "download", side_effect=lambda _, path: Image.new("RGB", (2, 2)).save(path)):
             self.assertEqual(self.stage_frames(), [])
         self.assertIsNone(self.live_frame()["revision"])
 

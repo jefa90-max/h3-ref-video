@@ -1,4 +1,5 @@
 """Offline regressions for Run 8 Pass 1."""
+import ctypes
 import errno
 import io
 import json
@@ -178,9 +179,11 @@ class RunEightPassOne(unittest.TestCase):
                                                      + "\nPress Enter after you have granted access\n"))
 
                 def poll():
-                    if slot.active_state == "awaiting_drive_auth":
-                        observed.append(slot.auth_url)
-                        return 0
+                    with manager._lock:
+                        if slot.active_state == "awaiting_drive_auth":
+                            if not observed:
+                                observed.append(slot.auth_url)
+                            return 0
                     return 0 if child.stdout.closed else None
 
                 child.poll.side_effect = poll
@@ -298,7 +301,9 @@ class RunEightPassOne(unittest.TestCase):
 
     def test_e16_publishing_frame_keeps_unpriced_legacy_backed_up_frame_incomplete(self):
         Image.new("RGB", (2, 2)).save(self.frame)
-        self.draft_frame(downloaded=True, cny=2, previous={"file": None, "cny": None, "prior_cny": 1})
+        previous = {"file": None, "cny": None, "prior_cny": 1}
+        self.job.put("frames", KEY, **previous)
+        self.draft_frame(downloaded=True, cny=2, previous=previous)
         Image.new("RGB", (3, 3)).save(self.out / "inputs" / f"frame-{REVISION}.png")
         storyboard.regenerate(self.request)
         self.assertEqual((self.live_frame()["cny"], self.live_frame()["billing_complete"]), (3, False))
@@ -371,8 +376,10 @@ class RunEightPassOne(unittest.TestCase):
 
     def test_e21_clip_publication_keeps_unpriced_legacy_billing_incomplete(self):
         self.clip.write_bytes(b"unpriced")
+        previous = {"cny": None, "prior_cny": 1}
+        self.job.put("segs", "0", **previous)
         self.draft_segment({"file": "clips/seg1.mp4", "cny": 2}, generated=True,
-                           version=segments.clip_version(self.clip, self.out), previous={"cny": None, "prior_cny": 1})
+                           version=segments.clip_version(self.clip, self.out), previous=previous)
         self.regenerate_segment()
         live = film.Job(self.out).state["segs"]["0"]
         self.assertEqual((live["cny"], live["billing_complete"]), (3, False))
@@ -611,3 +618,15 @@ class RunEightPassOne(unittest.TestCase):
         with self.assertRaises(server._UnsafeExplorerPath):
             server._open_pinned_windows_explorer(r"Z:\out", kernel)
         kernel.CreateFileW.assert_not_called()
+
+    def test_e34_checks_drive_type_for_local_spelling(self):
+        fake_os = SimpleNamespace(**{**vars(os), "name": "nt"})
+        kernel = mock.Mock()
+        with mock.patch.object(server, "os", fake_os), mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True):
+            for drive_type, remote in ((4, True), (3, False)):
+                with self.subTest(drive_type=drive_type):
+                    kernel.GetDriveTypeW.return_value = drive_type
+                    self.assertIs(server._is_windows_remote_drive(r"Z:\out"), remote)
+                    expected = None if remote else Path(r"Z:\out")
+                    self.assertEqual(server._parse_safe_windows_reparse_target(r"Z:\out", self.out), expected)
+                    kernel.GetDriveTypeW.assert_called_with("Z:\\")

@@ -293,7 +293,8 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         with self.assertRaises(jobs.JobControlStateError):
             self.runner.stop("job")
         saved = json.loads((self.runner.storage / "jobs/job.json").read_text())
-        self.assertEqual(saved["status"], "queued")
+        self.assertEqual(saved["status"], "failed")
+        self.assertEqual(saved["error_code"], "rollback_failed")
         self.assertEqual(saved["restart_prev_operation"], "pipeline")
 
     def test_r5p1_prefill_rejects_missing_or_invalid_saved_fields(self):
@@ -2822,6 +2823,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         ):
             with self.subTest(previous=previous, charge=charge):
                 (self.out / "frames/s1-1.png").unlink(missing_ok=True)
+                self.write_json("state.json", {"frames": {"s1-1": previous}, "segs": {}})
                 Image.new("RGB", (8, 8)).save(self.out / "inputs" / f"frame-{revision}.png")
                 self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": revision, "prompt": "new",
                                 "previous": previous, "task": "accepted", "downloaded": True, "cny": charge})
@@ -2837,6 +2839,7 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
         temporary = self.out / "inputs" / f"frame-{revision}.png"
         Image.new("RGB", (8, 8)).save(temporary)
         original = temporary.read_bytes()
+        self.write_json("state.json", {"frames": {"s1-1": {"cny": 0.25}}, "segs": {}})
         pending = self.write_json("inputs/frame-edit.json", {"key": "s1-1", "revision": revision, "prompt": "new",
                                   "previous": {"cny": 0.25}, "task": "accepted"})
         with mock.patch.object(frames, "poll", return_value={"state": "failed", "error": "expired"}), \
@@ -2930,7 +2933,9 @@ subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                     self.write_json("state.json", {"segs": {"0": live}})
                     if batch:
                         revision = segments.prepare_rewrite_prompts(request, "all")
-                    self.staged_segment(staged)
+                    path = self.staged_segment(staged)
+                    pending = json.loads(path.read_text())
+                    self.write_json("inputs/segment-edit.json", {**pending, "previous": live})
                     self.write_json("state.json", {"segs": {"0": live}})
                     if batch:
                         with mock.patch.object(film.rewrite, "rewrite", return_value="Walk."):
@@ -3721,7 +3726,8 @@ print(json.dumps(prepare_downgrade(Path(sys.argv[1]))))
                 with self.runner._rollback_companion_files(self.out, record, (), created_staged_revs=[revision]):
                     self.runner.restart(record, request | {"operation": "segment"}, {}, unlink_inputs=(draft.name,))
         saved = json.loads((self.runner.storage / "jobs/job.json").read_text())
-        self.assertEqual((saved["operation"], saved["status"]), ("segment", "queued"))
+        self.assertEqual((saved["operation"], saved["status"]), ("segment", "failed"))
+        self.assertEqual(saved["error_code"], "rollback_failed")
         self.assertEqual(saved["operation_id"], record["operation_id"])
         self.assertTrue(draft.is_file())
         self.assertTrue(staged.is_dir())

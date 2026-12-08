@@ -130,10 +130,10 @@ class StateSave(unittest.TestCase):
         self.assertGreater(sum(waits), 0)
         self.assertLessEqual(sum(waits), 5)
         self.assertEqual(self.job.file.read_bytes(), self.previous)
-        self.assertEqual(self.job.state["segs"]["0"]["task"], "accepted-task")
+        self.assertNotIn("task", self.job.state["segs"]["0"])
         self.assertEqual(list(self.job.dir.glob(".*.tmp")), [])
 
-    def test_unrelated_errors_fail_immediately_without_losing_pending_task(self):
+    def test_unrelated_errors_fail_immediately_and_restore_pending_state(self):
         for error in (PermissionError(errno.EACCES, "POSIX permission denied"), self.denied(87),
                       OSError(errno.ENOSPC, "disk full")):
             with self.subTest(error=error), patch.object(Path, "replace", side_effect=error), \
@@ -143,7 +143,7 @@ class StateSave(unittest.TestCase):
                     self.job.put("segs", "0", task="accepted-task")
                 self.assertIs(raised.exception, error)
                 self.assertEqual(self.job.file.read_bytes(), self.previous)
-                self.assertEqual(self.job.state["segs"]["0"]["task"], "accepted-task")
+                self.assertNotIn("task", self.job.state["segs"]["0"])
                 self.assertEqual(list(self.job.dir.glob(".*.tmp")), [])
 
     def test_concurrent_segments_keep_all_task_ids_when_publication_is_retried(self):

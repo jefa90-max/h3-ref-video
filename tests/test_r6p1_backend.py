@@ -111,7 +111,7 @@ class BackendRunSixPassOne(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "expired"):
                 film._generate_segment(self.job, {}, {"idx": 0}, [])
         extract.assert_not_called()
-        self.assertEqual(self.tail.read_bytes(), b"existing tail")
+        self.assertFalse(self.tail.exists())
 
     def test_r6p1_presubmit_upload_failure_keeps_leftover_media(self):
         self.clip.write_bytes(b"clip")
@@ -295,7 +295,8 @@ class BackendRunSixPassOne(unittest.TestCase):
         target.write_bytes(b"previous frame without billing")
         pending_path = self.out / "inputs/frame-edit.json"
         jobs.write_json(pending_path, {"key": "s1-1", "revision": "frame", "downloaded": True,
-                                       "cny": 1, "prompt": "Walk", "previous": {}})
+                                       "cny": 1, "prompt": "Walk",
+                                       "previous": {"prior_cny": 1, "prior_billing_complete": False}})
         (self.out / "inputs/frame-frame.png").write_bytes(b"replacement")
         self.job.put("frames", "s1-1", prior_cny=1, prior_billing_complete=False)
         save = film.Job.save
@@ -415,7 +416,7 @@ class BackendRunSixPassOne(unittest.TestCase):
 
     def test_r6p1_rewrite_resume_removes_transferred_staged_edit(self):
         self.job.put("segs", "0", revision="rewrite", zh="New prompt", h3="Rewritten",
-                     cny=1.25, unapplied_edit={"revision": "edit", "prompt": "Old prompt"})
+                     cny=1.25, billed_edit_revision="edit", unapplied_edit={"revision": "edit", "prompt": "Old prompt"})
         self.stage_edit({"terminal_failed": True, "cny": 0.25, "task": "failed"})
         jobs.write_json(self.out / "inputs/prompt-rewrite.json", {"revision": "rewrite",
                         "mode": "single", "targets": [{"number": 1, "prompt": "New prompt"}]})
@@ -444,18 +445,17 @@ class BackendRunSixPassOne(unittest.TestCase):
         self.assertEqual(self.clip.read_bytes(), b"replacement")
         self.assertIs(film.Job(self.out).state["segs"]["0"]["billing_complete"], False)
 
-    def test_r6p1_local_batch_frame_allows_partial_drain_without_provider(self):
+    def test_r6p1_local_batch_frame_requires_apimart_for_partial_drain(self):
         self.job.put("frames", "s1-1", task="frame-paid")
         self.job.put("segs", "0", task="video-paid", provider="runninghub")
         png = self.out / "frames/s1-1.png"
         Image.new("RGB", (2, 2)).save(png)
         request = {**self.request, "drain_only": True}
-        self.assertTrue(inputs.has_alternate_drain_work(request, ["runninghub"], {}))
+        self.assertFalse(inputs.has_alternate_drain_work(request, ["runninghub"], {}))
         with mock.patch("shutil.which", return_value="ffmpeg"):
-            inputs.preflight(request, {})
-            png.unlink()
             with self.assertRaises(inputs.InputError):
                 inputs.preflight(request, {})
+            inputs.preflight(request, {"APIMART_API_KEY": "fixture"})
 
     def test_r6p1_unverified_group_created_after_leader_signal_is_not_signalled(self):
         # Only simulated liveness and signals are used on every host.
