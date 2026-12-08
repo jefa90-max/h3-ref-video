@@ -275,10 +275,10 @@ def _cmd_one_locked(a, out: Path):
             readable_clip = has_live_clip
         except OSError:
             has_live_clip, readable_clip = True, False
-        bound_duration = media.duration(clip, require_video=True) if bound_clip and readable_clip and not moderated else 0
-        dur = bound_duration if not saw_running and prior_phase in (None, "download") else 0
+        task_media = bound_clip and not saw_running and prior_phase in (None, "download")
+        dur = media.duration(clip, require_video=True) if task_media and readable_clip and not moderated else 0
         if dur <= 0:
-            if bound_clip and readable_clip and (moderated or bound_duration <= 0):
+            if task_media and readable_clip:
                 control.safe_unlink_child(out, clip.name)
                 control.fsync_directory(out)
             if (has_live_clip and st.get("cny") is None) or st.get("billing_complete") is False:

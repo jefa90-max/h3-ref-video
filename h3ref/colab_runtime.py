@@ -153,7 +153,7 @@ _STRIPPED_PROJECT_SECRETS = (
     "CLAUDE_CODE_OAUTH_TOKEN",
     "NGROK_AUTHTOKEN",
 )
-_URL_RE = re.compile(r"(https://accounts\.google\.com/\S+)")
+_URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\x1b]+)")
 _DRIVE_AUTH_URL_PREFIX = "https://accounts.google.com/"
 _MAX_DRIVE_AUTH_URL_CHARS = 8192
 _OAUTH_TOKEN_RE = re.compile(
@@ -1162,12 +1162,21 @@ class ColabRuntimeManager:
         return str(redactor(text)) if callable(redactor) else text
 
     def _safe_drive_auth_url(self, url: str | None) -> str | None:
-        if (url and url.startswith(_DRIVE_AUTH_URL_PREFIX)
-                and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS
-                and all(self._redact_text(candidate) == candidate
-                        and not (_OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate))
-                        for candidate in (url, urllib.parse.unquote(url)))):
-            return url
+        if not (url and url.startswith(_DRIVE_AUTH_URL_PREFIX)
+                and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS):
+            return None
+        checked = set()
+        variants = {url}
+        for _ in range(5):
+            if any(self._redact_text(candidate) != candidate
+                   or _OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate)
+                   for candidate in variants):
+                return None
+            checked.update(variants)
+            variants = {decode(candidate) for candidate in variants
+                        for decode in (urllib.parse.unquote, urllib.parse.unquote_plus)} - checked
+            if not variants:
+                return url
         return None
 
     def _reader_line(self, text: str, *, truncated=False, complete=True) -> str:
@@ -1964,7 +1973,7 @@ class ColabRuntimeManager:
                 raise RuntimeError(message("colab_cli_auth_failed", reason="login cancelled"))
 
             def _scrub_code(text: str, code_val: str | None) -> str:
-                out = text
+                out = self._redact_text(text)
                 if code_val and len(code_val) >= 6:
                     quoted = urllib.parse.quote(code_val, safe="")
                     for variant in (
@@ -1990,12 +1999,16 @@ class ColabRuntimeManager:
                     nonlocal collected_chars, saw_keyring_warning
                     if _KEYRING_SAVE_WARNING_MARKER in chunk:
                         saw_keyring_warning = True
-                    if len(chunk) > 65536:
-                        chunk = chunk[-65536:]
-                    m = _URL_RE.search(chunk)
-                    auth_url = self._safe_drive_auth_url(m.group(1).strip()) if m else None
-                    if m and not auth_url:
-                        chunk = chunk[:m.start(1)] + "[REDACTED]" + chunk[m.end(1):]
+                    auth_url = None
+
+                    def _screen_url(match):
+                        nonlocal auth_url
+                        safe_url = self._safe_drive_auth_url(match.group(1))
+                        if safe_url and auth_url is None:
+                            auth_url = safe_url
+                        return safe_url or "[REDACTED]"
+
+                    chunk = _URL_RE.sub(_screen_url, chunk)
                     collected.append(chunk)
                     collected_chars += len(chunk)
                     while collected_chars > 65536 and len(collected) > 1:
@@ -2004,7 +2017,8 @@ class ColabRuntimeManager:
                     if auth_url:
                         should_signal = False
                         with self._lock:
-                            if self._cli_auth is ca and not ca.code_submitted.is_set() and not ca.cancel_event.is_set():
+                            if (self._cli_auth is ca and ca.auth_url is None
+                                    and not ca.code_submitted.is_set() and not ca.cancel_event.is_set()):
                                 ca.auth_url = auth_url
                                 ca.active_state = "awaiting_cli_auth"
                                 should_signal = True
@@ -2013,6 +2027,9 @@ class ColabRuntimeManager:
 
                 def _read_stdout() -> None:
                     buf = ""
+                    url_start = None
+                    discard_url = False
+                    prefix = _DRIVE_AUTH_URL_PREFIX
                     try:
                         while True:
                             ch = proc.stdout.read(1)
@@ -2020,10 +2037,35 @@ class ColabRuntimeManager:
                                 if buf:
                                     _handle_chunk(buf)
                                 break
+                            delimiter = ch.isspace() or ch == "\x1b"
+                            if discard_url:
+                                if not delimiter:
+                                    continue
+                                discard_url = False
                             buf += ch
-                            if ch == "\n" or "Enter the authorization code:" in buf or len(buf) >= 8192:
+                            if delimiter:
+                                url_start = None
+                            elif url_start is None and buf.endswith(prefix):
+                                url_start = len(buf) - len(prefix)
+                            if url_start is not None:
+                                if len(buf) - url_start > _MAX_DRIVE_AUTH_URL_CHARS:
+                                    _handle_chunk(buf[:url_start] + "[REDACTED]")
+                                    buf = ""
+                                    url_start = None
+                                    discard_url = True
+                                continue
+                            if ch == "\n" or buf.endswith("Enter the authorization code:"):
                                 _handle_chunk(buf)
                                 buf = ""
+                            elif len(buf) >= 8192:
+                                # Keep any partial Google URL prefix at the chunk boundary.
+                                start = buf.rfind(prefix[0], -(len(prefix) - 1))
+                                if start >= 0 and prefix.startswith(buf[start:]):
+                                    _handle_chunk(buf[:start])
+                                    buf = buf[start:]
+                                else:
+                                    _handle_chunk(buf)
+                                    buf = ""
                     except Exception:
                         pass
 

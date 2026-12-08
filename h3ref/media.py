@@ -92,16 +92,23 @@ def ff(*args):
 
 def duration(path: Path, *, require_video: bool = False) -> float:
     options = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
+
+    def probe(*args):
+        result = subprocess.run(["ffprobe", "-v", "error", *args, "-of", "csv=p=0", str(path)], **options)
+        if result.returncode:
+            detail = (result.stderr or "").strip().lower()
+            if detail.endswith(("invalid data found when processing input", "invalid data found",
+                                "moov atom not found", ": end of file")) or detail == "end of file":
+                return ""
+            raise subprocess.CalledProcessError(result.returncode, result.args, stderr=result.stderr)
+        return result.stdout.strip()
+
     if require_video:
-        video = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
-                                "stream=index", "-of", "csv=p=0", str(path)], **options)
-        if video.returncode or not video.stdout.strip():
+        if not probe("-select_streams", "V:0", "-show_entries", "stream=index"):
             return 0.0
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                         **options).stdout.strip()
+    out = probe("-show_entries", "format=duration")
     if out in ("", "N/A"):
-        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                              "stream=duration", "-of", "csv=p=0", str(path)], **options).stdout.strip()
+        out = probe("-select_streams", "v:0", "-show_entries", "stream=duration")
     try:
         seconds = float(out or 0)
     except ValueError:

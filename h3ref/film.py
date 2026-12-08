@@ -775,14 +775,17 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                     return
                 if updates.get("task") and not task:
                     with job.lock:
+                        records = job.state["frames"]
+                        previous = records.get(key)
+                        records[key] = {**(previous or {}), **stashed, "error": None, **updates}
                         try:
-                            job.put("frames", key, durable=True, **{**stashed, "error": None, **updates})
+                            job.save(durable=True)
                         except BaseException:
-                            # The file replacement may have succeeded before the directory sync failed.
-                            saved, _ = control.safe_read_state_json(job.file, require_dict=True)
-                            entry = ((saved or {}).get("frames") or {}).get(key)
-                            if isinstance(entry, dict) and entry.get("task") == updates["task"]:
-                                job.state["frames"][key] = entry
+                            if not accepted_task_saved(job.file, updates["task"], kind="frames", key=key):
+                                if previous is None:
+                                    records.pop(key, None)
+                                else:
+                                    records[key] = previous
                             try:
                                 print(f"Accepted task {updates['task']} for frame {key}; state save failed", file=sys.stderr)
                             except OSError:
@@ -1411,6 +1414,7 @@ def _generate_segment(
                         previous = records.get(key, {})
                         records[key] = {**previous, **stashed, **endpoint_fields, "task": task, "media_task": task,
                                         "seed": seed, "submitted": time.time(), "phase": "poll", "submission_unknown": False}
+                        records[key].pop("subtitles", None)
                         try:
                             job.save(durable=True)
                         except BaseException:
@@ -1592,14 +1596,16 @@ def _generate_segment(
         if st["state"] == "failed":
             err = st.get("error")
             moderated = st.get("moderation_failed") or frames.is_moderation_error(err)
-            bound_clip = resumed_task and (prior_phase == "tail" or rec.get("media_task") == rec["task"])
+            bound_clip = resumed_task and not saw_running and (
+                prior_phase == "tail" or (prior_phase in (None, "download") and rec.get("media_task") == rec["task"])
+            )
             try:
                 has_live_clip = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
                 readable_clip = has_live_clip
             except OSError:
                 has_live_clip, readable_clip = True, False
             corrupt_clip = local_tail_failed
-            if bound_clip and readable_clip and not saw_running and not local_tail_failed and not moderated:
+            if bound_clip and readable_clip and not local_tail_failed and not moderated:
                 try:
                     duration = media.duration(out)
                     if duration > 0:

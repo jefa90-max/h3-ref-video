@@ -1,4 +1,5 @@
 """Review, regenerate one clip, and assemble saved clips without rerunning the film."""
+import copy
 import hashlib
 import json
 import os
@@ -215,7 +216,7 @@ def read_context(request):
     else:
         publication_current = (not pending.get('active')
                                or current.get('revision') == pending.get('revision')
-                               or current == pending.get('previous'))
+                               or frames._strict_value_equal(current, pending.get('previous')))
     if pending.get('publishing') and not pending.get('applied') and pending_num >= 1 and isinstance(pending.get('previous'), dict):
         records[str(pending_num - 1)] = pending['previous']
     elif pending.get('publishing') and pending.get('applied') and isinstance(pending.get('active'), dict) and publication_current and pending_num >= 1:
@@ -358,7 +359,7 @@ def artifact_context(out):
         else:
             publication_current = (not pending.get('active')
                                    or current.get('revision') == pending.get('revision')
-                                   or current == pending.get('previous'))
+                                   or frames._strict_value_equal(current, pending.get('previous')))
     return {'pending': pending, 'publication_current': publication_current, 'file_versions': {}}
 
 
@@ -378,14 +379,26 @@ def pending_superseded(active, pending, staged, *, out, number):
     has_snapshot = not prev or set(prev.keys()) != {'revision'}
     reconciled_terminal = bool(staged.get('terminal_failed') and active.get('terminal_failed') and active.get('task') == staged.get('task'))
     if not failed_staged_billing_transferred(active, pending, staged):
+        expected_billing = prev
+        if reconciled_terminal:
+            expected_billing = dict(prev)
+            if expected_billing.get('file') and expected_billing.get('cny') is None:
+                expected_billing['billing_complete'] = False
+            film.collapse_prior_billing(expected_billing, segment=True)
+            expected_billing['billed_task'] = None
         fields = ("cny", "coins", "run_s", "prior_cny", "prior_coins", "prior_run_s",
                   "billed_task", "billed_edit_revision", "unconfirmed_billing")
-        if (any(not frames._strict_value_equal(active.get(field), prev.get(field)) for field in fields)
-                or any(not frames._strict_value_equal(active.get(field, True), prev.get(field, True))
+        if (any(not frames._strict_value_equal(active.get(field), expected_billing.get(field)) for field in fields)
+                or any(not frames._strict_value_equal(active.get(field, True), expected_billing.get(field, True))
                        for field in ("billing_complete", "prior_billing_complete"))):
             return True
     active_task = active.get('task')
     active_unknown = bool(active.get('submission_unknown') and not active_task)
+    if active_unknown and not (prev.get('submission_unknown') and not prev.get('task')):
+        return True
+    if (not has_snapshot and active_task is not None and not active.get('terminal_failed')
+            and not film.video_download_recorded(active)):
+        return True
     if (
         (active_unknown or task_unresolved(active, out_dir=out, clip_path=f'clips/seg{number}.mp4'))
         and not _staged_edit_requires_recovery(pending, staged, out=out)
@@ -1273,9 +1286,11 @@ def edit_retrievable(request, context):
     out = Path(request['output_dir'])
     if not pending or pending.get('revision') != request.get('segment_revision') or not isinstance(pending.get('previous'), dict):
         return False
+    if pending.get('publishing') and active.get('revision') == pending['revision']:
+        return has_local_clip(out, f'clips/seg{number}.mp4')
+    if active.get('submission_unknown') and not active.get('task'):
+        return False
     if pending.get('publishing'):
-        if active.get('revision') == pending['revision']:
-            return has_local_clip(out, f'clips/seg{number}.mp4')
         if pending_superseded(active, pending, staged, out=out, number=number):
             return False
         if staged.get('terminal_failed'):
@@ -1468,6 +1483,8 @@ def preflight(request, env):
         if has_local_clip(out, f'clips/seg{number}.mp4'):
             return
         raise InputError('segment_media', path=f'clips/seg{number}.mp4')
+    if pending.get('publishing') and active_rec.get('submission_unknown') and not active_rec.get('task'):
+        raise InputError('segment_changed', number=number)
     if not pending.get('publishing') and segment_mutation_locked(out, number, active_rec, {}, {}):
         raise InputError('segment_locked', number=number)
     if '_segment_preparation' not in request and pending_superseded(active_rec, pending, staged, out=out, number=number):
@@ -1604,12 +1621,16 @@ def prepare_regeneration(request, number, version, *, prompt=None, prompt_format
         if not staged_bad and staged.get('terminal_failed'):
             live = job.state['segs'].setdefault(index, {})
             if _mark_failed_staged_billing(live, pending, staged, out=out):
+                for field in ('cny', 'coins', 'run_s', 'billing_complete', 'prior_cny', 'prior_coins',
+                              'prior_run_s', 'prior_billing_complete', 'billed_task', 'billed_edit_revision',
+                              'unconfirmed_billing', 'file'):
+                    if field in live:
+                        preparation['previous'][field] = copy.deepcopy(live[field])
+                    else:
+                        preparation['previous'].pop(field, None)
+                _validate_rewrite_json_size(preparation, field='prompt')
+                live.pop('attempt_blocked', None)
                 job.save(durable=True)
-                film.clear_prior_billing(preparation['previous'])
-                for field in ('cny', 'billing_complete', 'coins', 'run_s', 'file'):
-                    if field not in live:
-                        continue
-                    preparation['previous'][field] = live[field]
         elif live is not None and preparation['previous'] != live:
             live.pop('unapplied_edit', None)
             live.pop('attempt_blocked', None)
@@ -1776,6 +1797,8 @@ def _regenerate(request):
         _retire_publication_backups(request, out, index, target)
         _finish_segment_publication(out, pending_path, pending, target, request['lang'])
         return
+    if pending.get('publishing') and active_rec.get('submission_unknown') and not active_rec.get('task'):
+        raise InputError('segment_changed', number=number)
     if not pending.get("publishing") and segment_mutation_locked(out, number, active_rec, {}, {}):
         raise InputError("segment_locked", number=number)
     if pending_superseded(active_rec, pending, staged.state["segs"].get(index, {}), out=out, number=number):
@@ -1929,7 +1952,19 @@ def _regenerate(request):
     if isinstance(pending_billing, dict):
         raw_prior = pending_billing.get("prior")
         prior = dict(raw_prior) if isinstance(raw_prior, dict) else {}
-        if not request.get("demo") and _invalid_segment_metrics(prior):
+        if raw_prior is None:
+            prior = {field: staged_rec[f"prior_{field}"] for field in ("cny", "coins", "run_s", "billing_complete")
+                     if f"prior_{field}" in staged_rec}
+        elif not isinstance(raw_prior, dict):
+            prior["billing_complete"] = False
+        if not request.get("demo") and (
+            _invalid_segment_metrics(prior) or _invalid_segment_metrics(staged_rec)
+            or staged_rec.get("prior_billing_complete") is False
+            or any(billing[field] is None
+                   and all(frames.finite_nonnegative_number(record.get(field)) is not None
+                           for record in (previous, incoming))
+                   for field in ("coins", "run_s"))
+        ):
             prior["billing_complete"] = False
         prior_totals = _publication_billing(previous, prior)
         published["unconfirmed_billing"] = {

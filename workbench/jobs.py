@@ -822,6 +822,14 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
     def _lock_busy() -> bool:
         return bool(out_dir and probe_worker_lock(out_dir) != "unlocked")
 
+    def _wait_for_lock_release() -> None:
+        deadline = time.monotonic() + 0.25
+        while _lock_busy():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
+            time.sleep(min(0.05, remaining))
+
     if pid <= 1 or pid == os.getpid():
         if _lock_busy():
             raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
@@ -839,13 +847,11 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
             if _lock_busy():
                 raise TimeoutError(f"Orphan worker lock still held or unreadable after pid={pid} reuse")
             return
-        lock_busy = _lock_busy()
         leader_alive = process_alive(pid)
         group_alive = _posix_group_alive(pid)
         if not leader_alive and not group_alive:
-            if not lock_busy:
-                return
-            raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
+            _wait_for_lock_release()
+            return
         if leader_alive:
             lock_verified = (
                 expected_identity is None and expected_operation_id and group_alive and can_killpg
@@ -857,9 +863,8 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
                 leader_alive = False
                 group_alive = _posix_group_alive(pid)
                 if not group_alive:
-                    if not _lock_busy():
-                        return
-                    raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
+                    _wait_for_lock_release()
+                    return
             elif group_alive:
                 group_verified = True
         if not leader_alive:
@@ -881,8 +886,7 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
             else:
                 os.kill(pid, sig)
         except ProcessLookupError:
-            if _lock_busy():
-                raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
+            _wait_for_lock_release()
             return
         deadline = time.monotonic() + (2.0 if sig == signal.SIGTERM else 3.0)
         while time.monotonic() < deadline:
@@ -1242,13 +1246,11 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
         live = segments._live_segment_record(state, number)
     except InputError:
         return False, frame_cny, 0.0, 0.0
-    if staged_records is None:
-        revision = edit["revision"]
-        transferred = (live.get("revision") == revision or live.get("billed_edit_revision") == revision
-                       or live.get("unapplied_edit") == {"revision": revision})
-        attempt = edit.get("attempt_error")
-        unstarted = (not (edit.get("generated") or edit.get("publishing") or clip_present or edit.get("error"))
-                     and (attempt is None or (isinstance(attempt, dict) and not attempt.get("task_present"))))
+    if _missing_staged_segment_evidence(staged, edit, live):
+        return False, frame_cny, 0.0, 0.0
+    if staged is None:
+        transferred = _segment_edit_already_accounted(live, edit["revision"])
+        unstarted = not (edit.get("generated") or edit.get("publishing") or clip_present or edit.get("error"))
         return complete and (transferred or unstarted), frame_cny, 0.0, 0.0
     if not isinstance(staged_records, dict) or any(not isinstance(rec, dict) for rec in staged_records.values()):
         return False, frame_cny, 0.0, 0.0
@@ -1272,6 +1274,28 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
     video_cny, _ = _safe_finite_float(pending.get("cny"))
     gpu_seconds, _ = _safe_finite_float(pending.get("run_s"))
     return complete, frame_cny, video_cny, gpu_seconds
+
+
+def _segment_edit_already_accounted(live, revision):
+    return (live.get("revision") == revision or live.get("billed_edit_revision") == revision
+            or live.get("unapplied_edit") == {"revision": revision})
+
+
+def _missing_staged_segment_evidence(staged, edit, live):
+    records = staged.get("segs") if staged is not None else {}
+    if not isinstance(records, dict):
+        return True
+    target = str(edit["number"] - 1)
+    if target in records or _segment_edit_already_accounted(live, edit["revision"]):
+        return False
+    attempt = edit.get("attempt_error")
+    phase = edit.get("phase")
+    return (
+        (attempt is not None and (not isinstance(attempt, dict) or attempt.get("task_present")
+                                  or attempt.get("side_effects") == "unknown"))
+        or (staged is None and phase not in (None, ""))
+        or phase in ("generation", "publish")
+    )
 
 
 def _windows_final_path(fd: int) -> Path:
@@ -1635,7 +1659,12 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tupl
         else:
             staged_rel = f"inputs/segment-{revision}/state.json"
             staged_state, staged_bad = _safe_read_state_json_dict(staged_path)
-            if staged_bad:
+            try:
+                live = segments._live_segment_record(state, number)
+            except InputError:
+                live = {}
+                unreadable = True
+            if staged_bad or _missing_staged_segment_evidence(staged_state, seg_edit, live):
                 unreadable = True
             raw_staged_segs = staged_state.get("segs") if staged_state is not None else None
             if raw_staged_segs is not None and not isinstance(raw_staged_segs, dict):
@@ -1784,6 +1813,8 @@ def _frame_edit_blocker(request, pending, storyboard, context, total_segs):
     from .storyboard import frame_edit_conflicts_with_live
 
     key = pending.get("key")
+    if not isinstance(key, str):
+        return {"kind": "frame", "key_or_number": None}
     number = next((frame["segment"] for frame in storyboard if frame["key"] == key), None)
     if number is not None:
         out = Path(request["output_dir"])
@@ -1804,6 +1835,7 @@ def _retrievable_frame_edit(edit):
     from .storyboard import frame_edit_task_pending
 
     return bool(edit and not edit.get("applied") and not edit.get("submission_unlocked")
+                and _valid_frame_key(edit.get("key")) and control.valid_revision(edit.get("revision"))
                 and not (edit.get("submission_unknown") and not edit.get("task"))
                 and (frame_edit_task_pending(edit) or edit.get("downloaded")))
 
@@ -1823,6 +1855,7 @@ class Jobs:
         self._summary_cache = {}
         self._summary_cache_lock = threading.Lock()
         self._record_generation = {}
+        self._secrets_lock = threading.Lock()
         self.secrets = set()
         self.closing = False
         self._probing_launch = False
@@ -2162,19 +2195,23 @@ class Jobs:
         threading.Thread(target=_recover, daemon=True).start()
 
     def redact(self, value):
-        with self.lock:
+        with self._secrets_lock:
             secrets = sorted(self.secrets, key=len, reverse=True)
         for secret in secrets:
             value = value.replace(secret, "[REDACTED]")
         return value
 
     def remember_secrets(self, env):
-        with self.lock:
+        with self._secrets_lock:
             for key, value in env.items():
                 if not isinstance(value, str):
                     continue
                 cleaned = value.strip()
                 if len(cleaned) >= 8 and (key in SECRET_NAMES or key.endswith(("_API_KEY", "_SECRET", "_AUTH_TOKEN", "_OAUTH_TOKEN"))):
+                    try:
+                        cleaned.encode("utf-8")
+                    except UnicodeEncodeError:
+                        continue
                     self.secrets.add(cleaned)
 
     def save(self, record):
@@ -2358,7 +2395,7 @@ class Jobs:
                 if fd is None:
                     return
                 with os.fdopen(fd, "wb") as handle:
-                    handle.write(redacted.encode("utf-8"))
+                    handle.write(redacted.encode("utf-8", errors="replace"))
                     handle.flush()
                     log_offset = os.fstat(handle.fileno()).st_size
             except (OSError, InputError):
@@ -2946,9 +2983,12 @@ class Jobs:
             result["logs"] = None
         report = next((a for a in artifacts if a["name"] == "report.md"), None)
         safe_report = segments.is_safe_output_artifact_path(out, "report.md") if report else None
-        with self.lock:
-            report_redactions = tuple(sorted((value.encode() for value in self.secrets), key=len, reverse=True))
-        result["report"] = control.safe_read_text_bounded(safe_report, redactions=report_redactions) if safe_report else ""
+        result["report"] = ""
+        if safe_report:
+            with self._secrets_lock:
+                report_redactions = tuple(sorted((value.encode("utf-8", errors="surrogatepass") for value in self.secrets),
+                                                 key=len, reverse=True))
+            result["report"] = control.safe_read_text_bounded(safe_report, redactions=report_redactions)
         result["artifacts"] = artifacts
         frames_done = sum(a["name"].startswith("frames/") for a in artifacts)
         clips_done = sum(a["name"].startswith("clips/") and a["kind"] == "video" for a in artifacts)
@@ -4163,6 +4203,7 @@ class Jobs:
             if record["kind"] != "film" or record["status"] not in SETTLED_STATUSES:
                 raise InputError("frame_operation")
             lock_handle, held_dir = self._acquire_job_posix_lock(record, error_code="frame_operation")
+            lock_handed_off = False
             try:
                 self.available(_held_lock_dir=held_dir)
                 snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_dir)
@@ -4258,6 +4299,10 @@ class Jobs:
                 _validate_json_payload_size(pending, field="prompt", max_bytes=_edit_json_max_bytes())
                 _validate_request_json_size(request)
                 preflight(request, env)
+                if lock_handle is not None:
+                    self._pending_worker_locks[identifier] = lock_handle
+                    lock_handle = None
+                    lock_handed_off = True
                 with self._rollback_companion_files(
                     out, record, ("frame-edit.json", "prompt-rewrite.json"), include_state=True
                 ):
@@ -4297,19 +4342,10 @@ class Jobs:
                                     active_pending.get("error") or message("frame_submission_unlocked", _job_locale(record, request)),
                                 )
                     segments.reconcile_pending_prompt_rewrite(out, request, archive_single_except=0, clear_all=True)
-                    if lock_handle is not None:
-                        self._pending_worker_locks[identifier] = lock_handle
-                        lock_handle = None
-                    try:
-                        return self.restart(record, request, env, staged_frame_edit=pending)
-                    finally:
-                        leftover = self._pending_worker_locks.pop(identifier, None)
-                        if leftover is not None:
-                            try:
-                                leftover.close()
-                            except OSError:
-                                pass
+                    return self.restart(record, request, env, staged_frame_edit=pending)
             finally:
+                if lock_handed_off:
+                    lock_handle = self._pending_worker_locks.pop(identifier, None)
                 if lock_handle is not None:
                     try:
                         lock_handle.close()
@@ -4727,7 +4763,7 @@ class Jobs:
         prior_record = dict(record)
         candidate = dict(record)
         if not record.get("demo"):
-            candidate["state_seeded"] = True
+            candidate["state_seeded"] = bool(prior_st_existed)
         candidate.pop("cleanup_failed", None)
         candidate.pop("cleanup_resolved", None)
         candidate.pop("stop_requested", None)
@@ -4767,6 +4803,9 @@ class Jobs:
             if not record.get("demo") and not prior_st_existed:
                 seed_state_attempted = True
                 write_json(safe_st, {"frames": {}, "segs": {}} if record["kind"] == "film" else {})
+                control.fsync_directory(out_dir)
+                candidate["state_seeded"] = True
+                self.save(candidate)
             if staged_frame_edit is not None:
                 staged_frame_attempted = True
                 write_json(out_dir / "inputs" / "frame-edit.json", staged_frame_edit)
@@ -6126,23 +6165,29 @@ class Jobs:
                 thread.start()
                 worker_lock_handle = None
             except Exception as exc:
-                if worker_lock_handle is not None:
-                    try:
-                        worker_lock_handle.close()
-                    except OSError:
-                        pass
                 if self._run_states.get(record["id"]) is run_state:
                     self._run_states.pop(record["id"], None)
                 record.update(status="failed", error=self.redact(f"{type(exc).__name__}: {exc}"))
                 for field in ("restart_prev_operation", "restart_prev_status", "restart_prev_error", "restart_staged_frame_revision"):
                     record.pop(field, None)
-                if record.get("output_dir"):
-                    self._restore_drain_operation_if_needed(record["output_dir"], record, persist_record=self.save)
-                self._persist_settled_summary_fields(record)
-                self.save(record)
-                self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
-                self.invalidate_summary_cache(record["id"])
+                try:
+                    if record.get("output_dir"):
+                        self._restore_drain_operation_if_needed(record["output_dir"], record, persist_record=self.save)
+                    self._persist_settled_summary_fields(record, require_state_file=bool(record.get("state_seeded")))
+                    try:
+                        self.save(record)
+                    except OSError:
+                        pass
+                finally:
+                    self._record_generation[record["id"]] = self._record_generation.get(record["id"], 0) + 1
+                    self.invalidate_summary_cache(record["id"])
                 raise
+            finally:
+                if worker_lock_handle is not None:
+                    try:
+                        worker_lock_handle.close()
+                    except OSError:
+                        pass
 
     def _persist_settled_summary_fields(self, record, *, require_state_file: bool = False):
         try:
@@ -6483,7 +6528,7 @@ class Jobs:
                         if ends_line or len(line) < line_limit:
                             self.append_job_log(identifier, line, record=record)
                             continue
-                        with self.lock:
+                        with self._secrets_lock:
                             redactions = sorted(self.secrets, key=len, reverse=True)
                         # Look ahead to redact values that cross the truncation boundary.
                         overlap = stream.readline(max(map(len, redactions), default=1))

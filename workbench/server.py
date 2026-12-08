@@ -52,7 +52,7 @@ MAX_JSON_DEPTH = 64
 
 def _check_json_depth(value):
     if isinstance(value, (bytes, bytearray)):
-        value = value.decode(json.detect_encoding(value), errors="surrogatepass")
+        value = value.decode(json.detect_encoding(value))
     depth = 0
     in_string = escaped = False
     for char in value:
@@ -74,11 +74,25 @@ def _check_json_depth(value):
                 depth -= 1
 
 
+def _check_json_strings(value):
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, entry in value.items():
+            _check_json_strings(key)
+            _check_json_strings(entry)
+    elif isinstance(value, list):
+        for entry in value:
+            _check_json_strings(entry)
+
+
 class WorkbenchJSONProvider(DefaultJSONProvider):
     def loads(self, value, **kwargs):
         _check_json_depth(value)
         try:
-            return super().loads(value, **kwargs)
+            parsed = super().loads(value, **kwargs)
+            _check_json_strings(parsed)
+            return parsed
         except RecursionError as exc:
             raise JSONNestingError("JSON nesting depth exceeded") from exc
 
@@ -695,6 +709,7 @@ def create_app(storage=None, env_path=None):
             value = raw.decode("utf-8")
             _check_json_depth(value)
             parsed = json.loads(value)
+            _check_json_strings(parsed)
         except (UnicodeDecodeError, ValueError, RecursionError):
             lang = language()
             return None, job_problem(
@@ -971,6 +986,7 @@ def create_app(storage=None, env_path=None):
                 updates[key] = config.format_endpoint_urls(parsed_urls)
                 continue
             updates[key] = text(value, key, empty=key in KEYS)
+        saved_nodes = {slot_n: runtime.remembered_node(slot_n) for slot_n in colab_runtime.MANAGED_SLOTS}
         with jobs.lock:
             disk_updates = dict(updates)
             mem_updates = dict(updates)
@@ -1006,7 +1022,6 @@ def create_app(storage=None, env_path=None):
             new_comfy_key = (
                 "" if mem_updates["COMFYUI_API_KEY"] is None else mem_updates["COMFYUI_API_KEY"]
             ) if "COMFYUI_API_KEY" in mem_updates else old_comfy_key
-            saved_nodes = {slot_n: runtime.remembered_node(slot_n) for slot_n in colab_runtime.MANAGED_SLOTS}
             slot_urls = {
                 slot_n: str((node or {}).get("url") or "").strip().rstrip("/")
                 for slot_n, node in saved_nodes.items()

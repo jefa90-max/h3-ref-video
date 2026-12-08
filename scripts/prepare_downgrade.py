@@ -385,6 +385,16 @@ def _has_billing_or_output(record) -> bool:
     )
 
 
+def _check_legacy_segment_tasks(records, location):
+    for key, rec in (records or {}).items():
+        legacy_unresolved = "subtitles" not in rec and bool(
+            rec.get("submitted") or rec.get("phase") in ("submit", "poll", "download", "tail")
+            or ("file" in rec and not rec.get("file"))
+        )
+        if film._segment_task_unresolved(rec) and not legacy_unresolved:
+            raise ValueError(f"{location}.{key} has an unresolved task that older releases cannot recover")
+
+
 def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict, str | None] | None]:
     """Read the same downgrade inputs during scanning and under the worker lock."""
     state_path = control.safe_output_child(out_dir, "state.json")
@@ -409,6 +419,8 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         _check_downgrade_frame_media(out_dir, live_frames)
     _check_downgrade_segment_tails(out_dir, live_segments, "state.json:segs", demo=demo)
     _check_downgrade_billing(live_segments, "state.json:segs", demo=demo)
+    if not demo:
+        _check_legacy_segment_tasks(live_segments, "state.json:segs")
     if frame_edit and not frame_edit.get("applied"):
         try:
             frame_has_output = _pending_frame_has_output(out_dir, frame_edit.get("revision"))
@@ -486,16 +498,26 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     raw_redo = (req_doc or {}).get("redo")
     if raw_redo is not None and not (isinstance(raw_redo, list) and all(type(n) is int and n > 0 for n in raw_redo)):
         raise ValueError("inputs/request.json redo is unreadable")
-    if not demo and raw_redo and not req_doc.get("reset_applied"):
-        mode = req_doc.get("frames")
-        for key in film.invalidated_segment_records(live_segments or {}, mode, raw_redo, job_dir=out_dir):
+    review_path = control.safe_inputs_child(out_dir, "review.json")
+    review, review_bad = _safe_read_json_dict(review_path) if review_path else (None, True)
+    if review_bad:
+        raise ValueError("inputs/review.json is unreadable; inspect before downgrading")
+    dirty = (review or {}).get("dirty_segments", [])
+    if not isinstance(dirty, list) or any(type(n) is not int or n <= 0 for n in dirty):
+        raise ValueError("inputs/review.json dirty_segments is unreadable")
+    redo = (raw_redo or []) if not (req_doc or {}).get("reset_applied") else []
+    invalidated = sorted(set(redo) | set(dirty))
+    if not demo and invalidated:
+        mode = (req_doc or {}).get("frames")
+        for key in film.invalidated_segment_records(live_segments or {}, mode, invalidated, job_dir=out_dir):
             number = int(key) + 1
             live = live_segments[key]
-            if (_has_billing_or_output(live) or any(live.get(field) is not None for field in ("coins", "run_s"))
+            if (film._segment_task_unresolved(live) or _has_billing_or_output(live)
+                    or any(live.get(field) is not None for field in ("coins", "run_s"))
                     or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}.mp4")
                     or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}-last.jpg")):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=f"state.json:segs.{key}"))
-        for number in raw_redo:
+        for number in invalidated:
             if (control.require_nonempty_regular_file(out_dir, f"clips/seg{number}.mp4")
                     or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}-last.jpg")):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=f"clips/seg{number}.mp4"))
@@ -534,6 +556,8 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             staged_location = f"inputs/segment-{rev}/state.json:segs"
             _check_downgrade_segment_tails(staged_path.parent, staged_segments, staged_location, demo=demo)
             _check_downgrade_billing(staged_segments, staged_location, demo=demo)
+            if not demo:
+                _check_legacy_segment_tasks(staged_segments, staged_location)
             _check_downgrade_billing(staged.get("frames"), f"inputs/segment-{rev}/state.json:frames", demo=demo)
             if not demo and any(
                 rec.get("terminal_failed") and (rec.get("cny") is not None or rec.get("billing_complete") is False)
@@ -575,7 +599,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         restore_edit = frame_edit if restore_edit_name == "frame-edit.json" else segment_edit
         restore_req = (req_path, pinned, restore_op if restore_edit and not restore_edit.get("applied") else None)
     fingerprint = hashlib.sha256(
-        json.dumps((state, frame_edit, segment_edit, staged, req_doc, backups, staged_backups), ensure_ascii=True).encode("ascii")
+        json.dumps((state, frame_edit, segment_edit, staged, req_doc, review, backups, staged_backups), ensure_ascii=True).encode("ascii")
     ).digest()
     return fingerprint, restore_req
 
