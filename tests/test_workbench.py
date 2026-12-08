@@ -319,7 +319,13 @@ class DocSmokeTest(unittest.TestCase):
         for lang in ("zh-CN", "en"):
             with self.subTest(lang=lang), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                with patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
+                clean_env = {"PATH": os.environ.get("PATH", "")}
+                if os.name == "nt":
+                    for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+                                "SYSTEMDRIVE", "PYTHONUTF8", "LOCALAPPDATA", "APPDATA", "USERPROFILE"):
+                        if key in os.environ:
+                            clean_env[key] = os.environ[key]
+                with patch.dict(os.environ, clean_env, clear=True):
                     app = create_app(root / ".workbench", root / ".env")
                 self.addCleanup(app.extensions["jobs"].close)
                 client = app.test_client()
@@ -352,10 +358,10 @@ class DocSmokeTest(unittest.TestCase):
                 while time.monotonic() < deadline:
                     snap = client.get(f"/api/jobs/{job_id}?include_logs=0", headers={"Accept-Language": lang}).get_json()
                     self.assertIsNone(snap["logs"])
-                    if snap["status"] == "succeeded" and snap["review_needed"]:
+                    if (snap["status"] == "succeeded" and snap["review_needed"]) or snap["status"] in ("failed", "stopped", "interrupted"):
                         break
                     time.sleep(0.05)
-                self.assertEqual(snap["status"], "succeeded")
+                self.assertEqual(snap["status"], "succeeded", snap.get("error") or snap)
                 self.assertTrue(snap["review_needed"])
                 log_resp = client.get(f"/api/jobs/{job_id}/logs?offset=0&limit=100000", headers={"Accept-Language": lang})
                 self.assertEqual(log_resp.status_code, 200)
@@ -371,10 +377,10 @@ class DocSmokeTest(unittest.TestCase):
                 deadline = time.monotonic() + 30.0
                 while time.monotonic() < deadline:
                     snap = client.get(f"/api/jobs/{job_id}?include_logs=0", headers={"Accept-Language": lang}).get_json()
-                    if snap["status"] == "succeeded" and not snap["review_needed"]:
+                    if (snap["status"] == "succeeded" and not snap["review_needed"]) or snap["status"] in ("failed", "stopped", "interrupted"):
                         break
                     time.sleep(0.05)
-                self.assertEqual(snap["status"], "succeeded")
+                self.assertEqual(snap["status"], "succeeded", snap.get("error") or snap)
                 artifact_names = {a["name"] for a in snap["artifacts"]}
                 self.assertIn("report.md", artifact_names)
 

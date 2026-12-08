@@ -97,7 +97,7 @@ class FrameBatch(unittest.TestCase):
                 Image.new("RGB", (8, 8), "red").save(output)
                 return 0
             with patch.object(frames, "draw", side_effect=draw), patch.object(film, "stage_prompts") as prompts, patch.object(film, "stage_generate") as video:
-                self.assertEqual(film.run(out, source, "shot"), out.resolve())
+                self.assertEqual(film.run(out, source, "shot").resolve(), out.resolve())
             self.assertEqual(set(attempted), {"s1-1", "s1-2", "s1-3", "s1-4"})
             prompts.assert_not_called()
             video.assert_not_called()

@@ -325,7 +325,9 @@ class RunEightPassThree(unittest.TestCase):
         order.process_alive.return_value = False
         order.group_alive.return_value = False
         order.probe.side_effect = ["locked", "unlocked"]
-        with mock.patch.object(jobs, "os", fake_os), mock.patch.object(jobs, "_pid_reused", return_value=False), \
+        fake_signal = SimpleNamespace(SIGTERM=15, SIGKILL=9)
+        with mock.patch.object(jobs, "os", fake_os), mock.patch.object(jobs, "signal", fake_signal), \
+             mock.patch.object(jobs, "_pid_reused", return_value=False), \
              mock.patch.object(jobs, "process_alive", side_effect=order.process_alive), \
              mock.patch.object(jobs, "_posix_group_alive", side_effect=order.group_alive), \
              mock.patch.object(jobs, "probe_worker_lock", side_effect=order.probe), mock.patch.object(jobs.time, "sleep"):
