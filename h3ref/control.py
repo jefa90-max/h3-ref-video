@@ -288,6 +288,17 @@ def open_safe_posix_worker_lock(job_dir: Path | str, *, create: bool) -> int:
     return fd
 
 
+def verify_posix_worker_lock(job_dir: Path | str, fd: int) -> None:
+    """After flock, confirm the descriptor still owns the named, singly linked inode."""
+    inputs = Path(job_dir) / "inputs"
+    lock_path = inputs / "worker.lock"
+    acquired = os.fstat(fd)
+    with _safe_child_location(inputs, lock_path.name) as (child, dfd):
+        current = os.lstat(child, dir_fd=dfd)
+    if acquired.st_nlink != 1 or current.st_nlink != 1 or not os.path.samestat(acquired, current):
+        raise OSError(f"Worker lock was replaced: {lock_path}")
+
+
 def acquire_windows_worker_lock(job_dir: Path | str, *, create: bool):
     """Hold the first byte of inputs/worker.lock until the returned handle closes."""
     lock_path = Path(job_dir) / "inputs" / "worker.lock"
@@ -535,7 +546,7 @@ def _safe_child_location(parent_dir: Path | str, name: str, *, allow_symlink: bo
     yield child, None
 
 
-def open_safe_regular_file(root: Path | str, relative_path: Path | str) -> tuple[int, os.stat_result]:
+def open_safe_regular_file(root: Path | str, relative_path: Path | str, *, writable: bool = False) -> tuple[int, os.stat_result]:
     """Open a regular file beneath root. The caller owns the returned descriptor."""
     relative = Path(relative_path)
     if (
@@ -545,7 +556,7 @@ def open_safe_regular_file(root: Path | str, relative_path: Path | str) -> tuple
     ):
         raise PermissionError(f"Unsafe relative file path: {relative}")
     flags = (
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        (os.O_RDWR if writable else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
     )
     # _safe_child_location walks and pins the full parent path on POSIX.

@@ -269,15 +269,26 @@ def _cmd_one_locked(a, out: Path):
     incoming = {"cny": res.get("cny"), "coins": res.get("coins"), "run_s": res.get("run_seconds"),
                 "billing_complete": res.get("billing_complete", True) is True}
     if res["state"] == "failed":
-        dur = (media.duration(clip) if bound_clip and not saw_running and prior_phase in (None, "download")
-               and not res.get("moderation_failed") and not frames.is_moderation_error(res.get("error"))
-               and control.require_nonempty_regular_file(out, clip.name) else 0)
+        moderated = res.get("moderation_failed") or frames.is_moderation_error(res.get("error"))
+        try:
+            has_live_clip = control.require_nonempty_regular_file(out, clip.name)
+            readable_clip = has_live_clip
+        except OSError:
+            has_live_clip, readable_clip = True, False
+        bound_duration = media.duration(clip, require_video=True) if bound_clip and readable_clip and not moderated else 0
+        dur = bound_duration if not saw_running and prior_phase in (None, "download") else 0
         if dur <= 0:
-            if incoming["cny"] is None and st.get("billing_complete") is False:
+            if bound_clip and readable_clip and (moderated or bound_duration <= 0):
+                control.safe_unlink_child(out, clip.name)
+                control.fsync_directory(out)
+            if (has_live_clip and st.get("cny") is None) or st.get("billing_complete") is False:
                 incoming["billing_complete"] = False
+            if incoming["cny"] is None:
+                incoming.pop("cny")
             billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
             film.clear_prior_billing(st)
-            st.update(file=None, terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
+            st.pop("media_task", None)
+            st.update(file=None, phase=None, terminal_failed=True, submission_unknown=False, error=res.get("error"), **billing)
             save(durable=True)
             raise RuntimeError(message("one_terminal_failed", path=state_file))
         incoming["billing_complete"] = False
@@ -302,7 +313,7 @@ def _cmd_one_locked(a, out: Path):
         if st.get("media_task") != st["task"]:
             st["media_task"] = st["task"]
             save(durable=True)
-        dur = media.duration(clip)
+        dur = media.duration(clip, require_video=True)
     if dur <= 0:
         control.safe_unlink_child(out, clip.name)
         st["file"] = None

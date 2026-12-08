@@ -475,6 +475,13 @@ def resumable_comfyui_state(job, env):
     return list(dict.fromkeys(saved_urls)), needs_pool
 
 
+def film_refs(*args, **kwargs):
+    try:
+        return film.refs(*args, **kwargs)
+    except SystemExit as exc:
+        raise InputError("film_invalid", detail=str(exc)) from exc
+
+
 def has_alternate_drain_work(job, video_providers, env):
     if not job.get("drain_only"):
         return False
@@ -500,15 +507,9 @@ def has_alternate_drain_work(job, video_providers, env):
         planned_frame_keys = {
             f"s{segment['idx'] + 1}-{picture['shot'] + 1}"
             for segment in planned
-            for picture in film.refs(script, segment, job["frames"])
+            for picture in film_refs(script, segment, job["frames"])
             if picture["kind"] == "frame"
         }
-        records = state.get("frames")
-        if isinstance(records, dict):
-            for key in planned_frame_keys:
-                cached = records.get(key)
-                if isinstance(cached, dict) and _local_batch_frame_ready(out, key, cached):
-                    return True
         if not env.get("APIMART_API_KEY", "").strip():
             return False
     tasks, _ = unsettled_tasks(job["output_dir"], "film")
@@ -516,11 +517,6 @@ def has_alternate_drain_work(job, video_providers, env):
         task["kind"] == "frame" and task["state"] == "task_pending" and task["key_or_number"] in planned_frame_keys
         for task in tasks
     )
-
-
-def _local_batch_frame_ready(out, key, cached):
-    return (frames.task_pending(cached) and not cached.get("file") and out is not None
-            and film._published_frame(out / "frames" / f"{key}.png"))
 
 
 def preflight(job, env):
@@ -535,7 +531,6 @@ def preflight(job, env):
     drain_only = bool(job.get("drain_only"))
     required = []
     local_tail_ready = False
-    local_frame_ready = False
     from .storyboard import read_json_safe
     out = Path(job["output_dir"]) if job.get("output_dir") else None
     state_file = control.safe_output_child(out, "state.json") if out else None
@@ -576,16 +571,14 @@ def preflight(job, env):
                     film.segment_local_tail_pending(out, s["idx"], records.get(str(s["idx"]))) for s in segments
                 )
             for segment in segments:
-                pics = film.refs(job["film"], segment, job["frames"])
+                pics = film_refs(job["film"], segment, job["frames"])
                 if operation != "frame":
                     for p in pics:
                         if p["kind"] == "frame":
                             fkey = f"s{segment['idx'] + 1}-{p['shot'] + 1}"
                             fcached = safe_frames.get(fkey) or {}
                             if drain_only:
-                                local_ready = _local_batch_frame_ready(out, fkey, fcached)
-                                local_frame_ready |= local_ready
-                                needs_frames |= frames.task_pending(fcached) and not local_ready
+                                needs_frames |= frames.task_pending(fcached)
                             else:
                                 needs_frames |= (not out or not (out / "frames" / f"{fkey}.png").exists() or frames.task_pending(fcached))
                 if not drain_only and operation != "frame" and job.get("optimize_storyboard", True):
@@ -666,7 +659,7 @@ def preflight(job, env):
     if needs_vision and not (env.get("VISION_API_KEY", "").strip() or env.get("APIMART_API_KEY", "").strip()):
         required.append("VISION_API_KEY / APIMART_API_KEY")
     frames_ready = needs_frames and bool(env.get("APIMART_API_KEY", "").strip())
-    if required and not (drain_only and (video_ready or frames_ready or local_tail_ready or local_frame_ready)):
+    if required and not (drain_only and (video_ready or frames_ready or local_tail_ready)):
         raise InputError("keys", names=", ".join(dict.fromkeys(required)))
     single_clip_retrieve = drain_only and job["kind"] != "film"
     if operation == "pipeline" and (not shutil.which("ffprobe") or (not single_clip_retrieve and not shutil.which("ffmpeg"))):

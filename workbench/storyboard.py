@@ -9,7 +9,7 @@ from pathlib import Path
 from h3ref import config, control, film, frames, staging
 from h3ref.i18n import use_lang
 from .i18n import InputError, message
-from .inputs import plan_film
+from .inputs import film_refs, plan_film
 from .jobs import _frame_edit_has_billing, _require_discardable_frame_edit, _valid_frame_key, write_json
 
 
@@ -72,10 +72,10 @@ def plan(request, check_images=True, *, records=None, enforce_limit=False):
         script = load_film_safe(out, source_name, check_images=check_images, normalized_times=True,
                                 enforce_limit=enforce_limit)
         segments = film.plan(script["shots"], enforce_limit=enforce_limit)
-    except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError) as exc:
+    except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise InputError("film_invalid", detail=str(exc)) from exc
     resolve_cache: dict[str, str] = {}
-    pictures = {s["idx"]: film.refs(script, s, request["frames"], resolve_cache=resolve_cache) for s in segments}
+    pictures = {s["idx"]: film_refs(script, s, request["frames"], resolve_cache=resolve_cache) for s in segments}
     wanted = [(s["idx"], p["shot"]) for s in segments for p in pictures[s["idx"]] if p["kind"] == "frame"]
     descriptions = []
     records = frame_records(request) if records is None else records
@@ -138,9 +138,7 @@ def frame_records(request, *, strict: bool = False):
         if strict:
             raise OSError(f"Invalid frame records object: {path}")
         return {}
-    frames_map = raw.get("frames")
-    if frames_map is None:
-        return {}
+    frames_map = raw.get("frames", {})
     if not isinstance(frames_map, dict):
         if strict:
             raise OSError(f"Invalid frames map in {path}")
@@ -316,7 +314,10 @@ def review_state(out, *, strict: bool = False):
             raise OSError(f"Invalid dirty_segments in {review_path}")
         saved = {**saved, "dirty_segments": []}
     else:
-        saved = {**saved, "dirty_segments": [x for x in dirty if isinstance(x, int) and not isinstance(x, bool)]}
+        valid_dirty = [x for x in dirty if type(x) is int and x > 0]
+        if strict and len(valid_dirty) != len(dirty):
+            raise OSError(f"Invalid dirty_segments in {review_path}")
+        saved = {**saved, "dirty_segments": valid_dirty}
     req_path = control.safe_inputs_child(out_path, "request.json")
     if req_path is None:
         if strict:
@@ -371,7 +372,7 @@ def review_status(request, descriptions):
     signature = json.dumps([script, request["frames"], versions], ensure_ascii=False, sort_keys=True)
     version = hashlib.sha256(signature.encode()).hexdigest()
     segments = plan_film(script["shots"], enforce_limit=False)
-    total = sum(p["kind"] == "frame" for segment in segments for p in film.refs(script, segment, request["frames"]))
+    total = sum(p["kind"] == "frame" for segment in segments for p in film_refs(script, segment, request["frames"]))
     has_frames = total > 0
     ready = (not active_pending and len(descriptions) == total
              and all(d["version"] and d["url"] and not d.get("error") and not d.get("task_pending") and not d.get("submission_unknown")
@@ -380,6 +381,14 @@ def review_status(request, descriptions):
     return {"kind": "frames" if has_frames else "script", "total": total, "ready": ready, "version": version,
             "complete": complete,
             "plan": {"title": script.get("title", ""), "seconds": sum(s["seconds"] for s in segments), "segments": segments}}
+
+
+def _frame_job(out):
+    job = film.Job(out)
+    for kind in ("frames", "segs"):
+        if not isinstance(job.state.setdefault(kind, {}), dict):
+            raise OSError(f"Invalid {kind} map in {job.file}")
+    return job
 
 
 def save_frame_failure(request, pending, error, moderation_error):
@@ -403,9 +412,11 @@ def save_frame_failure(request, pending, error, moderation_error):
     if has_billing and not task and not control.valid_revision(revision):
         raise InputError("frame_operation")
     recovered = {"submission_unknown": False, "submission_attempt": None} if task else {}
-    job = film.Job(out)
+    job = _frame_job(out)
     with job.lock:
         entry = job.state["frames"].setdefault(pending["key"], {})
+        if not isinstance(entry, dict):
+            raise OSError(f"Invalid frame record in {job.file}: {pending['key']}")
         frame_rel = f"frames/{pending['key']}.png"
         try:
             has_live_frame = control.require_nonempty_regular_file(out, frame_rel)
@@ -474,12 +485,15 @@ def frame_edit_conflicts_with_live(pending, live):
         frames.task_pending(live) and live.get("task") != pending.get("task")
     ):
         return True
-    if pending.get("task") or pending.get("downloaded"):
+    if control.valid_revision(pending.get("revision")) and live.get("revision") == pending["revision"]:
         return False
     previous = pending.get("previous")
     if not isinstance(previous, dict):
         return False
-    return any(live.get(field) != previous.get(field) for field in ("task", "revision", "file", "cny"))
+    fields = ("task", "revision", "file", "cny", "prior_cny", "billed_task", "billed_edit_revision", "unconfirmed_billing")
+    return (any(not frames._strict_value_equal(live.get(field), previous.get(field)) for field in fields)
+            or any(not frames._strict_value_equal(live.get(field, True), previous.get(field, True))
+                   for field in ("billing_complete", "prior_billing_complete")))
 
 
 def regenerate(request):
@@ -495,6 +509,22 @@ def regenerate(request):
         raise InputError("frame_operation")
     if "previous" in pending and not isinstance(pending["previous"], dict):
         raise InputError("frame_operation")
+    live = {}
+    job = None
+    if not request.get("demo"):
+        live = frame_records(request, strict=True).get(pending["key"], {})
+        job = _frame_job(out)
+        frame_name = f"frames/{pending['key']}.png"
+        if live.get("revision") == revision:
+            if control.require_nonempty_regular_file(out, frame_name):
+                pending["applied"] = True
+                if pending.get("task"):
+                    pending.update(submission_unknown=False, submission_attempt=None)
+                write_json(pending_path, pending)
+                control.fsync_directory(pending_path.parent)
+                return
+            if live.get("file"):
+                raise InputError("frame_operation")
     if pending.get("submission_unknown") and not pending.get("task"):
         raise RuntimeError(message("frame_submission_unknown", request["lang"], path=pending_path))
     if pending.get("submission_unlocked") and not pending.get("task"):
@@ -507,11 +537,13 @@ def regenerate(request):
         error = pending.get("error") or message("frame_task_failed", request["lang"], task=pending.get("task"), reason="")
         save_frame_failure(request, pending, error, None)
         raise RuntimeError(error)
-    live = {}
-    if not request.get("demo"):
-        live = frame_records(request, strict=True).get(pending["key"], {})
+    if job is not None:
         if frame_edit_conflicts_with_live(pending, live):
             raise InputError("frame_operation")
+        if "previous" not in pending:
+            pending["previous"] = live
+            write_json(pending_path, pending)
+            control.fsync_directory(pending_path.parent)
     temporary = control.safe_inputs_child(out, f"frame-{revision}.png")
     backup = control.safe_inputs_child(out, f"previous-frame-{revision}.png")
     if temporary is None or backup is None:
@@ -657,7 +689,6 @@ def regenerate(request):
         _validate_json_payload_size(demo_payload, field="prompt", max_bytes=control.SAFE_JSON_MAX_BYTES)
         write_json(out / "inputs" / "demo-frames.json", demo_payload)
     else:
-        job = film.Job(out)
         with job.lock:
             # Keep metadata added since the edit was staged while dropping settled billing markers.
             entry = {**job.state["frames"].get(pending["key"], {}), **updated}
@@ -671,6 +702,7 @@ def regenerate(request):
             job.state["frames"][pending["key"]] = entry
             job.save(durable=True)
     record(applied=True, **recovered)
+    control.fsync_directory(pending_path.parent)
     print(message("frame_done", request["lang"], frame=pending["key"]), flush=True)
 
 

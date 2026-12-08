@@ -397,6 +397,20 @@ def poll(task: str) -> dict:
     return res
 
 
+def _strict_value_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_value_equal(a[key], b[key]) for key in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_value_equal(left, right) for left, right in zip(a, b))
+    return a == b
+
+
 def is_valid_image(path: Path) -> bool:
     import struct
     import zlib
@@ -443,7 +457,6 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 record(submission_unknown=False, submission_attempt=None)
             raise
     record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
-    had_published = published
     for _ in range(MAX_POLL_ATTEMPTS):
         try:
             st = poll(task)
@@ -461,34 +474,36 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 settle(cny, failed=True)
         if st["state"] == "done":
             url = st.get("url")
-            if published or had_published or control.safe_child_exists(out.parent, out.name):
-                if url:
-                    temporary = None
+            if url:
+                temporary = None
+                try:
+                    if control._has_symlink_ancestor(out.parent) or control.is_reparse_or_symlink(out.parent):
+                        raise OSError(f"Unsafe frame directory: {out.parent}")
+                    fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
+                    temporary = Path(name)
+                    os.close(fd)
+                    http.download(url, temporary)
+                    if not is_valid_image(temporary):
+                        raise RuntimeError(f"Invalid replacement frame: {out}")
+                    fd, _ = control.open_safe_regular_file(temporary.parent, temporary.name, writable=os.name == "nt")
                     try:
-                        if control._has_symlink_ancestor(out.parent) or control.is_reparse_or_symlink(out.parent):
-                            raise OSError(f"Unsafe frame directory: {out.parent}")
-                        fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
-                        temporary = Path(name)
-                        os.close(fd)
-                        http.download(url, temporary)
-                        if not is_valid_image(temporary):
-                            raise RuntimeError(f"Invalid replacement frame: {out}")
-                        control.move_regular_file(temporary, out)
-                        temporary = None
-                    except (RuntimeError, OSError):
-                        if not (published and verified_publication and is_valid_image(out)):
-                            raise
+                        control._fsync_fd(fd)
                     finally:
-                        if temporary is not None:
-                            try:
-                                control.safe_unlink_child(temporary.parent, temporary.name)
-                            except OSError:
-                                pass
-                elif not (published and verified_publication):
-                    raise RuntimeError(message("frame_output_missing", path=out))
-            elif url:
-                http.download(url, out)
-            else:
+                        os.close(fd)
+                    control.move_regular_file(temporary, out)
+                    temporary = None
+                except (RuntimeError, OSError):
+                    if not (published and verified_publication and is_valid_image(out)):
+                        raise
+                else:
+                    control.fsync_directory(out.parent)
+                finally:
+                    if temporary is not None:
+                        try:
+                            control.safe_unlink_child(temporary.parent, temporary.name)
+                        except OSError:
+                            pass
+            elif not (published and verified_publication):
                 raise RuntimeError(message("frame_output_missing", path=out))
             return cny
         if st["state"] == "failed":

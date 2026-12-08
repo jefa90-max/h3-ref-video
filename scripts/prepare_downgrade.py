@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from h3ref import config, control, film, frames  # noqa: E402
+from workbench import storyboard  # noqa: E402
 from workbench.i18n import message  # noqa: E402
 from workbench.instance import single_instance, validate_instance_path  # noqa: E402
 from workbench.jobs import (  # noqa: E402
@@ -431,18 +432,20 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             billed_revision = (isinstance(live, dict) and control.valid_revision(revision)
                                and live.get("billed_edit_revision") == revision
                                and not (isinstance(unconfirmed, dict) and unconfirmed.get("edit_revision") == revision))
-            if ((frame_edit.get("task_failed") or frame_edit.get("moderation_error"))
-                    and (frame_edit.get("cny") is not None or frame_edit.get("billing_complete", True) is not True
-                         or film.has_prior_billing(frame_edit))
-                    and not (billed_revision or (frame_edit.get("task") and isinstance(live, dict)
-                                                 and live.get("billed_task") == frame_edit.get("task")))):
+            failed = frame_edit.get("task_failed") or frame_edit.get("moderation_error")
+            unlocked = frame_edit.get("submission_unlocked") and not frame_edit.get("task")
+            already_billed = billed_revision or (frame_edit.get("task") and live.get("billed_task") == frame_edit["task"])
+            if failed and (frame_edit.get("downloaded") or frame_has_output or
+                           (_has_billing_or_output(frame_edit) and not already_billed)):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
-            if not (billed_revision and (frame_edit.get("task_failed") or frame_edit.get("moderation_error"))) and (
-                _has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")
-                    or frames.task_pending(frame_edit)) and (
-                (frame_edit.get("revision") is None or live.get("revision") != frame_edit.get("revision"))
-                and live.get("cny") is not None
-                and frames.finite_nonnegative_number(previous.get("cny")) != frames.finite_nonnegative_number(live["cny"])
+            if not unlocked and (
+                (frames.task_pending(live) and live.get("task") != frame_edit.get("task"))
+                or (not failed and storyboard.frame_edit_conflicts_with_live(frame_edit, live))
+                or (not (failed and already_billed) and (
+                    _has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")
+                    or frames.task_pending(frame_edit)
+                ) and live.get("revision") != revision and live.get("cny") is not None
+                    and not frames._strict_value_equal(previous.get("cny"), live["cny"]))
             ):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     unknown_frames = [
@@ -480,6 +483,22 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
         raise ValueError("inputs/request.json reset_skipped_segments is unreadable")
     if (req_doc or {}).get("reset_skipped_segments"):
         raise ValueError("inputs/request.json reset_skipped_segments must be resolved before downgrading")
+    raw_redo = (req_doc or {}).get("redo")
+    if raw_redo is not None and not (isinstance(raw_redo, list) and all(type(n) is int and n > 0 for n in raw_redo)):
+        raise ValueError("inputs/request.json redo is unreadable")
+    if not demo and raw_redo and not req_doc.get("reset_applied"):
+        mode = req_doc.get("frames")
+        for key in film.invalidated_segment_records(live_segments or {}, mode, raw_redo, job_dir=out_dir):
+            number = int(key) + 1
+            live = live_segments[key]
+            if (_has_billing_or_output(live) or any(live.get(field) is not None for field in ("coins", "run_s"))
+                    or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}.mp4")
+                    or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}-last.jpg")):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=f"state.json:segs.{key}"))
+        for number in raw_redo:
+            if (control.require_nonempty_regular_file(out_dir, f"clips/seg{number}.mp4")
+                    or control.require_nonempty_regular_file(out_dir, f"clips/seg{number}-last.jpg")):
+                raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=f"clips/seg{number}.mp4"))
     restore_op = (req_doc or {}).get("_restore_operation")
     restore_edit_name = _drain_restore_edit_name(restore_op)
 
@@ -757,6 +776,9 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 blockers.append(
                     f"job {jid}: cleanup_failed=True; confirm orphan process exited before downgrading"
                 )
+                continue
+            if record.get("error_code") == "rollback_failed":
+                blockers.append(f"job {jid}: " + _downgrade_message("downgrade_request_mismatch"))
                 continue
             pid = record.get("pid")
             pid_reused = _pid_reused(pid, record.get("pid_identity"))

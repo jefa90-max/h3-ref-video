@@ -90,8 +90,13 @@ def ff(*args):
         raise subprocess.CalledProcessError(rc, cmd, stderr=stderr_bytes)
 
 
-def duration(path: Path) -> float:
+def duration(path: Path, *, require_video: bool = False) -> float:
     options = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
+    if require_video:
+        video = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+                                "stream=index", "-of", "csv=p=0", str(path)], **options)
+        if video.returncode or not video.stdout.strip():
+            return 0.0
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
                          **options).stdout.strip()
     if out in ("", "N/A"):

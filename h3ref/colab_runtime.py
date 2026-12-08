@@ -1162,9 +1162,11 @@ class ColabRuntimeManager:
         return str(redactor(text)) if callable(redactor) else text
 
     def _safe_drive_auth_url(self, url: str | None) -> str | None:
-        if (url and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS
-                and self._redact_text(url) == url
-                and not (_OAUTH_TOKEN_RE.search(url) or _OAUTH_SECRET_FIELD_RE.search(url))):
+        if (url and url.startswith(_DRIVE_AUTH_URL_PREFIX)
+                and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS
+                and all(self._redact_text(candidate) == candidate
+                        and not (_OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate))
+                        for candidate in (url, urllib.parse.unquote(url)))):
             return url
         return None
 
@@ -1367,8 +1369,10 @@ class ColabRuntimeManager:
                 except OSError:
                     pass
         output = collector.text()
-        if sub_args == ["sessions"] and (reader_incomplete.is_set() or t.is_alive()) and _OUTPUT_TRUNCATED not in output:
-            output += _OUTPUT_TRUNCATED
+        if sub_args == ["sessions"] and (reader_incomplete.is_set() or t.is_alive()):
+            rc = rc or -1
+            if _OUTPUT_TRUNCATED not in output:
+                output += _OUTPUT_TRUNCATED
         return rc, output
 
     def _query_sessions(
@@ -1405,7 +1409,7 @@ class ColabRuntimeManager:
             colab_bin, auth_mode, ["sessions"], environ=environ, timeout=45.0,
             record_slot=False, raw_line_handler=parse_line, **cancel_kwargs,
         )
-        if _OUTPUT_TRUNCATED in out or raw_size > MAX_COLLECTED_BYTES:
+        if raw_size > MAX_COLLECTED_BYTES or (raw_size == 0 and _OUTPUT_TRUNCATED in out):
             with self._lock:
                 self._sessions_cache = None
             return {"named": [], "orphans": [], "ok": False, "auth_required": False}
@@ -1526,6 +1530,7 @@ class ColabRuntimeManager:
 
         p_auth_url = self._safe_drive_auth_url(p_auth_url)
         s_auth_url = self._safe_drive_auth_url(s_auth_url)
+        cli_auth_url = self._safe_drive_auth_url(cli_auth_url)
         p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(
             [self._redact_text(str(item)) for item in p_logs_raw],
             STATUS_LOG_SLOT_MAX_BYTES,
@@ -1917,7 +1922,7 @@ class ColabRuntimeManager:
                 "started": True,
                 "already_authenticated": False,
                 "auth_id": existing_auth_id,
-                "auth_url": existing_url,
+                "auth_url": self._safe_drive_auth_url(existing_url),
                 "keyring_warning": existing_warning,
                 "status": self.status(env_copy),
             }
@@ -1987,17 +1992,20 @@ class ColabRuntimeManager:
                         saw_keyring_warning = True
                     if len(chunk) > 65536:
                         chunk = chunk[-65536:]
+                    m = _URL_RE.search(chunk)
+                    auth_url = self._safe_drive_auth_url(m.group(1).strip()) if m else None
+                    if m and not auth_url:
+                        chunk = chunk[:m.start(1)] + "[REDACTED]" + chunk[m.end(1):]
                     collected.append(chunk)
                     collected_chars += len(chunk)
                     while collected_chars > 65536 and len(collected) > 1:
                         dropped = collected.pop(0)
                         collected_chars -= len(dropped)
-                    m = _URL_RE.search(chunk)
-                    if m:
+                    if auth_url:
                         should_signal = False
                         with self._lock:
                             if self._cli_auth is ca and not ca.code_submitted.is_set() and not ca.cancel_event.is_set():
-                                ca.auth_url = m.group(1).strip()
+                                ca.auth_url = auth_url
                                 ca.active_state = "awaiting_cli_auth"
                                 should_signal = True
                         if should_signal:
@@ -2121,7 +2129,7 @@ class ColabRuntimeManager:
 
         if ca.url_ready.is_set() and not ca.done_event.is_set():
             with self._lock:
-                url = ca.auth_url if self._cli_auth is ca else None
+                url = self._safe_drive_auth_url(ca.auth_url) if self._cli_auth is ca else None
                 auth_id = ca.auth_id if self._cli_auth is ca else None
             if url:
                 return {
