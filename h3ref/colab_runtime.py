@@ -1161,6 +1161,13 @@ class ColabRuntimeManager:
         redactor = self._redactor
         return str(redactor(text)) if callable(redactor) else text
 
+    def _safe_drive_auth_url(self, url: str | None) -> str | None:
+        if (url and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS
+                and self._redact_text(url) == url
+                and not (_OAUTH_TOKEN_RE.search(url) or _OAUTH_SECRET_FIELD_RE.search(url))):
+            return url
+        return None
+
     def _reader_line(self, text: str, *, truncated=False, complete=True) -> str:
         if not complete and callable(self._redactor):
             # An opaque redactor cannot recognize a credential with a missing suffix.
@@ -1517,6 +1524,8 @@ class ColabRuntimeManager:
             cli_auth_keyring_warning = self._cli_auth.keyring_warning
             cli_auth_hint_initial = self._cli_auth_required_hint
 
+        p_auth_url = self._safe_drive_auth_url(p_auth_url)
+        s_auth_url = self._safe_drive_auth_url(s_auth_url)
         p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(
             [self._redact_text(str(item)) for item in p_logs_raw],
             STATUS_LOG_SLOT_MAX_BYTES,
@@ -2262,10 +2271,11 @@ class ColabRuntimeManager:
             saw_traceback = False
 
             def _publish_drive_url(url_parts) -> None:
-                if 0 < len(url_parts) - 1 < _MAX_DRIVE_AUTH_URL_CHARS:
+                url = self._safe_drive_auth_url("".join(url_parts))
+                if url:
                     with self._lock:
                         if not st.drive_ack_event.is_set():
-                            st.auth_url = "".join(url_parts)
+                            st.auth_url = url
                             st.active_state = "awaiting_drive_auth"
                     prompted.set()
 

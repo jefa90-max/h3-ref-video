@@ -426,13 +426,19 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             if not isinstance(previous, dict):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
             _check_record_billing(previous, f"{location}:previous")
+            revision = frame_edit.get("revision")
+            unconfirmed = live.get("unconfirmed_billing") if isinstance(live, dict) else None
+            billed_revision = (isinstance(live, dict) and control.valid_revision(revision)
+                               and live.get("billed_edit_revision") == revision
+                               and not (isinstance(unconfirmed, dict) and unconfirmed.get("edit_revision") == revision))
             if ((frame_edit.get("task_failed") or frame_edit.get("moderation_error"))
                     and (frame_edit.get("cny") is not None or frame_edit.get("billing_complete", True) is not True
                          or film.has_prior_billing(frame_edit))
-                    and not (frame_edit.get("task") and isinstance(live, dict)
-                             and live.get("billed_task") == frame_edit.get("task"))):
+                    and not (billed_revision or (frame_edit.get("task") and isinstance(live, dict)
+                                                 and live.get("billed_task") == frame_edit.get("task")))):
                 raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
-            if (_has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")
+            if not (billed_revision and (frame_edit.get("task_failed") or frame_edit.get("moderation_error"))) and (
+                _has_billing_or_output(frame_edit) or frame_has_output or frame_edit.get("downloaded")
                     or frames.task_pending(frame_edit)) and (
                 (frame_edit.get("revision") is None or live.get("revision") != frame_edit.get("revision"))
                 and live.get("cny") is not None

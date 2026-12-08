@@ -42,6 +42,17 @@ class _FileTime(ctypes.Structure):
     _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
 
+def windows_boot_filetime() -> int:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(_FileTime)]
+    kernel.GetSystemTimeAsFileTime.restype = None
+    kernel.GetTickCount64.argtypes = []
+    kernel.GetTickCount64.restype = ctypes.c_uint64
+    now = _FileTime()
+    kernel.GetSystemTimeAsFileTime(ctypes.byref(now))
+    return ((int(now.dwHighDateTime) << 32) | int(now.dwLowDateTime)) - kernel.GetTickCount64() * 10_000
+
+
 def windows_process_create_time(pid):
     """Return 'win:<100ns-FILETIME>' for a live Windows PID, 'inaccessible' on ACCESS_DENIED, or None if dead."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:

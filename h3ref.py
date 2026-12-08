@@ -53,6 +53,9 @@ def _cmd_one_locked(a, out: Path):
 
     def save(*, durable=False):
         payload = json.dumps(st, ensure_ascii=False, indent=1)
+        max_bytes = control.effective_state_json_max_bytes()
+        if len(payload.encode("utf-8")) > max_bytes:
+            raise OSError(f"State file exceeds {max_bytes} bytes: {state_file}")
         control.atomic_write_text_safe(state_file, payload)
         if durable:
             control.fsync_directory(out)

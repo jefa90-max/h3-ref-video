@@ -374,7 +374,11 @@ class Job:
 
     def save(self, *, durable=False):
         with self.lock:
-            control.atomic_write_text_safe(self.file, json.dumps(self.state, ensure_ascii=False, indent=1))
+            text = json.dumps(self.state, ensure_ascii=False, indent=1)
+            max_bytes = control.effective_state_json_max_bytes()
+            if len(text.encode("utf-8")) > max_bytes:
+                raise OSError(f"State file exceeds {max_bytes} bytes: {self.file}")
+            control.atomic_write_text_safe(self.file, text)
             if durable:
                 control.fsync_directory(self.dir)
 
@@ -523,12 +527,14 @@ def _stash_billing(record: dict, *, segment: bool = False) -> dict:
                       and (not record.get("file") or frames.finite_nonnegative_number(
                           record.get("cny") if record.get("cny") is not None else record.get("prior_cny")
                       ) is not None))
+    pending = record.get("unconfirmed_billing")
+    edit_billing = {"edit_revision": pending["edit_revision"]} if isinstance(pending, dict) and "edit_revision" in pending else None
     return {
         **{f"prior_{field}": record.get(f"prior_{field}", record.get(field, True if field == "billing_complete" else None))
            for field in fields},
         "file": None, "revision": None, "billed_task": None,
         "prior_billing_complete": prior_complete,
-        **({"unconfirmed_billing": None} if "unconfirmed_billing" in record else {}),
+        **({"unconfirmed_billing": edit_billing} if "unconfirmed_billing" in record else {}),
         **({"billing_complete": False} if prior_complete is False else {}),
     }
 
@@ -613,7 +619,7 @@ def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segme
                     if frames.finite_nonnegative_number(previous.get(field)) is None}
     result = accumulate_billing(previous, incoming, segment=segment)
     result["billed_task"] = task if task and (incoming_cny is not None or (same_task and current_cny is not None)) else None
-    if segment and task and (not same_task or pending_for_task) and incoming_cny is not None and (
+    if segment and task and (not (same_task and current_cny is not None) or pending_for_task) and incoming_cny is not None and (
         incoming.get("billing_complete", True) is not True
     ):
         result["unconfirmed_billing"] = {
@@ -621,7 +627,8 @@ def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segme
             "prior_complete": accumulate_billing(previous, {}, segment=True)["billing_complete"],
             "prior": {field: previous.get(field) for field in ("cny", *metrics)},
             "partial": {field: incoming.get(field) for field in ("cny", *metrics)},
-            **{field: True for field in metrics if pending_for_task and pending.get(field) is True},
+            **{field: True for field in metrics if (pending_for_task and pending.get(field) is True)
+               or (same_task and current_cny is None and frames.finite_nonnegative_number(previous.get(field)) is not None)},
         }
     elif task and not (same_task and current_cny is not None) and incoming_cny is None and (
         has_cny or pending_for_task
@@ -784,7 +791,8 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 billing = _settled_billing(current, {"cny": cny if cny is not None else settled_cny,
                                                     "billing_complete": cny is not None},
                                            current.get("task") or task, resumed=bool(task))
-                if cny is None:
+                if cny is None and (current.get("billed_task") != (current.get("task") or task)
+                                    or frames.finite_nonnegative_number(current.get("cny")) is None):
                     billing["billing_complete"] = False
                 if not task or had_prior or has_prior_billing(current):
                     current["revision"] = None
@@ -1216,15 +1224,29 @@ def is_retryable_fs_write_error(exc: Exception) -> bool:
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")
         return any(reason in detail.lower() for reason in (
-            "no space left on device", "disk quota exceeded", "read-only file system", "permission denied", "input/output error"
+            "no space left on device", "disk quota exceeded", "read-only file system", "permission denied", "input/output error",
+            "cannot allocate memory", "out of memory", "too many open files", "resource temporarily unavailable",
+            "unrecognized option", "library not loaded", "cannot open shared object file", "symbol not found",
+            "not enough space", "text file busy", "broken pipe",
         ))
     return False
 
 
 def is_corrupt_media_tail_error(exc: Exception) -> bool:
-    if isinstance(exc, subprocess.CalledProcessError) and not (exc.stderr or b"").strip():
+    if is_retryable_fs_write_error(exc):
         return False
-    return isinstance(exc, (subprocess.CalledProcessError, RuntimeError)) and not is_retryable_fs_write_error(exc)
+    if isinstance(exc, RuntimeError):
+        return str(exc).startswith("last_frame failed to extract a frame from ")
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    detail = exc.stderr or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
+    return any(reason in detail.lower() for reason in (
+        "moov atom not found", "invalid data found", "error while decoding",
+        "invalid nal unit", "invalid packet size", "corrupt decoded frame", "partial file",
+        "does not contain any stream", "matches no streams",
+    ))
 
 
 def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path) -> None:
@@ -2700,7 +2722,13 @@ def _workbench_activity_locked(job_dir: Path) -> Path | None:
                 live = live_frames.get(key)
                 if not isinstance(live, dict):
                     return frame_pending_path
-                if charge is not None and not (frame_pending.get("task") and live.get("billed_task") == frame_pending["task"]):
+                revision = frame_pending.get("revision")
+                unconfirmed = live.get("unconfirmed_billing")
+                billed_revision = (control.valid_revision(revision) and live.get("billed_edit_revision") == revision
+                                   and not (isinstance(unconfirmed, dict) and unconfirmed.get("edit_revision") == revision))
+                if charge is not None and not (billed_revision or (
+                    frame_pending.get("task") and live.get("billed_task") == frame_pending["task"]
+                )):
                     return frame_pending_path
                 if moderated and not live.get("moderation_error"):
                     return frame_pending_path

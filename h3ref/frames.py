@@ -336,7 +336,7 @@ def poll(task: str) -> dict:
         if is_moderation_error(exc):
             raise ContentPolicyError(str(exc)) from exc
         if exc.status_code == 404:
-            return {"state": "failed", "error": str(exc), "moderation_failed": False}
+            return {"state": "failed", "error": str(exc), "moderation_failed": False, "expired": True}
         raise
     except RuntimeError as exc:
         if is_moderation_error(exc):
@@ -443,6 +443,7 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                 record(submission_unknown=False, submission_attempt=None)
             raise
     record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
+    had_published = published
     for _ in range(MAX_POLL_ATTEMPTS):
         try:
             st = poll(task)
@@ -459,8 +460,9 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
             elif st["state"] == "failed" and cny is not None:
                 settle(cny, failed=True)
         if st["state"] == "done":
-            if published:
-                if st.get("url"):
+            url = st.get("url")
+            if published or had_published or control.safe_child_exists(out.parent, out.name):
+                if url:
                     temporary = None
                     try:
                         if control._has_symlink_ancestor(out.parent) or control.is_reparse_or_symlink(out.parent):
@@ -468,13 +470,13 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                         fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
                         temporary = Path(name)
                         os.close(fd)
-                        http.download(st["url"], temporary)
+                        http.download(url, temporary)
                         if not is_valid_image(temporary):
                             raise RuntimeError(f"Invalid replacement frame: {out}")
                         control.move_regular_file(temporary, out)
                         temporary = None
                     except (RuntimeError, OSError):
-                        if not verified_publication or not is_valid_image(out):
+                        if not (published and verified_publication and is_valid_image(out)):
                             raise
                     finally:
                         if temporary is not None:
@@ -482,10 +484,12 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
                                 control.safe_unlink_child(temporary.parent, temporary.name)
                             except OSError:
                                 pass
-                elif not verified_publication:
+                elif not (published and verified_publication):
                     raise RuntimeError(message("frame_output_missing", path=out))
+            elif url:
+                http.download(url, out)
             else:
-                http.download(st["url"], out)
+                raise RuntimeError(message("frame_output_missing", path=out))
             return cny
         if st["state"] == "failed":
             if st.get("moderation_failed") or is_moderation_error(st.get("error")):

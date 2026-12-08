@@ -346,6 +346,53 @@ def _linux_stat_fields(pid) -> list[str]:
     return raw[rparen + 2:].split() if rparen >= 0 else []
 
 
+def _linux_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+_DEFAULT_OS_KILL = os.kill
+
+
+def _darwin_bsdinfo(pid):
+    import ctypes
+
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    # PROC_PIDTBSDINFO returns the 136-byte struct proc_bsdinfo.
+    buf = ctypes.create_string_buffer(136)
+    ctypes.set_errno(0)
+    size = lib.proc_pidinfo(pid, 3, 0, buf, len(buf))
+    return (buf.raw if size == len(buf) else None), (ctypes.get_errno() if size == 0 else 0)
+
+
+def _darwin_kernel_start_time(pid=None):
+    import ctypes
+    import struct
+
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    # Both kern.boottime and the leading field of kinfo_proc use LP64 timeval.
+    buf = ctypes.create_string_buffer(16 if pid is None else 648)
+    size = ctypes.c_size_t(len(buf))
+    if pid is None:
+        read = lib.sysctlbyname
+        read.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                         ctypes.c_void_p, ctypes.c_size_t]
+        args = (b"kern.boottime",)
+    else:
+        read = lib.sysctl
+        read.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                         ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        args = ((ctypes.c_int * 4)(1, 14, 1, pid), 4)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    read.restype = ctypes.c_int
+    if read(*args, buf, ctypes.byref(size), None, 0) == 0 and size.value == len(buf):
+        return struct.unpack_from("=qi", buf)
+    return 0, 0
+
+
 def process_alive(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -359,6 +406,15 @@ def process_alive(pid):
         return False
     except PermissionError:
         pass
+    else:
+        if sys.platform == "darwin" and os.kill is _DEFAULT_OS_KILL:
+            import struct
+
+            try:
+                info, error = _darwin_bsdinfo(pid)
+            except (OSError, AttributeError):
+                return True
+            return error != errno.ESRCH and (info is None or struct.unpack_from("=I", info, 4)[0] != 5)
     if sys.platform.startswith("linux"):
         return _linux_stat_fields(pid)[:1] not in (["Z"], ["X"])
     return True
@@ -519,24 +575,20 @@ def capture_process_identity(pid) -> str | None:
         fields = _linux_stat_fields(pid)
         if len(fields) < 20 or fields[0] in ("Z", "X"):
             return None
-        try:
-            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            boot_id = ""
+        boot_id = _linux_boot_id()
         return f"linux:{boot_id}:{fields[19]}" if boot_id else f"linux:{fields[19]}"
     if sys.platform == "darwin":
         try:
-            import ctypes
             import struct
-
-            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-            lib.proc_pidinfo.restype = ctypes.c_int
-            buf = ctypes.create_string_buffer(136)
-            if lib.proc_pidinfo(pid, 3, 0, buf, 136) == 136:
-                sec, usec = struct.unpack_from("<QQ", buf.raw, 120)
-                if sec or usec:
-                    return f"darwin:{sec}:{usec}"
+            info, error = _darwin_bsdinfo(pid)
+            if info is not None:
+                sec, usec = struct.unpack_from("=QQ", info, 120)
+            elif error == errno.EPERM:
+                sec, usec = _darwin_kernel_start_time(pid)
+            else:
+                return None
+            if sec or usec:
+                return f"darwin:{sec}:{usec}"
         except (OSError, AttributeError, ValueError):
             pass
         return None
@@ -559,14 +611,36 @@ def capture_process_identity(pid) -> str | None:
 
 
 def _pid_reused(pid, expected_identity) -> bool:
-    """Return True when pid is alive but belongs to a different process than expected_identity."""
+    """Return True when current process identity or boot time disproves the recorded identity."""
     if not expected_identity or not isinstance(expected_identity, str) or expected_identity == "inaccessible":
         return False
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid == os.getpid():
         return False
+    identity_parts = expected_identity.split(":")
+    if os.name != "nt" and len(identity_parts) == 3:
+        platform_name, boot_or_start, start_or_usec = identity_parts
+        if sys.platform.startswith("linux") and platform_name == "linux" and boot_or_start:
+            current_boot = _linux_boot_id()
+            if current_boot and current_boot != boot_or_start:
+                return True
+        elif (sys.platform == "darwin" and platform_name == "darwin"
+              and re.fullmatch(r"[0-9]{1,20}", boot_or_start) and re.fullmatch(r"[0-9]{1,6}", start_or_usec)):
+            try:
+                boot_sec, _ = _darwin_kernel_start_time()
+            except (OSError, AttributeError):
+                boot_sec = 0
+            if boot_sec > 0 and int(boot_or_start) + 60 < boot_sec:
+                return True
     if not process_alive(pid):
         return False
     actual = capture_process_identity(pid)
+    if os.name == "nt" and actual == "inaccessible" and re.fullmatch(r"win:[0-9]{1,20}", expected_identity):
+        from .processes import windows_boot_filetime
+
+        try:
+            return int(expected_identity[4:]) + 60 * 10_000_000 < windows_boot_filetime()
+        except OSError:
+            return False
     if actual is None or actual == "inaccessible":
         return False
     return actual != expected_identity
@@ -765,10 +839,17 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
                 and _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id)
             )
             if not _pid_identity_matches(pid, expected_identity) and not lock_verified:
-                raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
-            if group_alive:
+                if process_alive(pid):
+                    raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
+                leader_alive = False
+                group_alive = _posix_group_alive(pid)
+                if not group_alive:
+                    if not _lock_busy():
+                        return
+                    raise TimeoutError(f"Orphan worker lock still held or unreadable for pid={pid}")
+            elif group_alive:
                 group_verified = True
-        else:
+        if not leader_alive:
             if not (can_killpg and (group_verified or _verify_posix_lock_group_ownership(out_dir, pid, expected_operation_id))):
                 raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
             group_verified = True
@@ -780,6 +861,8 @@ def _terminate_verified_orphan(pid, expected_identity, out_dir=None, *, expected
                     if not process_alive(pid):
                         raise
                     if not _pid_identity_matches(pid, expected_identity):
+                        if not process_alive(pid):
+                            raise
                         raise PermissionError(f"Refusing to terminate unverified orphan pid={pid}")
                     os.kill(pid, sig)
             else:
@@ -872,6 +955,17 @@ def _acquire_posix_worker_lock(output_dir):
     handle = os.fdopen(lock_fd, "r+b")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired_stat = os.fstat(handle.fileno())
+        if control._supports_posix_dir_fd_ops():
+            dfd = control._open_safe_inputs_dir_fd(output_dir, create_inputs=False)
+            try:
+                lock_stat = os.lstat("worker.lock", dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        else:
+            lock_stat = (inputs / "worker.lock").lstat()
+        if acquired_stat.st_nlink != 1 or lock_stat.st_nlink != 1 or not os.path.samestat(acquired_stat, lock_stat):
+            raise OSError(f"Worker lock was replaced: {inputs / 'worker.lock'}")
     except BaseException:
         handle.close()
         raise
@@ -1075,7 +1169,9 @@ def _require_discardable_frame_edit(out, pending, error_code):
     except (ValueError, OSError) as exc:
         raise InputError(error_code) from exc
     if pending.get("task_failed") or pending.get("moderation_error"):
-        if (_frame_edit_has_billing(pending) and not pending.get("task")
+        if (_frame_edit_has_billing(pending)
+                and (not pending.get("task") or (film.has_prior_billing(pending)
+                     and frames.finite_nonnegative_number(pending.get("cny")) is None))
                 and not control.valid_revision(pending.get("revision"))):
             raise InputError(error_code)
     elif staged or _frame_edit_has_billing(pending):
@@ -1637,7 +1733,9 @@ def _frame_edit_safe_to_route_away(edit, bad, *, out_dir=None):
             return False
     if edit.get("task_failed") or edit.get("moderation_error"):
         return _valid_frame_key(edit.get("key")) and (
-            not _frame_edit_has_billing(edit) or bool(edit.get("task")) or control.valid_revision(edit.get("revision"))
+            not _frame_edit_has_billing(edit) or control.valid_revision(edit.get("revision"))
+            or bool(edit.get("task") and (not film.has_prior_billing(edit)
+                    or frames.finite_nonnegative_number(edit.get("cny")) is not None))
         )
     return not (
         staged or _frame_edit_has_billing(edit) or frame_edit_task_pending(edit)
@@ -1651,8 +1749,10 @@ def _save_discarded_frame_error(out, edit, error):
         if (frames.task_pending(live) or (live.get("submission_unknown") and not live.get("task"))
                 or (live.get("file") and not live.get("error") and not live.get("moderation_error"))):
             return
-        job.put("frames", edit["key"], durable=True, prompt=edit.get("prompt", ""), error=error,
-                task=None, task_failed=False, moderation_error=None)
+        prompt = edit.get("prompt", "")
+        prompt_updates = {"failed_prompt": prompt} if live.get("file") else {"prompt": prompt, "failed_prompt": None}
+        job.put("frames", edit["key"], durable=True, error=error, task=None, task_failed=False,
+                moderation_error=None, **prompt_updates)
 
 
 def _retrievable_frame_edit(edit):
@@ -2926,7 +3026,7 @@ class Jobs:
                 result["cost"] = {"frames_cny": 0.0, "video_cny": video_cny, "total_cny": video_cny, "gpu_seconds": gpu_s}
                 result["cost_cny"] = video_cny
         if record["kind"] == "film":
-            from .storyboard import can_edit_frames, character_references, frame_edit_task_pending, review_state, review_status, view
+            from .storyboard import can_edit_frames, character_references, frame_edit_conflicts_with_live, frame_edit_task_pending, review_state, review_status, view
             req_path = control.safe_inputs_child(out, "request.json") if out_is_dir else None
             if out_is_dir:
                 saved, req_bad = _load_validated_request(out, record)
@@ -3212,10 +3312,20 @@ class Jobs:
                 elif saved.get("operation") == "assemble":
                     result["can_resume_video"] = not any(card["submission_unknown"] for card in result["segments"])
                 else:
+                    active_key = active_frame.get("key")
+                    active_number = next((frame["segment"] for frame in result["storyboard"] if frame["key"] == active_key), None)
+                    live_segment_locked = active_number is not None and any(
+                        segments.segment_mutation_locked(out, n, context["records"].get(str(n - 1), {}), {}, {},
+                                                         demo=saved.get("demo"))
+                        for n in range(active_number, (active_number if saved.get("frames") == "shot" else total_segs) + 1)
+                    )
                     result["can_resume_video"] = not bool(
                         (active_frame.get("submission_unknown") and not active_frame.get("task"))
                         or manual_frame_retry
                         or active_frame.get("task_failed") or active_frame.get("moderation_error")
+                        or live_segment_locked
+                        or (active_number is not None and not saved.get("demo")
+                            and frame_edit_conflicts_with_live(active_frame, safe_frame_records.get(active_key, {})))
                         or (not active_frame and any(frame.get("submission_unknown") for frame in result["storyboard"]))
                     )
             elif saved.get("operation") == "segment" and pending_superseded and not result["can_resume_pipeline"]:
@@ -3700,6 +3810,8 @@ class Jobs:
         if lock_state == "unreadable":
             is_archived_settled = (
                 record.get("status") in SETTLED_STATUSES
+                and (record.get("status") != "interrupted"
+                     or ("has_unsettled_tasks" in record and "state_unreadable" in record))
                 and not cleanup_failed
                 and not record.get("stop_requested")
                 and not pid
@@ -3710,8 +3822,10 @@ class Jobs:
         if os.name != "nt":
             if pid and (cleanup_failed or record.get("status") == "interrupted") and not reused and _posix_group_alive(pid):
                 return True, pid or jid
-            has_lock_file = bool(out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
-            skip_pid_probe = record.get("status") in ("interrupted", "stopped", "paused") or (cleanup_failed and has_lock_file)
+            skip_pid_probe = (
+                record.get("status") in ("interrupted", "stopped", "paused")
+                or (cleanup_failed and out_dir and (Path(out_dir) / "inputs" / "worker.lock").exists())
+            )
             if not skip_pid_probe and not reused and pid and pid != os.getpid() and process_alive(pid):
                 return True, pid
         if mutate_stale:
@@ -3744,7 +3858,7 @@ class Jobs:
                     )
                 self._persist_settled_summary_fields(record, require_state_file=True)
                 changed = True
-            elif popped_pid and (
+            elif (popped_pid or record.get("status") == "interrupted") and (
                 "has_unsettled_tasks" not in record or "state_unreadable" not in record
             ):
                 if out_dir and record.get("status") != "stopping":
@@ -4113,7 +4227,7 @@ class Jobs:
                                 if active_key == key:
                                     live = frame_records(request)[key]
                                     film.clear_prior_billing(pending["previous"])
-                                    for field in ("cny", "billing_complete", "billed_task", "billed_edit_revision", "file"):
+                                    for field in ("cny", "billing_complete", "billed_task", "billed_edit_revision", "file", "task"):
                                         if field in live:
                                             pending["previous"][field] = live[field]
                                         else:
@@ -4163,6 +4277,9 @@ class Jobs:
             lock_handle, held_dir = self._acquire_job_posix_lock(record, error_code="frame_operation")
             try:
                 self.available(_held_lock_dir=held_dir)
+                snapshot = self.snapshot(identifier, include_logs=False, _held_lock_dir=held_dir)
+                if snapshot.get("state_unreadable"):
+                    raise InputError("frame_operation")
                 out = Path(record["output_dir"])
                 request, req_bad = _load_validated_request(out, record)
                 if req_bad or request is None:
@@ -4176,7 +4293,7 @@ class Jobs:
                 pending_frame, pending_bad = _safe_read_json_dict(pending_path)
                 state, state_bad = _safe_read_state_json_dict(state_path)
                 frame_records = (state or {}).get("frames")
-                if pending_bad or state_bad or (
+                if pending_bad or state_bad or state is None or (
                     frame_records is not None and (
                         not isinstance(frame_records, dict)
                         or any(not isinstance(value, dict) for value in frame_records.values())
@@ -4211,10 +4328,14 @@ class Jobs:
                     pending_bytes = _validate_json_payload_size(updated_pending, field="frame")
                 if state_unknown:
                     updates = {**previous, "submission_unknown": False, "submission_attempt": None}
+                    try:
+                        has_live_frame = control.require_nonempty_regular_file(out, f"frames/{key}.png")
+                    except OSError:
+                        has_live_frame = True
                     if (not previous.get("error") and not previous.get("moderation_error")
-                            and not control.has_nonempty_regular_file(out, f"frames/{key}.png")):
+                            and not has_live_frame):
                         updates["error"] = fallback_error
-                    film.collapse_prior_billing(updates)
+                    film.collapse_prior_billing(updates, has_output=has_live_frame)
                     frame_records[key] = updates
                     state_bytes = _validate_json_payload_size(
                         state, field="frame", max_bytes=control.effective_state_json_max_bytes()
@@ -4229,7 +4350,7 @@ class Jobs:
                 if state_bytes is not None:
                     control.atomic_write_bytes_safe(state_path, state_bytes)
                 self.append_job_log(identifier, message("frame_submission_unlocked_log", lang, frame=key) + "\n", record=record)
-                self._persist_settled_summary_fields(record)
+                self._persist_settled_summary_fields(record, require_state_file=True)
                 self.save(record)
                 self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
                 self.invalidate_summary_cache(identifier)
@@ -4413,6 +4534,7 @@ class Jobs:
         prior_op_id = record.get("operation_id")
         snapshots: list[tuple[Path, str, bytes | None]] = []
         prompts_dir = out_dir / "prompts"
+        inputs_dir = out_dir / "inputs"
         original_prompts = None
         prompts_listed = False
 
@@ -4420,7 +4542,9 @@ class Jobs:
             try:
                 _, raw = control.safe_read_child_bytes(parent, name, max_bytes=max_bytes)
             except OSError:
-                return
+                if parent == prompts_dir:
+                    return
+                raise
             if parent != prompts_dir or raw is not None:
                 snapshots.append((parent, name, raw))
 
@@ -4432,13 +4556,13 @@ class Jobs:
                 return None
 
         def _warn(name: str, exc: OSError) -> None:
-            self.append_job_log(
-                record["id"],
-                f"[WARN] Failed to roll back {name} after restart error: {type(exc).__name__}: {exc}\n",
-                record=record,
-            )
+            line = f"[WARN] Failed to roll back {name} after restart error: {type(exc).__name__}: {exc}"
+            try:
+                self.append_job_log(record["id"], line + "\n", record=record)
+            except (OSError, JobLogUnsafeError):
+                print(line, file=sys.stderr)
 
-        def _restore(parent: Path, name: str, raw: bytes | None) -> None:
+        def _restore(parent: Path, name: str, raw: bytes | None) -> bool:
             try:
                 if raw is None:
                     control.safe_unlink_child(parent, name)
@@ -4446,6 +4570,8 @@ class Jobs:
                     control.atomic_write_bytes_safe(parent / name, raw)
             except OSError as exc:
                 _warn(name, exc)
+                return False
+            return True
 
         if include_state:
             _capture(out_dir, "state.json", control.effective_state_json_max_bytes())
@@ -4457,30 +4583,59 @@ class Jobs:
             for name in sorted(original_prompts or ()):
                 _capture(prompts_dir, name, control.SAFE_JSON_MAX_BYTES)
         for name in input_names:
-            _capture(out_dir / "inputs", name, control.SAFE_JSON_MAX_BYTES)
+            _capture(inputs_dir, name, control.SAFE_JSON_MAX_BYTES)
         try:
             yield
         except BaseException:
             if record.get("operation_id") == prior_op_id:
-                if original_prompts is not None:
+                inputs_restored = True
+                segment_restored = False
+                for parent, name, raw in snapshots:
+                    if parent == inputs_dir:
+                        restored = _restore(parent, name, raw)
+                        inputs_restored &= restored
+                        if name == "segment-edit.json":
+                            segment_restored = restored
+                try:
+                    if inputs_dir.is_dir():
+                        control.fsync_directory(inputs_dir)
+                except OSError as exc:
+                    _warn("inputs", exc)
+                    inputs_restored = segment_restored = False
+                restored_all = inputs_restored
+                if inputs_restored and original_prompts is not None:
                     try:
                         control.safe_mkdir_child(out_dir, "prompts")
                     except OSError as exc:
                         _warn("prompts", exc)
-                for parent, name, raw in snapshots:
-                    _restore(parent, name, raw)
-                if prompts_listed:
+                        restored_all = False
+                if inputs_restored:
+                    for parent, name, raw in snapshots:
+                        if parent != inputs_dir:
+                            restored_all &= _restore(parent, name, raw)
+                if inputs_restored and prompts_listed:
                     try:
                         new_prompts = (_prompt_names() or set()) - (original_prompts or set())
                     except OSError as exc:
                         _warn("prompts", exc)
+                        restored_all = False
                     else:
                         for name in sorted(new_prompts):
-                            _restore(prompts_dir, name, None)
-                for rev in (created_staged_revs or ()):
-                    staged_dir = control.safe_staged_dir(out_dir, rev)
-                    if staged_dir is not None and staged_dir.is_dir():
-                        shutil.rmtree(staged_dir, ignore_errors=True)
+                            restored_all &= _restore(prompts_dir, name, None)
+                if segment_restored:
+                    for rev in (created_staged_revs or ()):
+                        staged_dir = control.safe_staged_dir(out_dir, rev)
+                        if staged_dir is not None and staged_dir.is_dir():
+                            shutil.rmtree(staged_dir, ignore_errors=True)
+                if not restored_all:
+                    identifier = record["id"]
+                    record.update(state_unreadable=True, billing_complete=False)
+                    self._record_generation[identifier] = self._record_generation.get(identifier, 0) + 1
+                    self.invalidate_summary_cache(identifier)
+                    try:
+                        self.save(record)
+                    except OSError as exc:
+                        _warn(identifier, exc)
             raise
 
     def restart(self, record, request, env, *, unlink_inputs: tuple[str, ...] = (), staged_frame_edit=None):
@@ -5125,7 +5280,10 @@ class Jobs:
             ):
                 raise JobControlStateError("job_delete_active")
             out_dir = Path(record["output_dir"])
-            dir_state = _probe_output_dir_state(out_dir)
+            try:
+                dir_state = _probe_output_dir_state(out_dir)
+            except PermissionError as exc:
+                raise JobControlStateError("job_delete_active") from exc
             delete_lock_handle = None
             if worker_locked is _DEFAULT_WORKER_LOCKED:
                 archived_succeeded = (
@@ -5599,7 +5757,7 @@ class Jobs:
                 elif resolved_op == "frames":
                     retrieve_op_ok = bool(has_retrievable_frame)
                 elif resolved_op == "frame":
-                    retrieve_op_ok = frame_edit_retrievable
+                    retrieve_op_ok = frame_edit_retrievable and snapshot.get("can_resume_video") is not False
                 elif resolved_op == "segment":
                     retrieve_op_ok = seg_edit_retrievable
                 if not retrieve_op_ok:

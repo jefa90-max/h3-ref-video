@@ -199,12 +199,12 @@ def poll(task: str, *, report_billing: bool = False) -> dict:
         return {"state": "failed", "error": "completed without output fileUrl"}
     coins, coins_known = _poll_metric(item.get("consumeCoins"))
     money, money_known = _poll_metric(item.get("consumeMoney"))
-    run_seconds, _ = _poll_metric(item.get("taskCostTime"))
+    run_seconds, run_known = _poll_metric(item.get("taskCostTime"))
     cny, total_finite = _poll_metric(money + coins * config.RH_COIN_CNY)
     billing_known = total_finite and (coins_known or money_known)
     result = {"state": "done", "url": item["fileUrl"], "cny": round(cny, 4) if billing_known else None,
               "coins": coins if coins_known else None, "money": money if money_known else None,
-              "run_seconds": run_seconds, "billing_complete": total_finite and coins_known and money_known}
+              "run_seconds": run_seconds if run_known else None, "billing_complete": total_finite and coins_known and money_known}
     if report_billing:
         result["billing_known"] = billing_known
     return result

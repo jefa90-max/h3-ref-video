@@ -47,8 +47,36 @@ class JSONNestingError(ValueError):
     pass
 
 
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_depth(value):
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode(json.detect_encoding(value), errors="surrogatepass")
+    depth = 0
+    in_string = escaped = False
+    for char in value:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise JSONNestingError("JSON nesting depth exceeded")
+        elif char in "]}":
+            if depth > 0:
+                depth -= 1
+
+
 class WorkbenchJSONProvider(DefaultJSONProvider):
     def loads(self, value, **kwargs):
+        _check_json_depth(value)
         try:
             return super().loads(value, **kwargs)
         except RecursionError as exc:
@@ -97,6 +125,17 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _is_windows_remote_drive(path_str: str) -> bool:
+    if os.name != "nt" or not _WINDOWS_DRIVE_ABS_RE.match(path_str):
+        return False
+    from ctypes import wintypes
+
+    drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+    drive_type.argtypes = [wintypes.LPCWSTR]
+    drive_type.restype = wintypes.UINT
+    return drive_type(path_str[:2] + "\\") == 4
+
+
 def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path | None:
     """Return local target Path if safe, or None for UNC, device/NT namespaces, or empty targets."""
     if not isinstance(raw_target, str) or not raw_target:
@@ -107,7 +146,8 @@ def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path
     local_verbatim = _WINDOWS_LOCAL_VERBATIM_DRIVE_RE.match(norm)
     if local_verbatim:
         drive, rest = local_verbatim.group(1), local_verbatim.group(2) or ""
-        return Path(f"{drive}\\{rest}")
+        norm = f"{drive}\\{rest}"
+        return None if _is_windows_remote_drive(norm) else Path(norm)
     if norm.startswith("\\\\") or norm.upper().startswith("\\??\\") or _WINDOWS_NT_NAMESPACE_RE.match(norm):
         return None
     if os.name == "nt" and norm.startswith("\\"):
@@ -118,7 +158,7 @@ def _parse_safe_windows_reparse_target(raw_target: str, link_path: Path) -> Path
         candidate = Path(raw_target)
     else:
         candidate = Path(os.path.normpath(str(link_path.parent / raw_target)))
-    if str(candidate).replace("/", "\\").startswith("\\\\"):
+    if str(candidate).replace("/", "\\").startswith("\\\\") or _is_windows_remote_drive(str(candidate)):
         return None
     return candidate
 
@@ -194,7 +234,7 @@ def _open_pinned_windows_explorer(resolved_str: str, kernel) -> None:
     close_handle.argtypes = [wintypes.HANDLE]
     close_handle.restype = wintypes.BOOL
 
-    if not re.match(r"^[A-Za-z]:\\", resolved_str):
+    if not re.match(r"^[A-Za-z]:\\", resolved_str) or drive_type(resolved_str[:3]) == 4:
         raise _UnsafeExplorerPath(resolved_str)
     handles = []
     try:
@@ -652,7 +692,9 @@ def create_app(storage=None, env_path=None):
                 recovery={"action": "fix_input", "side_effects": "none"},
             )
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            value = raw.decode("utf-8")
+            _check_json_depth(value)
+            parsed = json.loads(value)
         except (UnicodeDecodeError, ValueError, RecursionError):
             lang = language()
             return None, job_problem(
@@ -1378,7 +1420,8 @@ def create_app(storage=None, env_path=None):
             )
         if is_win:
             abs_raw_out = Path(os.path.abspath(raw_str))
-            if _has_unsafe_windows_reparse_ancestor(abs_raw_out) or control.is_reparse_or_symlink(abs_raw_out):
+            if (_is_windows_remote_drive(str(abs_raw_out)) or _has_unsafe_windows_reparse_ancestor(abs_raw_out)
+                    or control.is_reparse_or_symlink(abs_raw_out)):
                 return job_problem(
                     "open_folder_unsafe_target",
                     message("open_folder_unsafe_target", lang, path=raw_str),
@@ -1764,18 +1807,20 @@ def create_app(storage=None, env_path=None):
             source_name = _film_source_name(out, bool(safe_saved["demo"]))
             script = load_film_safe(out, source_name, check_images=False, normalized_times=True, enforce_limit=False)
             planned = film.plan(script["shots"], enforce_limit=False)
+            if not (0 <= seg_idx < len(planned)):
+                raise InputError("not_found", value=f"{key}/{index}")
+            segment = planned[seg_idx]
+            if not any(p["kind"] == "frame" and p["shot"] == shot_idx for p in film.refs(script, segment, safe_saved["frames"])):
+                raise InputError("not_found", value=f"{key}/{index}")
+            who = [c for c in script.get("cast") or [] if film.in_shots(c, [segment["shots"][shot_idx]])]
+            default_char_paths = [g["path"] for g in film.group_cast_by_picture(who, script.get("cast") or [])]
+        except InputError:
+            raise
         except (SystemExit, film.FilmValidationError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
             raise InputError("film_invalid", detail=str(exc)) from exc
-        if not (0 <= seg_idx < len(planned)):
-            raise InputError("not_found", value=f"{key}/{index}")
-        segment = planned[seg_idx]
-        if not any(p["kind"] == "frame" and p["shot"] == shot_idx for p in film.refs(script, segment, safe_saved["frames"])):
-            raise InputError("not_found", value=f"{key}/{index}")
         allowed = {Path(c["picture"]).resolve() for c in script.get("cast") or [] if c.get("picture")}
         if script.get("board"):
             allowed.add(Path(script["board"]).resolve())
-        who = [c for c in script.get("cast") or [] if film.in_shots(c, [segment["shots"][shot_idx]])]
-        default_char_paths = [g["path"] for g in film.group_cast_by_picture(who, script.get("cast") or [])]
         fe_path = control.safe_inputs_child(out, "frame-edit.json")
         if fe_path is None:
             raise InputError("film_invalid", detail="unsafe frame-edit.json")
