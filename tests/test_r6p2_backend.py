@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -534,6 +535,85 @@ class BackendRunSixPassTwo(unittest.TestCase):
                 media.ff("input")
         self.assertEqual(len(raised.exception.stderr), 65536)
         self.assertTrue(output.getvalue().endswith("tail"))
+
+    def test_ffmpeg_timeout_kills_child_and_preserves_drained_stderr_tail(self):
+        stderr = io.BytesIO(b"x" * 100000 + b"timeout diagnostic")
+        child = mock.Mock(stderr=stderr)
+        readers = []
+
+        def make_reader(*args, **kwargs):
+            reader = thread_type(*args, **kwargs)
+            readers.append(reader)
+            return reader
+
+        def wait(timeout=None):
+            if timeout is not None:
+                self.assertTrue(drained.wait(timeout=2))
+                raise subprocess.TimeoutExpired("ffmpeg", timeout)
+            return -9
+
+        drained = threading.Event()
+        read = stderr.read
+
+        def read_stderr(size):
+            chunk = read(size)
+            if chunk:
+                drained.set()
+            return chunk
+
+        thread_type = threading.Thread
+        child.wait.side_effect = wait
+        with mock.patch.object(media.subprocess, "Popen", return_value=child), \
+             mock.patch.object(media.threading, "Thread", side_effect=make_reader), \
+             mock.patch.object(stderr, "read", side_effect=read_stderr):
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                media.ff("input")
+        self.assertEqual(child.method_calls, [mock.call.wait(timeout=900), mock.call.kill(), mock.call.wait()])
+        self.assertEqual(raised.exception.timeout, 900)
+        self.assertEqual(raised.exception.stderr, (b"x" * 100000 + b"timeout diagnostic")[-65536:])
+        self.assertTrue(stderr.closed)
+        self.assertEqual(len(readers), 1)
+        self.assertFalse(readers[0].is_alive())
+
+    def test_duration_distinguishes_corrupt_media_from_environmental_errors(self):
+        for detail in ("Invalid data found", "Invalid data found when processing input",
+                       "moov atom not found", "End of file"):
+            with self.subTest(detail=detail), mock.patch.object(
+                media.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["ffprobe"], 1, stdout="", stderr=f"clip.mp4: {detail}\n",
+                ),
+            ):
+                self.assertEqual(media.duration(self.clip), 0.0)
+        with mock.patch.object(media.subprocess, "run", return_value=subprocess.CompletedProcess(
+            ["ffprobe"], 1, stdout="", stderr="clip.mp4: Permission denied",
+        )):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                media.duration(self.clip)
+        self.assertIn("Permission denied", raised.exception.stderr)
+
+    def test_media_writes_refuse_symlinked_parent_directories(self):
+        target = self.out / "outside"
+        target.mkdir()
+        video = self.out / "video.mp4"
+        video.write_bytes(b"video")
+        for dirname in ("frames", "clips"):
+            link = self.out / "symlink-job" / dirname
+            link.parent.mkdir(exist_ok=True)
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Cannot create directory symlink: {exc}")
+        with mock.patch.object(frames, "poll", return_value={"state": "done", "url": "https://example.test/frame"}), \
+             mock.patch.object(frames.http, "download") as download:
+            with self.assertRaisesRegex(OSError, "Unsafe frame directory"):
+                frames.draw("prompt", [], "9:16", self.out / "symlink-job/frames/frame.png",
+                            task="accepted", published=True)
+            download.assert_not_called()
+        with mock.patch.object(media, "ff") as ffmpeg:
+            with self.assertRaisesRegex(OSError, "Refusing unsafe output directory"):
+                media.last_frame(video, self.out / "symlink-job/clips/tail.jpg")
+            ffmpeg.assert_not_called()
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_join_cleans_directory_when_marker_creation_fails(self):
         self.clip.write_bytes(b"clip")

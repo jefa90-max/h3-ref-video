@@ -142,19 +142,26 @@ class BackendPassOne(unittest.TestCase):
     def test_r5p1_windows_explorer_keeps_verified_directory_handles(self):
         target = r"C:\jobs\output"
         canonical = "\\\\?\\C:\\Jobs\\Output"
-        for attributes, final, drive, result in (
-            (0x410, canonical, 3, "unsafe"),
-            (0x10, "\\\\?\\UNC\\host\\share", 3, "unsafe"),
-            (0x10, canonical, 4, "unsafe"),
-            (0x10, "\\\\?\\C:\\Jobs\\Other", 3, "unsafe"),
-            (0x10, canonical, 3, "launch"),
+        for attributes, tag, final, drive, result in (
+            (0x410, 0, canonical, 3, "unsafe"),
+            (0x410, 0xA0000003, canonical, 3, "unsafe"),
+            (0x410, 0xA000000C, canonical, 3, "unsafe"),
+            (0x410, 0xB000001A, canonical, 3, "unsafe"),
+            (0x410, 0x8000001B, canonical, 3, "unsafe"),
+            (0x410, 0x9000001A, canonical, 3, "launch"),
+            (0x410, 0x9000F01A, canonical, 3, "launch"),
+            (0x10, 0, "\\\\?\\UNC\\host\\share", 3, "unsafe"),
+            (0x10, 0, canonical, 4, "unsafe"),
+            (0x10, 0, "\\\\?\\C:\\Jobs\\Other", 3, "unsafe"),
+            (0x10, 0, canonical, 3, "launch"),
         ):
-            with self.subTest(attributes=attributes, final=final, drive=drive):
+            with self.subTest(attributes=attributes, tag=tag, final=final, drive=drive):
                 kernel = mock.Mock()
                 kernel.CreateFileW.side_effect = [11, 12]
 
                 def info(handle, info_class, output, size):
                     output[0] = attributes
+                    output[1] = tag
                     return 1
 
                 def path(handle, output, size, flags):

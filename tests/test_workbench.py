@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import ANY, patch
 
@@ -317,7 +318,7 @@ class DocSmokeTest(unittest.TestCase):
         self.assertIn("scripts/prepare_downgrade.py", doc_text)
 
         for lang in ("zh-CN", "en"):
-            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as temp, ExitStack() as cleanup:
                 root = Path(temp)
                 clean_env = {"PATH": os.environ.get("PATH", "")}
                 if os.name == "nt":
@@ -327,7 +328,7 @@ class DocSmokeTest(unittest.TestCase):
                             clean_env[key] = os.environ[key]
                 with patch.dict(os.environ, clean_env, clear=True):
                     app = create_app(root / ".workbench", root / ".env")
-                self.addCleanup(app.extensions["jobs"].close)
+                cleanup.callback(app.extensions["jobs"].close)
                 client = app.test_client()
                 headers = {"Origin": "http://localhost", "X-Workbench": "1", "Accept-Language": lang}
 

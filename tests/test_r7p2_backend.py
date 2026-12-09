@@ -19,6 +19,12 @@ from workbench.inputs import InputError
 
 
 class PaidMediaRecoveryTests(unittest.TestCase):
+    def symlink_or_skip(self, link, target):
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create symlink: {exc}")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -229,7 +235,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def test_c08_save_never_writes_through_preexisting_state_tmp(self):
         other = self.out / "other.json"
         other.write_text("original")
-        self.job.file.with_suffix(".tmp").symlink_to(other)
+        self.symlink_or_skip(self.job.file.with_suffix(".tmp"), other)
         self.job.save()
         self.assertEqual(other.read_text(), "original")
 
@@ -237,7 +243,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def test_c08_job_refuses_symlinked_state(self):
         other = self.out / "other.json"
         jobs.write_json(other, {"frames": {}, "segs": {}})
-        self.job.file.symlink_to(other)
+        self.symlink_or_skip(self.job.file, other)
         with self.assertRaises(OSError):
             film.Job(self.out)
 
@@ -432,7 +438,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def test_c16_failed_media_symlinks_mark_billing_incomplete(self):
         source = self.out / "old-media"
         source.write_bytes(b"media")
-        (self.out / "frames/s1-2.png").symlink_to(source)
+        self.symlink_or_skip(self.out / "frames/s1-2.png", source)
         pending = self.frame_pending(task="failed", cny=2)
         storyboard.save_frame_failure(self.request, pending, "failed", None)
         saved = film.Job(self.out).state["frames"]["s1-2"]
@@ -440,7 +446,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
             self.assertIs(saved["billing_complete"], False)
         staged = self.out / "inputs/segment-edit/clips"
         staged.mkdir(parents=True)
-        (staged / self.clip.name).symlink_to(source)
+        self.symlink_or_skip(staged / self.clip.name, source)
         live = {}
         with self.subTest(media="staged segment"):
             self.assertTrue(segments._transfer_failed_staged_billing(

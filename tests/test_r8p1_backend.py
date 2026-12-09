@@ -577,10 +577,19 @@ class RunEightPassOne(unittest.TestCase):
              mock.patch.object(jobs, "probe_worker_lock", return_value="unreadable"), \
              mock.patch.object(Path, "exists", side_effect=PermissionError):
             self.assertEqual(runner._record_owns_live_process(record), (False, None))
+        has_symlink_ancestor = control._has_symlink_ancestor
+
+        def deny_output_access(path):
+            if Path(path) == self.out:
+                raise PermissionError(errno.EACCES, "output directory is unreadable", path)
+            return has_symlink_ancestor(path)
+
         with mock.patch.object(jobs, "probe_worker_lock", return_value="unreadable"), \
-             mock.patch.object(jobs, "_probe_output_dir_state", side_effect=PermissionError):
+             mock.patch.object(jobs, "_probe_output_dir_state", return_value="unreadable") as probe, \
+             mock.patch.object(control, "_has_symlink_ancestor", side_effect=deny_output_access):
             with self.assertRaisesRegex(jobs.JobControlStateError, "job_delete_active"):
                 runner.delete("job", force=True, acknowledge_unsettled=True)
+            probe.assert_called_once_with(self.out)
 
     def test_e32_json_depth_is_bounded_in_provider_and_optional_delete(self):
         app = self.app()

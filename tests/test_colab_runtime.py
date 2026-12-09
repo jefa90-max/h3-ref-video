@@ -7,14 +7,171 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 from h3ref import colab_runtime
 
 
 class ColabRuntimeTest(unittest.TestCase):
+    def _offline_status(self, mgr, env):
+        with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "nodes": []}), \
+             patch.object(colab_runtime, "find_colab_bin", return_value=None):
+            return mgr.status(env)
+
+    def test_colab_outputs_redact_oauth_credentials(self):
+        auth_base = "https://accounts.google.com/o/oauth2/auth"
+        rejected = auth_base + "?state=keep-private&access_token=drive-secret"
+        clean_auth = auth_base + "?state=clean&redirect_uri=https%3A%2F%2Fexample.test"
+        tunnel = "https://demo.trycloudflare.com"
+        encoded = "https://example.test/?%69d_token%3Dencoded-field&other=ya29%2Eencoded-token"
+        credentials = (
+            "ya29.access-secret", "1//refresh-secret", "bearer-secret", "access-secret-field",
+            "refresh-secret-field", "client-secret-field", "id-secret-field",
+            encoded, "keep-private", "drive-secret",
+        )
+        lines = [
+            f"Authorization: Bearer bearer-secret\n{credentials[0]} {credentials[1]}\n",
+            "access_token=access-secret-field refresh_token=refresh-secret-field "
+            'client_secret: "client-secret-field" id_token=id-secret-field\n',
+            f"{rejected}\n{encoded}\n{tunnel}\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            with patch.object(colab_runtime.subprocess, "Popen",
+                              return_value=self._make_pipe_proc(lines, returncode=1)):
+                rc, cmd_output = mgr._run_command("colab", "", ["exec"], slot="secondary", environ={})
+            self.assertEqual(rc, 1)
+            prompt = "Press Enter after you have granted access"
+            proc = self._make_pipe_proc([*lines, prompt + "\n"], wait_for_stdin=True, returncode=1)
+            with patch.object(colab_runtime.subprocess, "Popen", return_value=proc):
+                result = []
+                worker = threading.Thread(
+                    target=lambda: result.append(mgr._run_drivemount_once("colab", "", "test", {})),
+                    daemon=True,
+                )
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        status = self._offline_status(mgr, {})
+                        if any(prompt in line for line in status["logs"]):
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue(any(prompt in line for line in status["logs"]))
+                    self.assertIsNone(status["auth_url"])
+                    self.assertIsNone(status["managed_nodes"][0]["auth_url"])
+                finally:
+                    proc.stdin.close()
+                    worker.join(3)
+                self.assertFalse(worker.is_alive())
+                mount_rc, mount_output, timed_out = result[0]
+                self.assertEqual(mount_rc, 1)
+                self.assertFalse(timed_out)
+            for output in (cmd_output, mount_output, "\n".join(status["logs"]),
+                           *("\n".join(node["logs"]) for node in status["managed_nodes"])):
+                self.assertIn(tunnel, output)
+                self.assertIn("[REDACTED]", output)
+                for secret in (*credentials, rejected, "encoded-field", "encoded-token"):
+                    self.assertNotIn(secret, output)
+            with patch.object(colab_runtime.subprocess, "Popen",
+                              return_value=self._make_pipe_proc([clean_auth + "\n"])):
+                rc, output = mgr._run_command("colab", "", ["exec"], environ={})
+            self.assertEqual(rc, 0)
+            self.assertIn(clean_auth, output)
+            self.assertEqual(mgr._safe_drive_auth_url(clean_auth), clean_auth)
+
+    def test_incomplete_reader_line_is_redacted_without_custom_redactor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            text = "[ERROR] " + "partial-secret" * colab_runtime.MAX_READER_LINE_BYTES
+            line = mgr._reader_line(text, truncated=True, complete=False)
+            self.assertEqual(line, "[ERROR] [REDACTED]" + colab_runtime._READER_TRUNCATED + "\n")
+
+    def test_query_sessions_rejects_oversized_utf8_line_with_zero_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            line = "[comfy] https://demo.trycloudflare.com | Hardware: " + "中" * 24_000 + "\n"
+            for prefix in ("", "Enter the authorization code:\n"):
+                with self.subTest(prefix=prefix), patch.object(
+                    colab_runtime.subprocess, "Popen", return_value=self._make_pipe_proc([prefix, line]),
+                ):
+                    sessions = mgr._query_sessions("colab", "", {})
+                    self.assertFalse(sessions["ok"])
+                    self.assertEqual(sessions["named"], [])
+                    self.assertIsNone(mgr._sessions_cache)
+
+    def test_cli_auth_redacts_oversized_url_and_rejects_nested_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
+            prefix = "https://accounts.google.com/o/oauth2/auth?"
+            oversized = prefix + "marker=" + "x" * 8200
+            proc = self._make_pipe_proc([f"Authorize at {oversized} \n"], returncode=1)
+            with patch.object(colab_runtime, "find_colab_bin", return_value="colab"), \
+                 patch.object(colab_runtime.subprocess, "Popen", return_value=proc):
+                with self.assertRaisesRegex(RuntimeError, r"Authorize at \[REDACTED\]") as exc:
+                    mgr.start_cli_auth({})
+            self.assertNotIn(prefix, str(exc.exception))
+            self.assertNotIn("marker=", str(exc.exception))
+            self.assertIsNone(self._offline_status(mgr, {})["cli_auth"]["auth_url"])
+
+            encoded = "access_token=nested-secret"
+            for _ in range(6):
+                encoded = quote(encoded, safe="")
+            self.assertIsNone(mgr._safe_drive_auth_url(prefix + encoded))
+
+    @unittest.skipIf(os.name == "nt", "POSIX detached stdout test")
+    def test_query_sessions_returns_after_join_if_detached_child_keeps_stdout_open(self):
+        import signal
+
+        with ExitStack() as cleanup:
+            root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            pid_path = root / "detached.pid"
+            script = root / "detach.py"
+            script.write_text(
+                "import pathlib, subprocess, sys\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'],"
+                " start_new_session=True)\n"
+                f"pathlib.Path({str(pid_path)!r}).write_text(str(p.pid))\n",
+                encoding="utf-8",
+            )
+
+            def kill_detached():
+                if pid_path.exists():
+                    try:
+                        os.kill(int(pid_path.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+            cleanup.callback(kill_detached)
+            wrapper = self._write_fake_colab_wrapper(root, script)
+            mgr = colab_runtime.ColabRuntimeManager(root)
+            run_command = mgr._run_command
+            join = threading.Thread.join
+            command_results = []
+
+            def capture_command(*args, **kwargs):
+                result = run_command(*args, **kwargs)
+                command_results.append(result)
+                return result
+
+            def shorten_join(thread, timeout=None):
+                return join(thread, 0.1 if timeout == 2.0 else timeout)
+
+            start = time.monotonic()
+            with patch.object(mgr, "_run_command", side_effect=capture_command), \
+                 patch.object(threading.Thread, "join", shorten_join):
+                sessions = mgr._query_sessions(str(wrapper), "", {})
+            self.assertLess(time.monotonic() - start, 2.0)
+            self.assertTrue(pid_path.exists())
+            rc, output = command_results[0]
+            self.assertNotEqual(rc, 0)
+            self.assertIn(colab_runtime._OUTPUT_TRUNCATED, output)
+            self.assertFalse(sessions["ok"])
+
     def _make_pipe_proc(self, before_lines, after_lines=(), *, wait_for_stdin=False, returncode=0):
         stdin_event = threading.Event()
         killed_event = threading.Event()
@@ -620,7 +777,7 @@ class ColabRuntimeTest(unittest.TestCase):
                  patch.object(mgr, "_run_command", return_value=(1, "WebSocket timeout")) as fail_cmd:
                 self.assertFalse(mgr.maybe_send_kernel_keepalive(env))
                 self.assertEqual(fail_cmd.call_count, 1)
-                self.assertTrue(any("keepalive" in line.lower() and "failed" in line.lower() for line in mgr._bounded_logs_tail()[0]))
+                self.assertTrue(any("keepalive" in line.lower() and "failed" in line.lower() for line in self._offline_status(mgr, env)["logs"]))
                 # Within cooldown (60s), does not hammer failed keepalive
                 clock_state["now"] += 30.0
                 self.assertFalse(mgr.maybe_send_kernel_keepalive(env))
@@ -675,14 +832,14 @@ class ColabRuntimeTest(unittest.TestCase):
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": True}):
                     self.assertTrue(mgr.maybe_send_kernel_keepalive(env, local_busy=True))
                 self.assertEqual(len(calls), 1)
-                self.assertIn("local_active", mgr._bounded_logs_tail()[0][-1])
+                self.assertIn("local_active", self._offline_status(mgr, env)["logs"][-1])
 
                 # 2. Local job finishes; user reviews frames for 16 min (within 45 min grace) -> still keeps warm
                 clock_state["now"] += 960.0
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": True}):
                     self.assertTrue(mgr.maybe_send_kernel_keepalive(env, local_busy=False))
                 self.assertEqual(len(calls), 2)
-                self.assertIn("idle_grace", mgr._bounded_logs_tail()[0][-1])
+                self.assertIn("idle_grace", self._offline_status(mgr, env)["logs"][-1])
 
                 # 3. If ComfyUI is actually offline during grace window -> never calls colab exec
                 clock_state["now"] += 480.0
@@ -926,7 +1083,7 @@ class ColabRuntimeTest(unittest.TestCase):
             self.assertEqual(new_envs, ["0", "0", "0", "0"])
             self.assertEqual(query_record_flags, [False])
             self.assertIsNone(mgr._last_error)
-            self.assertTrue(any("503 Service Unavailable" in line for line in mgr._bounded_logs_tail()[0]))
+            self.assertTrue(any("503 Service Unavailable" in line for line in self._offline_status(mgr, env)["logs"]))
 
             # 2. Persistent 503 inside Rich traceback (whose source frame shows `except TooManyAssignmentsError:`)
             # MUST still be recognized as retryable 503 and exhaust all 6 attempts (1 initial + 5 retries)
@@ -1500,12 +1657,12 @@ class ColabRuntimeTest(unittest.TestCase):
                 mgr._append_log("Traceback (most recent call last):", slot="primary")
                 mgr._append_log("  File 'a.py', line 1, in <module>", slot="primary")
                 mgr._append_log("RuntimeError: boom", slot="primary")
-                self.assertEqual(len(mgr._bounded_logs_tail("primary")[0]), 25)
                 env = {"COMFYUI_URL": "https://demo.trycloudflare.com", "COLAB_BIN": ""}
                 with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "configured": True, "nodes": []}), \
                      patch.object(colab_runtime, "find_colab_bin", return_value=None):
                     st = mgr.status({**env, "H3_COLAB_MAX_LOGS": "25"})
                 self.assertEqual(len(st["logs"]), 25)
+                self.assertEqual(len(st["managed_nodes"][0]["logs"]), 25)
                 self.assertTrue(st["logs_truncated"])
                 self.assertEqual(st["log_alert_counts"], {"warn": 1, "error": 1})
                 self.assertEqual(st["log_alert_seq"], 2)
@@ -1535,7 +1692,7 @@ class ColabRuntimeTest(unittest.TestCase):
                 "https://tail-ok-1.trycloudflare.com",
             )
             # Stored slot log line was capped <= 64KB + marker.
-            for entry in mgr._bounded_logs_tail("secondary")[0]:
+            for entry in self._offline_status(mgr, env)["managed_nodes"][1]["logs"]:
                 self.assertLessEqual(len(entry), 65536 + 64)
 
     # Value: protects=ColabRuntimeManager.status() against multi-ten-MiB JSON response blowup from large ASCII/Unicode slot logs and duplicated primary logs; fails_when=200 lines x 64KB across two slots serializes to >20 MiB per status poll; why_new=prior log cap test only checked 25 short lines, never large multi-KB lines across both slots; seam=none; no_claim=real Colab runtime output

@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +20,35 @@ if str(ROOT) not in sys.path:
 
 from h3ref import comfy, config, film, frames, http, media, rewrite, rh
 from workbench import demo, segments, storyboard
+
+
+def _symlink_or_skip(test, target, link):
+    try:
+        Path(link).symlink_to(target, target_is_directory=Path(target).is_dir())
+    except (OSError, NotImplementedError) as exc:
+        test.skipTest(f"Cannot create symlink: {exc}")
+
+
+@contextmanager
+def _join_background_stop_threads(test, jobs_module):
+    threads = []
+    thread_factory = threading.Thread
+
+    def track_thread(*args, **kwargs):
+        thread = thread_factory(*args, **kwargs)
+        if getattr(kwargs.get("target"), "__name__", None) == "_bg_stop":
+            threads.append(thread)
+        return thread
+
+    patched_threading = SimpleNamespace(**{**vars(threading), "Thread": track_thread})
+    with mock.patch.object(jobs_module, "threading", patched_threading):
+        try:
+            yield
+        finally:
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=6)
+                    test.assertFalse(thread.is_alive(), "background stop thread did not finish")
 
 
 def _write_control(job_dir: Path, action: str, operation_id: str) -> Path:
@@ -1120,8 +1149,8 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             (out / "inputs").mkdir(parents=True)
             runner = jobs.Jobs(root, root / "storage")
             self.addCleanup(runner.close)
-            child_a = mock.Mock(pid=11111)
-            child_b = mock.Mock(pid=22222)
+            child_a = mock.Mock(pid=None)
+            child_b = mock.Mock(pid=None)
             rec = {
                 "id": "job-ab", "kind": "one", "demo": True, "output_dir": str(out),
                 "created_at": "2026-11-26T00:00:00+0000", "status": "running", "error": None,
@@ -1129,6 +1158,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             }
             runner.records["job-ab"] = rec
             runner.children["job-ab"] = child_a
+            self.addCleanup(runner.children.pop, "job-ab", None)
             run_state_a = jobs.RunState("op-A")
             runner._run_states["job-ab"] = run_state_a
 
@@ -1141,10 +1171,12 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                     # Immediately start op-B on the same record before releasing stop(A).
                     rec.update(status="running", operation_id="op-B", pid=22222)
                     runner.children["job-ab"] = child_b
+                    self.addCleanup(runner.children.pop, "job-ab", None)
                     runner._run_states["job-ab"] = jobs.RunState("op-B")
                     run_state_a.event.set()
 
-            with mock.patch.object(jobs, "stop_child", side_effect=fake_stop_child):
+            with mock.patch.object(jobs, "stop_child", side_effect=fake_stop_child), \
+                 _join_background_stop_threads(self, jobs):
                 status, payload = runner.stop("job-ab", operation_id="op-A", wait_seconds=2.0)
             self.assertEqual(status, 200)
             self.assertEqual(payload["status"], "stopped")
@@ -1253,8 +1285,9 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             # On /stop, control.json OSError warns in job log and still invokes stop_child().
             stop_rs = jobs.RunState("op-cf2")
             runner._run_states["ctrl-fail"] = stop_rs
-            fake_child = mock.Mock(pid=44444)
+            fake_child = mock.Mock(pid=None)
             runner.children["ctrl-fail"] = fake_child
+            self.addCleanup(runner.children.pop, "ctrl-fail", None)
             killed_event = threading.Event()
 
             def _fake_kill(ch):
@@ -1266,7 +1299,8 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                     stop_rs.event.set()
 
             with mock.patch.object(jobs.control, "write_control_file", side_effect=fail_control_write), \
-                 mock.patch.object(jobs, "stop_child", side_effect=_fake_kill):
+                 mock.patch.object(jobs, "stop_child", side_effect=_fake_kill), \
+                 _join_background_stop_threads(self, jobs):
                 code, body = runner.stop("ctrl-fail", operation_id="op-cf2", wait_seconds=2.0)
             self.assertEqual(code, 200)
             self.assertEqual(body["status"], "stopped")
@@ -1280,7 +1314,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
         import signal
         from workbench import jobs
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             out = root / "out"
             (out / "inputs").mkdir(parents=True)
@@ -1289,14 +1323,14 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             worker.write_text(
                 "import os, subprocess, sys, time\n"
                 f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
-                "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True, close_fds=False)\n"
+                "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True, close_fds=True)\n"
                 f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
                 "print('paused now', flush=True)\n"
                 "sys.exit(75)\n",
                 encoding="utf-8",
             )
             runner = jobs.Jobs(root, root / "storage")
-            self.addCleanup(runner.close)
+            cleanup.callback(runner.close)
 
             def _cleanup_grandchild():
                 if pid_file.exists():
@@ -1305,7 +1339,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
                     except (OSError, ValueError):
                         pass
 
-            self.addCleanup(_cleanup_grandchild)
+            cleanup.callback(_cleanup_grandchild)
             rec = {
                 "id": "leak-75", "kind": "one", "demo": True, "output_dir": str(out),
                 "created_at": "2026-11-26T00:00:00+0000", "status": "queued", "error": None,
@@ -1318,6 +1352,89 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertEqual(rec["status"], "paused")
             self.assertLess(elapsed, 6.0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock inheritance test")
+    def test_posix_nonstop_exit_retains_worker_lock_held_by_detached_child(self):
+        import signal
+        from workbench import jobs
+
+        with ExitStack() as cleanup:
+            root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            runner = jobs.Jobs(root, root / "storage")
+            cleanup.callback(runner.close)
+            pid_file = root / "detached.pid"
+            worker = root / "leak_lock.py"
+            worker.write_text(
+                "import pathlib, subprocess, sys, time\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+                "start_new_session=True, close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "sys.exit(75)\n",
+                encoding="utf-8",
+            )
+
+            def kill_detached():
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+            cleanup.callback(kill_detached)
+            rec = {
+                "id": "leaked-lock", "kind": "one", "demo": True, "output_dir": str(out),
+                "status": "queued", "error": None, "lang": "en", "operation": "pipeline",
+                "operation_id": "op-leaked-lock",
+            }
+            runner.records[rec["id"]] = rec
+            req = {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en", "operation": "pipeline"}
+            with mock.patch.object(jobs, "command", return_value=[sys.executable, str(worker)]), \
+                 mock.patch.object(jobs, "capture_process_identity", return_value="worker-identity"):
+                runner.run(rec, req, {})
+            self.assertTrue(pid_file.exists())
+            self.assertEqual(jobs.probe_worker_lock(out), "held")
+            self.assertEqual(rec["status"], "failed")
+            self.assertTrue(rec["cleanup_failed"])
+            self.assertIn("worker.lock", rec["error"])
+            self.assertEqual(rec["pid_identity"], "worker-identity")
+            meta, _ = jobs.control.read_posix_worker_lock_meta(out)
+            self.assertEqual(meta, {
+                "pid": rec["pid"], "pgid": rec["pid"], "source": "workbench", "operation_id": "op-leaked-lock",
+            })
+
+    @unittest.skipIf(os.name == "nt", "POSIX worker.lock metadata test")
+    def test_posix_clean_stop_clears_worker_lock_metadata(self):
+        from workbench import jobs
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            root = Path(tmp)
+            out = root / "out"
+            (out / "inputs").mkdir(parents=True)
+            runner = jobs.Jobs(root, root / "storage")
+            cleanup.callback(runner.close)
+            rec = {
+                "id": "clean-stop", "kind": "one", "demo": True, "output_dir": str(out),
+                "status": "queued", "error": None, "lang": "en", "operation": "pipeline",
+                "operation_id": "op-clean-stop",
+            }
+            runner.records[rec["id"]] = rec
+            req = {"kind": "one", "demo": True, "output_dir": str(out), "lang": "en", "operation": "pipeline"}
+            with mock.patch.object(jobs, "command", return_value=[
+                sys.executable, "-c", "import time; time.sleep(15)",
+            ]):
+                runner.launch(rec, req, {})
+                deadline = time.monotonic() + 5
+                while rec["status"] == "queued" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(rec["status"], "running")
+                self.assertEqual(jobs.control.read_posix_worker_lock_meta(out)[0]["pid"], rec["pid"])
+                code, body = runner.stop(rec["id"], operation_id=rec["operation_id"], wait_seconds=6)
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["status"], "stopped")
+            self.assertEqual(jobs.probe_worker_lock(out), "unlocked")
+            self.assertEqual((out / "inputs" / "worker.lock").read_bytes(), b"")
 
     def test_delete_guards_force_ack_and_io_side_effects(self):
         from workbench import jobs
@@ -1505,7 +1622,7 @@ class JobsLifecycleAndGuardsTest(unittest.TestCase):
             target = root / "outside.txt"
             target.write_text("secret file\n", encoding="utf-8")
             log_path.unlink()
-            log_path.symlink_to(target)
+            _symlink_or_skip(self, target, log_path)
             with self.assertRaises(jobs.JobLogUnsafeError):
                 runner.read_log_chunk("log-1", offset=0, limit=100000)
 
@@ -1770,7 +1887,8 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             # Slow stop returns 202 flat snapshot + poll_url (event-synchronized, no sleep race).
             rs = jobs_mod.RunState("op-1")
             runner._run_states["ctl-1"] = rs
-            runner.children["ctl-1"] = mock.Mock(pid=55555)
+            runner.children["ctl-1"] = mock.Mock(pid=None)
+            self.addCleanup(runner.children.pop, "ctl-1", None)
             stop_entered = threading.Event()
             stop_release = threading.Event()
 
@@ -1778,7 +1896,8 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
                 stop_entered.set()
                 stop_release.wait(timeout=5.0)
 
-            with mock.patch.object(jobs_mod, "stop_child", side_effect=_slow_stop_child):
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=_slow_stop_child), \
+                 _join_background_stop_threads(self, jobs_mod):
                 try:
                     s_slow = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-1", "wait_seconds": 0.05}, headers=headers)
                     self.assertTrue(stop_entered.wait(timeout=2.0))
@@ -1795,8 +1914,10 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             rec.update(status="running", operation_id="op-2", pid=66666)
             rs2 = jobs_mod.RunState("op-2")
             runner._run_states["ctl-1"] = rs2
-            runner.children["ctl-1"] = mock.Mock(pid=66666)
-            with mock.patch.object(jobs_mod, "stop_child", side_effect=PermissionError("EPERM")):
+            runner.children["ctl-1"] = mock.Mock(pid=None)
+            self.addCleanup(runner.children.pop, "ctl-1", None)
+            with mock.patch.object(jobs_mod, "stop_child", side_effect=PermissionError("EPERM")), \
+                 _join_background_stop_threads(self, jobs_mod):
                 s_fail = client.post("/api/jobs/ctl-1/stop", json={"operation_id": "op-2", "wait_seconds": 2.0}, headers=headers)
             self.assertEqual(s_fail.status_code, 500)
             self.assertEqual(s_fail.mimetype, "application/problem+json")
@@ -1874,9 +1995,9 @@ class ManagementRoutesAndContractsTest(unittest.TestCase):
             nested_bundle = app_bundle / "Contents" / "Resources"
             nested_bundle.mkdir(parents=True)
             link_to_app = root / "looks-safe"
-            link_to_app.symlink_to(app_bundle)
+            _symlink_or_skip(self, app_bundle, link_to_app)
             link_to_normal = root / "link-normal"
-            link_to_normal.symlink_to(out)
+            _symlink_or_skip(self, out, link_to_normal)
             for unsafe_dir in (app_bundle, nested_bundle, link_to_app, link_to_normal):
                 rec["output_dir"] = str(unsafe_dir)
                 with mock.patch.object(server_mod.sys, "platform", "darwin"), \
@@ -3404,7 +3525,7 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             # Symlink the log file so snapshot(include_logs=True) raises JobLogUnsafeError.
             target_outside = root / "outside.txt"
             target_outside.write_text("nope", encoding="utf-8")
-            os.symlink(target_outside, runner.storage / "jobs" / "stpun1.log")
+            _symlink_or_skip(self, target_outside, runner.storage / "jobs" / "stpun1.log")
 
             release = threading.Event()
             rs = jobs.RunState("op-su1")
@@ -3450,7 +3571,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
             runner.records["stpun2"] = rec2
             rs2 = jobs.RunState("op-su2")
             runner._run_states["stpun2"] = rs2
-            runner.children["stpun2"] = mock.Mock(pid=23456)
+            runner.children["stpun2"] = mock.Mock(pid=None)
+            self.addCleanup(runner.children.pop, "stpun2", None)
             save_calls = {"n": 0}
             orig_save = runner.save
 
@@ -3461,7 +3583,8 @@ class ShipPass1ReviewRegressionsTest(unittest.TestCase):
                 return orig_save(r)
 
             with mock.patch.object(runner, "save", side_effect=flaky_save), \
-                 mock.patch.object(jobs, "stop_child", side_effect=TimeoutError("stuck")):
+                 mock.patch.object(jobs, "stop_child", side_effect=TimeoutError("stuck")), \
+                 _join_background_stop_threads(self, jobs):
                 code2, body2 = runner.stop("stpun2", operation_id="op-su2", wait_seconds=1.0)
             self.assertEqual(code2, 500)
             self.assertTrue(rs2.event.is_set())
@@ -4193,7 +4316,8 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
             # 3. POST /api/jobs/<id>/stop settles cleanly (200/202) instead of 500 JSONDecodeError.
             rs = jobs.RunState("op-cor1")
             runner._run_states["corj1"] = rs
-            runner.children["corj1"] = mock.Mock(pid=54321)
+            runner.children["corj1"] = mock.Mock(pid=None)
+            self.addCleanup(runner.children.pop, "corj1", None)
 
             def _kill_and_settle(_ch):
                 with runner.lock:
@@ -4202,7 +4326,8 @@ class ShipPass3AndStep11RegressionsTest(unittest.TestCase):
                     rs.outcome = jobs.RunOutcome("corj1", "stopped", "op-cor1")
                     rs.event.set()
 
-            with mock.patch.object(jobs, "stop_child", side_effect=_kill_and_settle):
+            with mock.patch.object(jobs, "stop_child", side_effect=_kill_and_settle), \
+                 _join_background_stop_threads(self, jobs):
                 r_stop = client.post("/api/jobs/corj1/stop", json={"operation_id": "op-cor1"}, headers={"X-Workbench": "1"})
             self.assertEqual(r_stop.status_code, 200, r_stop.get_json())
             self.assertEqual(r_stop.get_json()["status"], "stopped")
@@ -5165,7 +5290,7 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
                 json.dumps({"number": 1, "revision": "rev1", "applied": False}),
                 encoding="utf-8",
             )
-            os.symlink(outside / "state.json", out / "inputs" / "segment-rev1" / "state.json")
+            _symlink_or_skip(self, outside / "state.json", out / "inputs" / "segment-rev1" / "state.json")
             ctx = segments.read_context({"output_dir": str(out)})
             self.assertEqual(segments.attempt_record(req, ctx, 1), ({}, {}))
             self.assertTrue(ctx.get("state_unreadable"))
@@ -5174,7 +5299,7 @@ class ShipReviewPass2RegressionsTest(unittest.TestCase):
             self.assertNotIn("leaked-task-999", r_del.get_data(as_text=True))
 
             # Symlinked directory segment-revlink -> outside
-            os.symlink(outside, out / "inputs" / "segment-revlink")
+            _symlink_or_skip(self, outside, out / "inputs" / "segment-revlink")
             (out / "inputs" / "segment-edit.json").write_text(
                 json.dumps({"number": 1, "revision": "revlink", "applied": False}),
                 encoding="utf-8",
@@ -5760,7 +5885,7 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
 
             # 3. Broken symlink and EACCES (POSIX non-root) fail closed in _safe_read_json_dict & storyboard.read_json_safe.
             brk = root / "broken-state.json"
-            os.symlink(root / "does-not-exist.json", brk)
+            _symlink_or_skip(self, root / "does-not-exist.json", brk)
             self.assertEqual(jobs_mod._safe_read_json_dict(brk), (None, True))
             self.assertEqual(storyboard.read_json_safe(brk, {}), ({}, True))
             if os.name != "nt" and os.geteuid() != 0:
@@ -6001,7 +6126,7 @@ class ShipReviewPass3AndStep11RegressionsTest(unittest.TestCase):
             # 4. GET /api/jobs/<id>/prefill rejects symlinked inputs/request.json with 400 job_prefill_corrupt.
             secret_req = root / "outside-req.json"
             secret_req.write_text(json.dumps({"kind": "one", "prompt": "SECRET"}), encoding="utf-8")
-            os.symlink(secret_req, out / "inputs" / "request.json")
+            _symlink_or_skip(self, secret_req, out / "inputs" / "request.json")
             r_pf = client.get("/api/jobs/lrisk1/prefill", headers=headers)
             self.assertEqual(r_pf.status_code, 400, r_pf.get_data(as_text=True))
             self.assertEqual(r_pf.get_json()["code"], "job_prefill_corrupt")
@@ -6056,9 +6181,10 @@ class ShipStep7CoverageGapsTest(unittest.TestCase):
             runner.save(rec1)
             rs1 = jobs_mod.RunState("op-grc1")
             runner._run_states["grc1"] = rs1
-            child1 = mock.Mock(pid=31337)
+            child1 = mock.Mock(pid=None)
             child1.poll.return_value = None
             runner.children["grc1"] = child1
+            self.addCleanup(runner.children.pop, "grc1", None)
 
             events = []
             real_unsettled = jobs_mod.unsettled_tasks
@@ -6088,7 +6214,8 @@ class ShipStep7CoverageGapsTest(unittest.TestCase):
                     rs1.event.set()
 
             with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=_clearing_unsettled), \
-                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_1):
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_1), \
+                 _join_background_stop_threads(self, jobs_mod):
                 code1, payload1 = runner.stop("grc1", operation_id="op-grc1", wait_seconds=3.0)
             self.assertEqual(code1, 200)
             self.assertEqual(payload1["status"], "stopped")
@@ -6110,9 +6237,10 @@ class ShipStep7CoverageGapsTest(unittest.TestCase):
             runner.save(rec2)
             rs2 = jobs_mod.RunState("op-grc2")
             runner._run_states["grc2"] = rs2
-            child2 = mock.Mock(pid=31338)
+            child2 = mock.Mock(pid=None)
             child2.poll.return_value = None
             runner.children["grc2"] = child2
+            self.addCleanup(runner.children.pop, "grc2", None)
             stopped2 = threading.Event()
 
             def _stop_child_2(_ch):
@@ -6124,7 +6252,8 @@ class ShipStep7CoverageGapsTest(unittest.TestCase):
                     rs2.event.set()
 
             with mock.patch.object(jobs_mod, "SUBMISSION_STOP_GRACE_ASYNC_SECONDS", 0.15), \
-                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_2):
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child_2), \
+                 _join_background_stop_threads(self, jobs_mod):
                 code2, payload2 = runner.stop("grc2", operation_id="op-grc2", wait_seconds=3.0)
             self.assertEqual(code2, 200)
             self.assertEqual(payload2["status"], "stopped")
@@ -7426,9 +7555,10 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
             runner.save(rec)
             rs = jobs_mod.RunState("op-gsc1")
             runner._run_states["gsc1"] = rs
-            child = mock.Mock(pid=45451)
+            child = mock.Mock(pid=None)
             child.poll.return_value = None
             runner.children["gsc1"] = child
+            self.addCleanup(runner.children.pop, "gsc1", None)
 
             t_start = time.monotonic()
             saw_task_before_kill = {"ok": False}
@@ -7453,7 +7583,8 @@ class ShipReviewPass3ABRegressionsTest(unittest.TestCase):
                     rs.event.set()
 
             with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=_slow_submit_unsettled), \
-                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child):
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child), \
+                 _join_background_stop_threads(self, jobs_mod):
                 code, payload = runner.stop("gsc1", operation_id="op-gsc1", wait_seconds=3.0)
             self.assertEqual(code, 200)
             self.assertTrue(saw_task_before_kill["ok"], "stop_child fired before 0.75s task_id persisted")
@@ -7903,9 +8034,10 @@ class Step11Batch1SafetyRegressionsTest(unittest.TestCase):
             runner.save(rec)
             rs = jobs_mod.RunState("op-gdec1")
             runner._run_states["gdec1"] = rs
-            child = mock.Mock(pid=46461)
+            child = mock.Mock(pid=None)
             child.poll.return_value = None
             runner.children["gdec1"] = child
+            self.addCleanup(runner.children.pop, "gdec1", None)
 
             t_start = time.monotonic()
             done_evt = threading.Event()
@@ -7932,7 +8064,8 @@ class Step11Batch1SafetyRegressionsTest(unittest.TestCase):
                 done_evt.set()
 
             with mock.patch.object(jobs_mod, "unsettled_tasks", side_effect=_delayed_task_id), \
-                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child):
+                 mock.patch.object(jobs_mod, "stop_child", side_effect=_stop_child), \
+                 _join_background_stop_threads(self, jobs_mod):
                 # Short HTTP wait_seconds=0.1 returns 202 promptly while backend still waits for task_id.
                 code, _ = runner.stop("gdec1", operation_id="op-gdec1", wait_seconds=0.1)
                 self.assertEqual(code, 202)
@@ -9868,10 +10001,10 @@ class ShipPass2CriticalBlockersRegressionsTest(unittest.TestCase):
     def test_has_active_work_still_probes_worker_lock_when_detached_descendant_survives(self):
         from workbench import jobs as jobs_mod
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             runner = jobs_mod.Jobs(root, root / "storage")
-            self.addCleanup(runner.close)
+            cleanup.callback(runner.close)
             out = root / "detached-grandchild"
             (out / "inputs").mkdir(parents=True)
             lh = jobs_mod._acquire_posix_worker_lock(out)
@@ -13745,7 +13878,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             (victim / "inputs" / "request.json").write_text(json.dumps({"secret": "untouched"}), encoding="utf-8")
             (victim / "inputs" / "review.json").write_text(json.dumps({"secret_review": True}), encoding="utf-8")
             out_link = root / "out_link"
-            os.symlink(victim, out_link)
+            _symlink_or_skip(self, victim, out_link)
             (storage / "jobs" / "sym-restart.json").write_text(json.dumps({
                 "created_at": "2026-11-26T00:00:00+0000", "id": "sym-restart", "kind": "film", "status": "paused",
                 "output_dir": str(out_link), "demo": True, "operation": "frames",
@@ -13949,7 +14082,7 @@ class ShipPass2ReviewFixesRegressionsTest(unittest.TestCase):
             (out_sym / "state.json").write_text(json.dumps({"frames": {}, "segs": {}, "frame_failures": ["s1-1"]}), encoding="utf-8")
             outside = root / "outside-req.json"
             outside.write_text(json.dumps({"keep": True}), encoding="utf-8")
-            os.symlink(outside, out_sym / "inputs" / "request.json")
+            _symlink_or_skip(self, outside, out_sym / "inputs" / "request.json")
             rec_sym_path = storage_sym / "jobs" / "j-sym.json"
             rec_sym_path.write_text(json.dumps({
                 "created_at": "2026-11-26T00:00:00+0000", "id": "j-sym", "kind": "film", "status": "failed", "output_dir": str(out_sym),
@@ -14560,7 +14693,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
         from unittest.mock import patch
         from workbench import jobs as jobs_mod
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp)
             out = root / "out-detached"
             (out / "inputs").mkdir(parents=True)
@@ -14577,7 +14710,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             runner = jobs_mod.Jobs(root, root / "storage")
-            self.addCleanup(runner.close)
+            cleanup.callback(runner.close)
 
             def _kill_detached():
                 if pid_file.exists():
@@ -14586,7 +14719,7 @@ class ShipPass3AndStep11All12BlockersRegressionsTest(unittest.TestCase):
                     except (OSError, ValueError):
                         pass
 
-            self.addCleanup(_kill_detached)
+            cleanup.callback(_kill_detached)
             rec = {
                 "id": "det1", "kind": "one", "demo": True, "output_dir": str(out),
                 "created_at": "2026-12-03T00:00:00+0000", "status": "queued", "error": None,
@@ -16492,7 +16625,7 @@ class ShipStep7Pass3AuditGapsTest(unittest.TestCase):
         from workbench import jobs as jobs_mod
         from workbench.jobs import Jobs, RunState
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             root = Path(tmp).resolve()
             storage = root / "storage"
             out = root / "wb-job"
@@ -16507,7 +16640,7 @@ class ShipStep7Pass3AuditGapsTest(unittest.TestCase):
                 "    time.sleep(0.02)\n"
             )
             jobs = Jobs(root, storage)
-            self.addCleanup(jobs.close)
+            cleanup.callback(jobs.close)
             op_id = "op-meta-live"
             record = {
                 "id": "meta-job", "kind": "one", "demo": True, "output_dir": str(out),

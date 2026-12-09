@@ -1,4 +1,5 @@
 """Offline regressions for Run 8 Pass 2."""
+import errno
 import importlib.util
 import json
 import os
@@ -157,10 +158,21 @@ class RunEightPassTwo(unittest.TestCase):
 
     def test_f05_delete_translates_input_directory_permission_errors(self):
         runner, _ = self.register()
+        stat_path = os.stat
+        inputs_dir = self.out / "inputs"
+
+        def deny_inputs_stat(path, *args, **kwargs):
+            if path == inputs_dir:
+                raise PermissionError(errno.EACCES, "inputs directory is unreadable", path)
+            return stat_path(path, *args, **kwargs)
+
         with mock.patch.object(runner, "_record_owns_live_process", return_value=(False, None)), \
-             mock.patch.object(jobs, "_probe_output_dir_state", side_effect=["dir", PermissionError("inputs")]):
+             mock.patch.object(jobs, "_probe_output_dir_state", side_effect=["dir", "unreadable"]) as probe, \
+             mock.patch.object(os, "stat", side_effect=deny_inputs_stat) as stat_call:
             with self.assertRaisesRegex(jobs.JobControlStateError, "job_delete_active"):
                 runner.delete("job")
+            self.assertEqual(probe.call_args_list, [mock.call(self.out), mock.call(inputs_dir)])
+            stat_call.assert_any_call(inputs_dir)
 
     def test_f06_historical_cny_cannot_price_unpriced_output(self):
         for output in ({"file": "frames/s1-1.png"}, {"downloaded": True}):
