@@ -154,7 +154,8 @@ _STRIPPED_PROJECT_SECRETS = (
     "NGROK_AUTHTOKEN",
 )
 _URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\x1b]+)")
-_HTTP_URL_RE = re.compile(r"https?://[^\s\x1b]+", re.I)
+# Start once per run of scheme characters to keep long log lines cheap to scan.
+_URI_RE = re.compile(r"(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*://[^\s\x1b]+)", re.I)
 _DRIVE_AUTH_URL_PREFIX = "https://accounts.google.com/"
 _MAX_DRIVE_AUTH_URL_CHARS = 8192
 _OAUTH_TOKEN_RE = re.compile(
@@ -1173,21 +1174,23 @@ class ColabRuntimeManager:
             text = str(redactor(text))
 
         def screen_encoded_url(match):
-            url = match[0]
-            if "%" not in url:
-                return url
-            decoded = url
+            prefix, url = match.groups()
+            if "%" not in url and "+" not in url:
+                return match[0]
+            checked = {url}
+            variants = {url}
             for _ in range(5):
-                expanded = urllib.parse.unquote_plus(decoded)
-                if expanded == decoded:
-                    return url
-                if (_OAUTH_TOKEN_RE.search(expanded) or _OAUTH_SECRET_FIELD_RE.search(expanded)
-                        or (callable(redactor) and str(redactor(expanded)) != expanded)):
-                    return "[REDACTED]"
-                decoded = expanded
-            return "[REDACTED]"
+                variants = {decode(candidate) for candidate in variants
+                            for decode in (urllib.parse.unquote, urllib.parse.unquote_plus)} - checked
+                if not variants:
+                    return match[0]
+                if any(_OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate)
+                       or (callable(redactor) and str(redactor(candidate)) != candidate) for candidate in variants):
+                    return prefix + "[REDACTED]"
+                checked.update(variants)
+            return prefix + "[REDACTED]"
 
-        text = _HTTP_URL_RE.sub(screen_encoded_url, text)
+        text = _URI_RE.sub(screen_encoded_url, text)
         text = _OAUTH_TOKEN_RE.sub("[REDACTED]", text)
         return _OAUTH_SECRET_FIELD_RE.sub(r"\1[REDACTED]", text)
 
@@ -2096,9 +2099,10 @@ class ColabRuntimeManager:
                         _close_pipe(proc.stdout)
 
                 rt = threading.Thread(target=_read_stdout, daemon=True)
-                rt.start()
-                reader_stuck = True
+                reader_stuck = False
                 try:
+                    rt.start()
+                    reader_stuck = True
                     deadline = time.monotonic() + self.cli_auth_timeout
                     extended_for_submit = False
                     while proc.poll() is None:
@@ -2123,13 +2127,15 @@ class ColabRuntimeManager:
                     except subprocess.TimeoutExpired:
                         _kill_process_tree(proc)
                         rc = -9
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc:
+                            ca.proc = None
                     rt.join(timeout=2.0)
                     reader_stuck = rt.is_alive()
                     raw_out = self._redact_text(_scrub_code("".join(collected), code_snapshot or ca.submitted_code))
                     with use_lang(env_copy.get("H3_LANG")):
                         with self._lock:
                             if self._cli_auth is ca:
-                                ca.proc = None
                                 ca.active_state = None
                                 ca.auth_url = None
                                 self._sessions_cache = None
@@ -2159,6 +2165,9 @@ class ColabRuntimeManager:
                                         clean_tail = _strip_rich_traceback_frames(raw_out)[-240:] or f"exit {rc}"
                                         ca.error = message("colab_cli_auth_failed", reason=clean_tail)
                 finally:
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc:
+                            ca.proc = None
                     try:
                         if proc.poll() is None:
                             _kill_process_tree(proc)
@@ -2169,7 +2178,6 @@ class ColabRuntimeManager:
                         _close_pipe(proc.stdout)
                     with self._lock:
                         if self._cli_auth is ca and ca.active_state is not None:
-                            ca.proc = None
                             ca.active_state = None
                             ca.auth_url = None
                             self._sessions_cache = None
@@ -2182,31 +2190,23 @@ class ColabRuntimeManager:
             ca.thread = wt
             wt.start()
 
+            url = None
             wait_deadline = time.monotonic() + min(CLI_AUTH_START_WAIT_SEC, max(1.0, self.cli_auth_timeout))
-            while time.monotonic() < wait_deadline:
-                if ca.url_ready.is_set() or ca.done_event.is_set():
-                    break
+            while not ca.done_event.is_set():
+                if ca.url_ready.is_set():
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc and proc.poll() is None:
+                            url = self._safe_drive_auth_url(ca.auth_url)
+                    if url:
+                        break
+                if time.monotonic() >= wait_deadline:
+                    self._reset_cli_auth(kill_proc=True, expected=ca)
+                    raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
                 time.sleep(0.02)
-            if not ca.url_ready.is_set() and not ca.done_event.is_set():
-                self._reset_cli_auth(kill_proc=True, expected=ca)
-                raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
         finally:
             with self._lock:
                 self._cli_auth_starting = False
 
-        if ca.url_ready.is_set() and not ca.done_event.is_set():
-            with self._lock:
-                url = self._safe_drive_auth_url(ca.auth_url) if self._cli_auth is ca else None
-                auth_id = ca.auth_id if self._cli_auth is ca else None
-            if url:
-                return {
-                    "started": True,
-                    "already_authenticated": False,
-                    "auth_id": auth_id,
-                    "auth_url": url,
-                    "keyring_warning": None,
-                    "status": self.status(env_copy),
-                }
         if ca.done_event.is_set():
             if ca.authenticated and ca.already_authenticated:
                 return {
@@ -2218,8 +2218,14 @@ class ColabRuntimeManager:
                     "status": self.status(env_copy),
                 }
             raise RuntimeError(ca.error or message("colab_cli_auth_failed", reason="login process exited"))
-        self._reset_cli_auth(kill_proc=True, expected=ca)
-        raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
+        return {
+            "started": True,
+            "already_authenticated": False,
+            "auth_id": ca.auth_id,
+            "auth_url": url,
+            "keyring_warning": None,
+            "status": self.status(env_copy),
+        }
 
     def submit_cli_auth_code(self, code: str, environ=None, *, auth_id: str | None = None) -> dict:
         if os.environ.get("H3_WORKBENCH_WORKER") == "1":
