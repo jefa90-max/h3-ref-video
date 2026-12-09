@@ -959,7 +959,7 @@ def _probe_output_dir_state(path: Path) -> str:
     return "dir" if stat.S_ISDIR(st.st_mode) else "missing"
 
 
-def _acquire_posix_worker_lock(output_dir):
+def _acquire_posix_worker_lock(output_dir, *, create=True):
     """Acquire the platform worker lock and return its open handle."""
     if not output_dir:
         return None
@@ -972,7 +972,7 @@ def _acquire_posix_worker_lock(output_dir):
     if os.name == "nt":
         return control.acquire_windows_worker_lock(output_dir, create=True)
     import fcntl
-    lock_fd = control.open_safe_posix_worker_lock(output_dir, create=True)
+    lock_fd = control.open_safe_posix_worker_lock(output_dir, create=create)
     handle = os.fdopen(lock_fd, "r+b")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6614,30 +6614,41 @@ class Jobs:
                             self._run_states.pop(identifier, None)
                     else:
                         is_stopping = record.get("status") == "stopping"
-                        if not cleanup_failed and is_stopping:
-                            if not self.closing and exit_code == 0 and run_exception is None:
+                        if not cleanup_failed:
+                            if is_stopping and not self.closing and exit_code == 0 and run_exception is None:
                                 self._sync_completed_outputs_on_zero_exit(request, record, lang, best_effort=True)
                             if os.name != "nt" and record.get("output_dir") and (child is not None or lock_handle is not None):
+                                closed_lock = lock_handle is not None
                                 if lock_handle is not None:
                                     try:
                                         lock_handle.close()
                                     except OSError:
                                         pass
                                     lock_handle = None
-                                lock_busy = (
-                                    worker_locked(record["output_dir"])
-                                    if worker_locked is not _DEFAULT_WORKER_LOCKED
-                                    else probe_worker_lock(record["output_dir"]) != "unlocked"
-                                )
-                                if lock_busy:
+                                lock_state = probe_worker_lock(record["output_dir"])
+                                if closed_lock and lock_state == "unlocked":
+                                    # Reacquire before finalizing so clearing metadata cannot race a new owner.
+                                    try:
+                                        lock_handle = _acquire_posix_worker_lock(record["output_dir"], create=False)
+                                    except FileNotFoundError:
+                                        pass
+                                    except BlockingIOError:
+                                        lock_state = "held"
+                                    except OSError:
+                                        lock_state = "unreadable"
+                                if lock_state != "unlocked":
                                     cleanup_failed = True
                                     local_cleanup_failed = True
+                                    lock_error = (
+                                        "POSIX worker.lock is still held by a detached child process"
+                                        if lock_state == "held" else "Could not verify release of POSIX worker.lock"
+                                    )
                                     cleanup_err = self.redact(
                                         message(
                                             "job_stop_cleanup_failed",
                                             lang,
                                             pid=record.get("pid") or identifier,
-                                            detail="POSIX worker.lock is still held by a detached child process",
+                                            detail=lock_error,
                                         )
                                     )
                         if cleanup_failed:

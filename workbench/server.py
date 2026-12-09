@@ -266,9 +266,13 @@ def _open_pinned_windows_explorer(resolved_str: str, kernel) -> None:
             attributes_and_tag = (wintypes.DWORD * 2)()
             if not file_info(handle, 9, attributes_and_tag, ctypes.sizeof(attributes_and_tag)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            attributes = attributes_and_tag[0]
-            if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            attributes, reparse_tag = attributes_and_tag
+            if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
                 raise _UnsafeExplorerPath(str(directory))
+            if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                # IO_REPARSE_TAG_CLOUD through IO_REPARSE_TAG_CLOUD_F vary in bits 12–15.
+                if reparse_tag & ~0xF000 != 0x9000001A:
+                    raise _UnsafeExplorerPath(str(directory))
         path_buffer = ctypes.create_unicode_buffer(32768)
         size = final_path(handles[-1], path_buffer, len(path_buffer), 0)
         if not 0 < size < len(path_buffer):

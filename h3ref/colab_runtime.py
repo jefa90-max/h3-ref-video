@@ -154,6 +154,7 @@ _STRIPPED_PROJECT_SECRETS = (
     "NGROK_AUTHTOKEN",
 )
 _URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\x1b]+)")
+_HTTP_URL_RE = re.compile(r"https?://[^\s\x1b]+", re.I)
 _DRIVE_AUTH_URL_PREFIX = "https://accounts.google.com/"
 _MAX_DRIVE_AUTH_URL_CHARS = 8192
 _OAUTH_TOKEN_RE = re.compile(
@@ -570,6 +571,15 @@ def _popen_kwargs(environ=None, *, os_name: str | None = None) -> dict:
     else:
         kwargs["start_new_session"] = True
     return kwargs
+
+
+def _close_pipe(stream) -> None:
+    close = getattr(stream, "close", None)
+    if callable(close) and getattr(stream, "closed", False) is not True:
+        try:
+            close()
+        except OSError:
+            pass
 
 
 def _kill_process_tree(proc) -> None:
@@ -1157,9 +1167,33 @@ class ColabRuntimeManager:
                 self._append_log(f"[nodes] URL sync callback error: {type(exc).__name__}: {exc}", slot=slot_name)
         return old_url, new_url
 
-    def _redact_text(self, text: str) -> str:
+    def _redact_secrets(self, text: str) -> str:
         redactor = self._redactor
-        return str(redactor(text)) if callable(redactor) else text
+        if callable(redactor):
+            text = str(redactor(text))
+
+        def screen_encoded_url(match):
+            url = match[0]
+            if "%" not in url:
+                return url
+            decoded = url
+            for _ in range(5):
+                expanded = urllib.parse.unquote_plus(decoded)
+                if expanded == decoded:
+                    return url
+                if (_OAUTH_TOKEN_RE.search(expanded) or _OAUTH_SECRET_FIELD_RE.search(expanded)
+                        or (callable(redactor) and str(redactor(expanded)) != expanded)):
+                    return "[REDACTED]"
+                decoded = expanded
+            return "[REDACTED]"
+
+        text = _HTTP_URL_RE.sub(screen_encoded_url, text)
+        text = _OAUTH_TOKEN_RE.sub("[REDACTED]", text)
+        return _OAUTH_SECRET_FIELD_RE.sub(r"\1[REDACTED]", text)
+
+    def _redact_text(self, text: str) -> str:
+        screened = _URL_RE.sub(lambda match: self._safe_drive_auth_url(match[0]) or "[REDACTED]", text)
+        return self._redact_secrets(screened)
 
     def _safe_drive_auth_url(self, url: str | None) -> str | None:
         if not (url and url.startswith(_DRIVE_AUTH_URL_PREFIX)
@@ -1168,9 +1202,7 @@ class ColabRuntimeManager:
         checked = set()
         variants = {url}
         for _ in range(5):
-            if any(self._redact_text(candidate) != candidate
-                   or _OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate)
-                   for candidate in variants):
+            if any(self._redact_secrets(candidate) != candidate for candidate in variants):
                 return None
             checked.update(variants)
             variants = {decode(candidate) for candidate in variants
@@ -1180,8 +1212,8 @@ class ColabRuntimeManager:
         return None
 
     def _reader_line(self, text: str, *, truncated=False, complete=True) -> str:
-        if not complete and callable(self._redactor):
-            # An opaque redactor cannot recognize a credential with a missing suffix.
+        if not complete:
+            # A truncated line can lose the part that identifies a credential.
             prefix = re.match(
                 r"\s*(\[(?:ERROR|ERR|FATAL|WARN|WARNING)\]|(?:ERROR|FATAL|CRITICAL|WARN|WARNING):"
                 r"|(?:TERMINAL_FAILED|STAGING_PLAN_FAILED)\b)|\s*[A-Za-z_]\w*(?:Error|Exception):",
@@ -1204,11 +1236,6 @@ class ColabRuntimeManager:
             st.max_logs = _max_slot_logs(environ)
         cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
         return list(st.logs)[-cap:], bool(st.logs_truncated or len(st.logs) > cap)
-
-    def _bounded_logs_tail(self, slot: str = "primary", environ=None) -> tuple[list[str], bool]:
-        with self._lock:
-            snapshot = self._snapshot_logs_locked(slot, environ)
-        return self._redact_logs_tail(*snapshot)
 
     def _redact_logs_tail(self, raw: list[str], had_truncated: bool) -> tuple[list[str], bool]:
         redacted = [self._redact_text(str(item)) for item in raw]
@@ -1332,6 +1359,8 @@ class ColabRuntimeManager:
                         _handle_complete_line(chunk)
             except Exception:
                 reader_incomplete.set()
+            finally:
+                _close_pipe(proc.stdout)
 
         t = threading.Thread(target=reader, daemon=True)
         t.start()
@@ -1367,18 +1396,13 @@ class ColabRuntimeManager:
                     if st.active_proc is proc:
                         st.active_proc = None
             t.join(timeout=2.0)
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+            reader_stuck = t.is_alive()
+            _close_pipe(proc.stdin)
+            # Only the reader can close stdout while a detached writer keeps it blocked.
+            if not reader_stuck:
+                _close_pipe(proc.stdout)
         output = collector.text()
-        if sub_args == ["sessions"] and (reader_incomplete.is_set() or t.is_alive()):
+        if sub_args == ["sessions"] and (reader_incomplete.is_set() or reader_stuck):
             rc = rc or -1
             if _OUTPUT_TRUNCATED not in output:
                 output += _OUTPUT_TRUNCATED
@@ -1418,7 +1442,7 @@ class ColabRuntimeManager:
             colab_bin, auth_mode, ["sessions"], environ=environ, timeout=45.0,
             record_slot=False, raw_line_handler=parse_line, **cancel_kwargs,
         )
-        if raw_size > MAX_COLLECTED_BYTES or (raw_size == 0 and _OUTPUT_TRUNCATED in out):
+        if raw_size > MAX_COLLECTED_BYTES or (_OUTPUT_TRUNCATED in out and (rc != 0 or raw_size == 0)):
             with self._lock:
                 self._sessions_cache = None
             return {"named": [], "orphans": [], "ok": False, "auth_required": False}
@@ -2017,7 +2041,7 @@ class ColabRuntimeManager:
                     if auth_url:
                         should_signal = False
                         with self._lock:
-                            if (self._cli_auth is ca and ca.auth_url is None
+                            if (self._cli_auth is ca and ca.proc is proc and ca.auth_url is None
                                     and not ca.code_submitted.is_set() and not ca.cancel_event.is_set()):
                                 ca.auth_url = auth_url
                                 ca.active_state = "awaiting_cli_auth"
@@ -2068,9 +2092,12 @@ class ColabRuntimeManager:
                                     buf = ""
                     except Exception:
                         pass
+                    finally:
+                        _close_pipe(proc.stdout)
 
                 rt = threading.Thread(target=_read_stdout, daemon=True)
                 rt.start()
+                reader_stuck = True
                 try:
                     deadline = time.monotonic() + self.cli_auth_timeout
                     extended_for_submit = False
@@ -2097,7 +2124,8 @@ class ColabRuntimeManager:
                         _kill_process_tree(proc)
                         rc = -9
                     rt.join(timeout=2.0)
-                    raw_out = _scrub_code("".join(collected), code_snapshot or ca.submitted_code)
+                    reader_stuck = rt.is_alive()
+                    raw_out = self._redact_text(_scrub_code("".join(collected), code_snapshot or ca.submitted_code))
                     with use_lang(env_copy.get("H3_LANG")):
                         with self._lock:
                             if self._cli_auth is ca:
@@ -2136,12 +2164,9 @@ class ColabRuntimeManager:
                             _kill_process_tree(proc)
                     except Exception:
                         pass
-                    for stream in (proc.stdin, proc.stdout):
-                        if stream is not None:
-                            try:
-                                stream.close()
-                            except OSError:
-                                pass
+                    _close_pipe(proc.stdin)
+                    if not reader_stuck:
+                        _close_pipe(proc.stdout)
                     with self._lock:
                         if self._cli_auth is ca and ca.active_state is not None:
                             ca.proc = None
@@ -2324,7 +2349,7 @@ class ColabRuntimeManager:
                 url = self._safe_drive_auth_url("".join(url_parts))
                 if url:
                     with self._lock:
-                        if not st.drive_ack_event.is_set():
+                        if st.drive_proc is proc and not st.drive_ack_event.is_set():
                             st.auth_url = url
                             st.active_state = "awaiting_drive_auth"
                     prompted.set()
@@ -2340,7 +2365,8 @@ class ColabRuntimeManager:
                     cli_crashed.set()
                 if "Press Enter after you have granted access" in text:
                     with self._lock:
-                        if not st.drive_ack_event.is_set() and st.active_state != "awaiting_drive_auth":
+                        if (st.drive_proc is proc and not st.drive_ack_event.is_set()
+                                and st.active_state != "awaiting_drive_auth"):
                             st.active_state = "awaiting_drive_auth"
                     prompted.set()
 
@@ -2425,6 +2451,8 @@ class ColabRuntimeManager:
                         overlap_len = 0
             except Exception:
                 pass
+            finally:
+                _close_pipe(proc.stdout)
 
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
@@ -2480,16 +2508,10 @@ class ColabRuntimeManager:
                 if st.drive_proc is proc:
                     st.drive_proc = None
             reader.join(timeout=2.0)
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+            reader_stuck = reader.is_alive()
+            _close_pipe(proc.stdin)
+            if not reader_stuck:
+                _close_pipe(proc.stdout)
             with self._lock:
                 if st.active_proc is proc:
                     st.active_proc = None
