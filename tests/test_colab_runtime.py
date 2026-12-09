@@ -91,6 +91,34 @@ class ColabRuntimeTest(unittest.TestCase):
             line = mgr._reader_line(text, truncated=True, complete=False)
             self.assertEqual(line, "[ERROR] [REDACTED]" + colab_runtime._READER_TRUNCATED + "\n")
 
+    def test_encoded_uri_redaction_preserves_benign_uris(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def redact(text):
+                return text.replace("AbCd+EfGh1234=", "[REDACTED]").replace("PLAIN_SECRET", "[REDACTED]")
+
+            mgr = colab_runtime.ColabRuntimeManager(Path(tmp), redactor=redact)
+            deeply_encoded = "%41"
+            for _ in range(5):
+                deeply_encoded = quote(deeply_encoded, safe="")
+            for uri in (
+                "https://api.example.test/v1?auth=Bearer+eyJhbGciOiJIUzI1NiJ9.secret",
+                "https://api.example.test/v1?key=AbCd+EfGh1234%3D",
+                "wss://runtime.colab.googleusercontent.com/ws?token=ya29%2Esecret123",
+                "wss://comfy.example.com/ws?key=PLAIN%5FSECRET",
+                "socks5h://proxy.example.test?auth=Bearer+eyJhbGciOiJIUzI1NiJ9.secret",
+                f"https://example.com/search?q={deeply_encoded}",
+            ):
+                with self.subTest(uri=uri):
+                    self.assertEqual(mgr._redact_text(uri), "[REDACTED]")
+                    self.assertEqual(mgr._redact_text("--" + uri), "--[REDACTED]")
+            for uri in (
+                "https://example.com/search?q=hello+world",
+                "https://accounts.google.com/o/oauth2/auth?scope=profile+email&state=clean",
+                "wss://comfy.example.com/ws?q=hello+world",
+            ):
+                with self.subTest(uri=uri):
+                    self.assertEqual(mgr._redact_text(uri), uri)
+
     def test_query_sessions_rejects_oversized_utf8_line_with_zero_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             mgr = colab_runtime.ColabRuntimeManager(Path(tmp))
@@ -1235,6 +1263,71 @@ class ColabRuntimeTest(unittest.TestCase):
         wrapper.write_text(f"#!/bin/sh\nexec {sys.executable!r} {str(script_path)!r} \"$@\"\n", encoding="utf-8")
         wrapper.chmod(0o755)
         return wrapper
+
+    def test_cli_auth_rejects_url_from_detached_writer_after_exit(self):
+        import signal
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        pid_path = root / "detached.pid"
+        release_path = root / "parent-exited"
+        auth_url = "https://accounts.google.com/o/oauth2/auth?state=late"
+        writer = (
+            "from pathlib import Path\n"
+            "import time\n"
+            "for _ in range(500):\n"
+            f"    if Path({str(release_path)!r}).exists():\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
+            "else:\n"
+            "    raise SystemExit(2)\n"
+            "time.sleep(0.15)\n"
+            f"print('late writer: {auth_url}', flush=True)\n"
+            "time.sleep(0.5)\n"
+        )
+        script = root / "auth.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "import os, subprocess, sys\n"
+            "options = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'\n"
+            "           else {'start_new_session': True})\n"
+            f"writer = subprocess.Popen([sys.executable, '-c', {writer!r}], **options)\n"
+            f"Path({str(pid_path)!r}).write_text(str(writer.pid), encoding='utf-8')\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        wrapper = self._write_fake_colab_wrapper(root, script)
+        mgr = colab_runtime.ColabRuntimeManager(root, cli_auth_timeout=5.0)
+        self.addCleanup(mgr.close)
+
+        def kill_detached_writer():
+            if pid_path.exists():
+                try:
+                    os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    # Windows reports an invalid parameter for an exited PID.
+                    if os.name != "nt" or exc.winerror != 87:
+                        raise
+
+        self.addCleanup(kill_detached_writer)
+        join = threading.Thread.join
+
+        def release_writer(thread, timeout=None):
+            # The watcher joins its stdout reader only after waiting for the CLI.
+            if threading.current_thread().name == "colab-cli-auth":
+                release_path.touch()
+            return join(thread, timeout)
+
+        env = {**os.environ, "COLAB_BIN": str(wrapper), "COLAB_AUTH": "", "COMFYUI_URL": "", "H3_LANG": "en"}
+        with patch.object(colab_runtime, "probe_comfyui", return_value={"online": False, "nodes": []}), \
+             patch.object(threading.Thread, "join", release_writer):
+            with self.assertRaisesRegex(RuntimeError, "late writer:"):
+                mgr.start_cli_auth(env)
+        self.assertIsNone(mgr._cli_auth.auth_url)
+        self.assertFalse(mgr._cli_auth.url_ready.is_set())
 
     def test_cli_auth_review_regressions_lock_secondary_node_concurrency_deadline_and_scrubbing(self):
         with tempfile.TemporaryDirectory() as tmp:
