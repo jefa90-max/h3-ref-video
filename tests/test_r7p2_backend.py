@@ -132,6 +132,38 @@ class PaidMediaRecoveryTests(unittest.TestCase):
         self.assertFalse(self.clip.exists())
         self.assertTrue(film.Job(self.out).state["segs"]["0"]["terminal_failed"])
 
+    # Value: protects=expired segment recovery preserves bound paid clip on environmental duration probe error and unlinks on corrupt probe error; fails_when=is_corrupt_media_tail_error guard in _generate_segment is removed or inverted, deleting paid clips on transient ffprobe failure; why_new=existing film._generate_segment expiry tests return numeric durations and never exercise the CalledProcessError handler; seam=none; no_claim=real ffprobe process execution (mocked rh.poll and media.duration; unit only)
+    def test_expired_segment_duration_probe_error_preserves_paid_clip_or_unlinks_corrupt(self):
+        self.clip.write_bytes(b"paid clip")
+        self.job.state["segs"]["0"] = {"task": "paid", "media_task": "paid", "phase": "download", "file": None, "cny": 1}
+        self.job.save()
+        env_error = subprocess.CalledProcessError(1, ["ffprobe"], stderr="clip.mp4: Permission denied")
+        with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+             mock.patch.object(media, "duration", side_effect=env_error) as probe, \
+             mock.patch.object(media, "last_frame") as extract, \
+             self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.generate()
+        self.assertIs(raised.exception, env_error)
+        probe.assert_called_once_with(self.clip, require_video=True)
+        extract.assert_not_called()
+        self.assertEqual(self.clip.read_bytes(), b"paid clip")
+        saved = film.Job(self.out).state["segs"]["0"]
+        self.assertEqual(saved["task"], "paid")
+        self.assertFalse(saved.get("terminal_failed"))
+
+        tail = self.clip.with_name("seg1-last.jpg")
+        tail.write_bytes(b"stale tail")
+        corrupt_error = subprocess.CalledProcessError(1, ["ffprobe"], stderr="clip.mp4: Invalid data found")
+        with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+             mock.patch.object(media, "duration", side_effect=corrupt_error), \
+             mock.patch.object(media, "last_frame") as extract, \
+             self.assertRaisesRegex(RuntimeError, "expired"):
+            self.generate()
+        extract.assert_not_called()
+        self.assertFalse(self.clip.exists())
+        self.assertFalse(tail.exists())
+        self.assertTrue(film.Job(self.out).state["segs"]["0"]["terminal_failed"])
+
     def test_regeneration_keeps_valid_staged_clip_after_tail_failure(self):
         stage_dir = self.out / "inputs/segment-edit"
         candidate = stage_dir / "clips/seg1.mp4"
@@ -213,6 +245,51 @@ class PaidMediaRecoveryTests(unittest.TestCase):
                 self.assertEqual(raised.exception.values["path"], str(output))
                 self.assertFalse(output.exists())
                 self.assertEqual(runner.records, {})
+
+    # Value: protects=Jobs.create walks ancestors for missing output_dir on darwin APFS and permits case-variant paths on case-sensitive volumes; fails_when=pathconf OSError on nonexistent output_dir skips ancestor lookup or case-sensitive darwin volumes falsely reject output_dir; why_new=test_create_rejects_case_variant_storage_and_cleans_allocated_directory mocks pathconf returning 0 even on missing leaf paths; seam=none; no_claim=real APFS volume mounting (mocked sys.platform, os.pathconf, Path.resolve, and runner.launch; unit only)
+    def test_create_walks_ancestors_for_missing_output_dir_and_respects_case_sensitive_apfs(self):
+        payload = {"kind": "one", "demo": True, "prompt": "Walk."}
+        orig_resolve = Path.resolve
+        for case_sensitive in (0, 1):
+            with self.subTest(case_sensitive=case_sensitive):
+                root = self.out / f"apfs-cs-{case_sensitive}"
+                runner = jobs.Jobs(root, root / ".workbench")
+                self.addCleanup(runner.close)
+                alias = root / ".WORKBENCH"
+                alias.mkdir(exist_ok=True)
+                output = alias / "job1"
+                probed = []
+
+                def fake_pathconf(path, name):
+                    self.assertEqual(name, 11)
+                    candidate = Path(path)
+                    probed.append(candidate)
+                    if candidate.name == "job1":
+                        raise FileNotFoundError(str(candidate))
+                    return case_sensitive
+
+                def keep_case_resolve(path, *args, **kwargs):
+                    return output if path == output else orig_resolve(path, *args, **kwargs)
+
+                request = {**payload, "output_dir": str(output)}
+                with mock.patch.object(jobs.sys, "platform", "darwin"), \
+                     mock.patch.object(jobs.os.path, "normcase", side_effect=lambda value: value), \
+                     mock.patch.object(jobs.os, "pathconf", side_effect=fake_pathconf, create=True), \
+                     mock.patch.object(type(output), "resolve", keep_case_resolve), \
+                     mock.patch.object(runner, "launch"):
+                    if case_sensitive == 0:
+                        with self.assertRaises(InputError) as raised:
+                            runner.create(request, {}, "en")
+                        self.assertEqual(raised.exception.key, "output_reserved")
+                        self.assertFalse(output.exists())
+                        self.assertEqual(runner.records, {})
+                    else:
+                        snapshot = runner.create(request, {}, "en")
+                        self.assertEqual(snapshot["output_dir"], str(output))
+                        self.assertEqual(len(runner.records), 1)
+                self.assertGreaterEqual(len(probed), 2)
+                self.assertEqual(probed[0].name, "job1")
+                self.assertEqual(probed[1], probed[0].parent)
 
     def one(self, *, check_subtitles=False):
         spec = importlib.util.spec_from_file_location("h3_cli_r7p2", Path(__file__).parents[1] / "h3ref.py")

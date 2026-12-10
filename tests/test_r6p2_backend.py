@@ -591,6 +591,39 @@ class BackendRunSixPassTwo(unittest.TestCase):
                 media.duration(self.clip)
         self.assertIn("Permission denied", raised.exception.stderr)
 
+    # Value: protects=media.duration require_video=True enforces non-attached V:0 video stream and propagates environmental ffprobe errors; fails_when=require_video guard drops V:0 check, accepts audio-only/corrupt containers, or swallows environmental ffprobe failures; why_new=existing media.duration tests only pass require_video=False and all caller tests mock media.duration; seam=none; no_claim=real ffprobe container decoding (mocked media.subprocess.run; unit only)
+    def test_duration_require_video_enforces_video_stream_and_propagates_env_error(self):
+        with mock.patch.object(media.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess(["ffprobe"], 0, stdout=""),
+            subprocess.CompletedProcess(["ffprobe"], 0, stdout="8"),
+        ]) as probe:
+            self.assertEqual(media.duration(self.clip, require_video=True), 0.0)
+        self.assertEqual(probe.call_count, 1)
+        cmd = probe.call_args_list[0].args[0]
+        self.assertEqual(cmd[cmd.index("-select_streams") + 1], "V:0")
+
+        with mock.patch.object(media.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess(["ffprobe"], 0, stdout="0\n"),
+            subprocess.CompletedProcess(["ffprobe"], 0, stdout="8.5\n"),
+        ]) as probe:
+            self.assertEqual(media.duration(self.clip, require_video=True), 8.5)
+        self.assertEqual(probe.call_count, 2)
+        cmd = probe.call_args_list[0].args[0]
+        self.assertEqual(cmd[cmd.index("-select_streams") + 1], "V:0")
+
+        with mock.patch.object(media.subprocess, "run", return_value=subprocess.CompletedProcess(
+            ["ffprobe"], 1, stdout="", stderr="clip.mp4: moov atom not found\n",
+        )) as probe:
+            self.assertEqual(media.duration(self.clip, require_video=True), 0.0)
+        self.assertEqual(probe.call_count, 1)
+
+        with mock.patch.object(media.subprocess, "run", return_value=subprocess.CompletedProcess(
+            ["ffprobe"], 1, stdout="", stderr="clip.mp4: Permission denied",
+        )):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                media.duration(self.clip, require_video=True)
+        self.assertIn("Permission denied", raised.exception.stderr)
+
     def test_media_writes_refuse_symlinked_parent_directories(self):
         target = self.out / "outside"
         target.mkdir()
