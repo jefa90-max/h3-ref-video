@@ -944,7 +944,7 @@ class ColabRuntimeTest(unittest.TestCase):
                 storage,
                 clock=lambda: clock_state["now"],
             )
-            self.assertEqual(mgr.keepalive_idle_grace_sec, 45 * 60.0)
+            self.assertEqual(mgr.keepalive_idle_grace_sec, 45 * 60.0)  # pregate-literal: timeout=45 keepalive_idle_grace_sec default is 45 minutes, unrelated to lock acquire timeout
             env = {
                 "VIDEO_PROVIDER": "comfyui",
                 "COMFYUI_URL": "https://demo.ngrok-free.dev",
