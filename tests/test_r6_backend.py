@@ -121,7 +121,8 @@ class BackendRunSix(unittest.TestCase):
                     out.write_bytes(b"new tail")
 
                 with mock.patch.object(media, "last_frame", side_effect=extract), mock.patch.object(
-                    media, "duration", side_effect=lambda path: 0 if not bad_tail and path.read_bytes() == b"broken" else 8
+                    media, "duration", side_effect=lambda path, *, require_video=False:
+                    0 if require_video and path.read_bytes() == b"broken" else 8
                 ), mock.patch.object(film.rh, "poll",
                     return_value={"state": "done", "url": "offline", "cny": 1}
                 ) as poll, mock.patch.object(

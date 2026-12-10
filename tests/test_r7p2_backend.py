@@ -72,6 +72,148 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def generate(self):
         return film._generate_segment(self.job, self.script, {"idx": 0, "seconds": 8}, [], reference_paths=[])
 
+    def test_last_frame_falls_back_when_audio_outlasts_video(self):
+        self.clip.write_bytes(b"paid clip")
+        tail = self.clip.with_name("seg1-last.jpg")
+        staging_dirs = []
+
+        def extract(*args):
+            target = Path(args[-1])
+            staging_dirs.append(target.parent)
+            self.assertEqual(tail.read_bytes(), b"previous tail")
+            if "-sseof" in args:
+                # Every container-relative seek starts in the audio-only part.
+                if needs_full_range and "yuvj420p" not in args:
+                    raise subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Non full-range YUV is non-standard")
+                target.write_bytes(b"")
+            else:
+                self.assertFalse(target.exists())
+                self.assertNotIn("-frames:v", args)
+                target.write_bytes(b"first video frame")
+                target.write_bytes(b"last video frame")
+
+        for needs_full_range in (False, True):
+            with self.subTest(needs_full_range=needs_full_range):
+                tail.write_bytes(b"previous tail")
+                with mock.patch.object(media, "ff", side_effect=extract):
+                    self.assertEqual(media.last_frame(self.clip, tail), tail)
+                self.assertEqual(tail.read_bytes(), b"last video frame")
+        self.assertTrue(all(path != tail.parent and not path.exists() for path in staging_dirs))
+
+    def test_expired_segment_preserves_valid_clip_when_tail_extraction_fails(self):
+        for phase, retry_download in (("download", False), ("tail", False), ("tail", True)):
+            with self.subTest(phase=phase, retry_download=retry_download):
+                self.clip.write_bytes(b"paid clip")
+                self.job.state["segs"]["0"] = {"task": "paid", "media_task": "paid", "phase": phase,
+                                               "file": str(self.clip) if phase == "tail" else None, "cny": 1}
+                self.job.save()
+                error = RuntimeError(f"last_frame failed to extract a frame from {self.clip}")
+                with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+                     mock.patch.object(media, "duration", return_value=8) as probe, \
+                     mock.patch.object(media, "last_frame", side_effect=error), \
+                     self.assertRaises(RuntimeError) as raised:
+                    film._generate_segment(self.job, self.script, {"idx": 0}, [], retry_download=retry_download)
+                self.assertTrue(self.clip.is_file(), "the only paid clip was deleted")
+                self.assertIs(raised.exception, error)
+                probe.assert_called_once_with(self.clip, require_video=True)
+                saved = film.Job(self.out).state["segs"]["0"]
+                self.assertEqual((saved["phase"], saved["file"], saved["media_task"]), ("tail", str(self.clip), "paid"))
+                self.assertFalse(saved.get("terminal_failed"))
+
+    def test_expired_segment_rejects_audio_only_local_media(self):
+        self.clip.write_bytes(b"audio only")
+        self.job.put("segs", "0", task="paid", media_task="paid", phase="download", file=None)
+        with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+             mock.patch.object(media, "duration", side_effect=lambda _, *, require_video=False: 0 if require_video else 8), \
+             mock.patch.object(media, "last_frame") as extract:
+            with self.assertRaisesRegex(RuntimeError, "expired"):
+                self.generate()
+        extract.assert_not_called()
+        self.assertFalse(self.clip.exists())
+        self.assertTrue(film.Job(self.out).state["segs"]["0"]["terminal_failed"])
+
+    def test_regeneration_keeps_valid_staged_clip_after_tail_failure(self):
+        stage_dir = self.out / "inputs/segment-edit"
+        candidate = stage_dir / "clips/seg1.mp4"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b"paid candidate")
+        film.Job(stage_dir).put("segs", "0", task="paid", media_task="paid", phase="tail", file=str(candidate), cny=1)
+        jobs.write_json(self.out / "inputs/segment-edit.json", {"revision": "edit", "number": 1, "previous": {}})
+        request = {**self.request, "operation": "segment", "segment": 1, "segment_revision": "edit", "frames": "none"}
+        error = RuntimeError(f"last_frame failed to extract a frame from {candidate}")
+        with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+             mock.patch.object(media, "duration", return_value=8), \
+             mock.patch.object(media, "last_frame", side_effect=error), \
+             self.assertRaises(RuntimeError) as raised:
+            segments.regenerate(request)
+        self.assertTrue(candidate.is_file(), "the only staged paid clip was deleted")
+        self.assertIs(raised.exception, error)
+        saved = film.Job(stage_dir).state["segs"]["0"]
+        self.assertEqual((saved["phase"], saved["media_task"]), ("tail", "paid"))
+        self.assertFalse(saved.get("terminal_failed"))
+        self.assertFalse(self.clip.exists())
+
+    def test_unreadable_frame_does_not_stop_later_shots(self):
+        self.script["shots"] = [{"start": 0, "end": 4, "action": "Walk."},
+                                {"start": 4, "end": 8, "action": "Stop."}]
+        planned = film.plan(self.script["shots"])
+        pictures = {0: film.refs(self.script, planned[0], "shot")}
+        (self.out / "frames/s1-1.png").mkdir()
+        healthy = self.out / "frames/s1-2.png"
+        for drain_only in (True, False):
+            with self.subTest(drain_only=drain_only):
+                healthy.unlink(missing_ok=True)
+                self.job.state["frames"] = ({"s1-1": {"task": "blocked"}, "s1-2": {"task": "paid"}}
+                                            if drain_only else {})
+                self.job.save()
+
+                def draw(_, __, ___, target, *, task, record, **kwargs):
+                    self.assertEqual(target, healthy)
+                    self.assertEqual(task, "paid" if drain_only else None)
+                    if not task:
+                        record(task="new")
+                    target.write_bytes(b"healthy frame")
+                    return 1
+
+                with mock.patch.object(frames, "draw", side_effect=draw):
+                    try:
+                        failures = film.stage_frames(self.job, self.script, planned, pictures, resume_tasks=True,
+                                                     optimize_storyboard=False, drain_only=drain_only)
+                    except OSError as exc:
+                        self.fail(f"A per-shot file probe stopped the remaining shots: {exc}")
+                self.assertEqual(failures, ["s1-1"])
+                self.assertEqual(healthy.read_bytes(), b"healthy frame")
+                saved = film.Job(self.out).state["frames"]
+                self.assertTrue(saved["s1-1"].get("error"))
+                self.assertEqual(saved["s1-1"].get("task"), "blocked" if drain_only else None)
+                self.assertEqual(saved["s1-2"]["billed_task"], "paid" if drain_only else "new")
+
+    def test_create_rejects_case_variant_storage_and_cleans_allocated_directory(self):
+        payload = {"kind": "one", "demo": True, "prompt": "Walk."}
+        for allocated in (False, True):
+            with self.subTest(allocated=allocated):
+                root = self.out / ("auto" if allocated else "direct")
+                runner = jobs.Jobs(root, root / ".workbench")
+                self.addCleanup(runner.close)
+                alias = root / ".WORKBENCH"
+                alias.mkdir(exist_ok=True)
+                output = alias / "job1"
+                request = {**payload, **({"output_root": str(alias)} if allocated else {"output_dir": str(output)})}
+                if allocated:
+                    output.mkdir()
+                # Emulate case-insensitive APFS without depending on the host filesystem.
+                with mock.patch.object(jobs.sys, "platform", "darwin"), \
+                     mock.patch.object(jobs.os, "pathconf", return_value=0, create=True), \
+                     mock.patch.object(type(output), "resolve", return_value=output), \
+                     mock.patch.object(jobs, "create_output_directory", return_value=output), \
+                     mock.patch.object(runner, "launch"), \
+                     self.assertRaises(InputError) as raised:
+                    runner.create(request, {}, "en")
+                self.assertEqual(raised.exception.key, "output_reserved")
+                self.assertEqual(raised.exception.values["path"], str(output))
+                self.assertFalse(output.exists())
+                self.assertEqual(runner.records, {})
+
     def one(self, *, check_subtitles=False):
         spec = importlib.util.spec_from_file_location("h3_cli_r7p2", Path(__file__).parents[1] / "h3ref.py")
         cli = importlib.util.module_from_spec(spec)

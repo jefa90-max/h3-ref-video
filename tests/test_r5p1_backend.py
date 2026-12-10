@@ -115,14 +115,17 @@ class BackendPassOne(unittest.TestCase):
     def test_r5p1_bound_download_still_requires_decodable_video(self):
         job = film.Job(self.out)
         job.put("segs", "0", task="paid", media_task="paid", provider="runninghub")
-        (self.out / "clips" / "seg1.mp4").write_bytes(b"truncated")
+        clip = self.out / "clips" / "seg1.mp4"
+        clip.write_bytes(b"probe-readable video")
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}), mock.patch.object(
             media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
         ) as extract, mock.patch.object(media, "duration", return_value=8):
-            with self.assertRaisesRegex(RuntimeError, "expired"):
+            with self.assertRaises(subprocess.CalledProcessError):
                 film._generate_segment(job, {}, {"idx": 0}, [])
         extract.assert_called_once()
-        self.assertTrue(job.state["segs"]["0"]["terminal_failed"])
+        self.assertEqual(clip.read_bytes(), b"probe-readable video")
+        self.assertEqual(job.state["segs"]["0"]["phase"], "tail")
+        self.assertFalse(film.segment_download_complete(self.out, 0, job.state["segs"]["0"]))
 
     def test_r5p1_worker_accepts_bom_state(self):
         (self.out / "state.json").write_bytes(b'\xef\xbb\xbf{"frames": {}, "segs": {}}')
@@ -427,7 +430,7 @@ class BackendPassOne(unittest.TestCase):
         job.put("segs", "0", task="paid", phase="tail", file=str(clip), provider="runninghub", **billing)
         with mock.patch.object(film.rh, "poll", return_value={"state": "failed", "error": "expired"}) as poll, mock.patch.object(
             media, "last_frame", side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Invalid data found")
-        ) as extract:
+        ) as extract, mock.patch.object(media, "duration", return_value=0):
             with self.assertRaisesRegex(RuntimeError, "expired"):
                 film._generate_segment(job, {}, {"idx": 0}, [])
             with self.assertRaisesRegex(RuntimeError, "expired"):
@@ -437,6 +440,7 @@ class BackendPassOne(unittest.TestCase):
         persisted = film.Job(self.out).state["segs"]["0"]
         self.assertTrue(persisted["terminal_failed"])
         self.assertEqual({name: persisted[name] for name in billing}, billing)
+        self.assertFalse(clip.exists())
 
     def test_r5p2_comfy_drain_repolls_corrupt_clip_and_extracts_valid_clip_offline(self):
         url = "http://localhost:8188"
