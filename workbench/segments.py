@@ -34,6 +34,15 @@ def _finite_metric(value):
     return frames.finite_nonnegative_number(value)
 
 
+def _probe_video_duration(path: Path) -> float:
+    try:
+        return media.duration(path, require_video=True)
+    except subprocess.CalledProcessError as exc:
+        if not film.is_corrupt_media_tail_error(exc):
+            raise
+        return 0.0
+
+
 def _is_drain_only(request) -> bool:
     return bool(request.get("drain_only") or os.environ.get("H3_DRAIN_ONLY") == "1")
 
@@ -1791,7 +1800,8 @@ def _regenerate(request):
         if not control.require_nonempty_regular_file(out, f'clips/{target.name}'):
             raise InputError("segment_media", path=str(target))
         if not control.require_nonempty_regular_file(out, f'clips/{tail.name}'):
-            if media.duration(target) <= 0:
+            duration = media.duration(target) if request.get("demo") else _probe_video_duration(target)
+            if duration <= 0:
                 raise InputError("segment_media", path=str(target))
             media.last_frame(target, tail)
         _retire_publication_backups(request, out, index, target)
@@ -1819,7 +1829,7 @@ def _regenerate(request):
     duration = None
     publishing_ready = pending.get("publishing") and staged_clip_ready(pending, staged_rec, out_dir=out)
     if publishing_ready and not request.get("demo"):
-        duration = media.duration(candidate)
+        duration = _probe_video_duration(candidate)
         publishing_ready = duration > 0
     if not publishing_ready:
         already_generated = pending.get("generated")
@@ -1839,7 +1849,7 @@ def _regenerate(request):
                 already_generated = False
             if not retry_download and not request.get("demo"):
                 if duration is None:
-                    duration = media.duration(candidate, require_video=True)
+                    duration = _probe_video_duration(candidate)
                 retry_download = duration <= 0
                 if retry_download and not can_repoll:
                     raise InputError("segment_media", path=str(candidate))
@@ -1892,7 +1902,7 @@ def _regenerate(request):
                     or not has_local_clip(staged.dir, f"clips/{candidate_tail.name}")):
                 raise InputError("segment_media", path=str(candidate))
             if duration is None:
-                duration = media.duration(candidate)
+                duration = media.duration(candidate) if request.get("demo") else _probe_video_duration(candidate)
             if duration <= 0:
                 raise InputError("segment_media", path=str(candidate))
             fd, _ = control.open_safe_regular_file(staged.dir, candidate.relative_to(staged.dir))
@@ -2117,7 +2127,7 @@ def assemble(request):
             raise control.JobPaused(control_path=control.control_file(out))
         control.check_pause(out)
         media.join(clip_paths(request), candidate, cleanup_stale=True, stale_prefix=".assembled-")
-        if media.duration(candidate) <= 0:
+        if _probe_video_duration(candidate) <= 0:
             raise InputError("segment_media", path=str(candidate))
         pending["generated"] = True
         write_json(pending_path, pending)

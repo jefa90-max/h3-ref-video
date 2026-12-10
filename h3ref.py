@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -32,6 +33,15 @@ if __name__ == "__main__" and sys.argv[1:2] == ["preflight"]:
 from h3ref import preflight  # noqa: E402
 from h3ref import check, comfy, config, control, film, frames, http, media, rewrite, rh  # noqa: E402
 from h3ref.i18n import message  # noqa: E402
+
+
+def _probe_video_duration(path: Path) -> float:
+    try:
+        return media.duration(path, require_video=True)
+    except subprocess.CalledProcessError as exc:
+        if not film.is_corrupt_media_tail_error(exc):
+            raise
+        return 0.0
 
 
 def cmd_one(a):
@@ -95,7 +105,7 @@ def _cmd_one_locked(a, out: Path):
             and not st.get("submission_unknown") and not film.has_prior_billing(st)
             and control.require_nonempty_regular_file(out, clip.name)):
         # The download phase and its settled billing were saved before publication.
-        dur = media.duration(clip, require_video=True)
+        dur = _probe_video_duration(clip)
         if dur > 0:
             finish_video(dur)
             return
@@ -308,7 +318,7 @@ def _cmd_one_locked(a, out: Path):
             readable_clip = has_live_clip
         except OSError:
             has_live_clip, readable_clip = True, False
-        dur = media.duration(clip, require_video=True) if task_media and readable_clip and not moderated else 0
+        dur = _probe_video_duration(clip) if task_media and readable_clip and not moderated else 0
         if dur <= 0:
             if task_media and readable_clip:
                 control.safe_unlink_child(out, clip.name)
@@ -346,7 +356,7 @@ def _cmd_one_locked(a, out: Path):
 
         film._publish_video_download(res["url"], clip, key="clip", provider=provider_name,
                                      bind=None if already_bound else bind_download)
-        dur = media.duration(clip, require_video=True)
+        dur = _probe_video_duration(clip)
     if dur <= 0:
         control.safe_unlink_child(out, clip.name)
         st["file"] = None
