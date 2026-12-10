@@ -135,6 +135,7 @@
   "downgrade_incomplete_billing": "{location} has incomplete billing; older releases cannot account for the completed output",
   "downgrade_request_mismatch": "inputs/request.json does not match job metadata",
   "downgrade_changed_lock": "worker.lock changed after acquisition",
+  "downgrade_lock_capacity": "Not enough open file descriptors to hold historical worker locks throughout the conversion",
   "downgrade_changed_inputs": "inputs directory changed after preflight in {path}",
   "downgrade_revalidation_failed": "cannot revalidate candidate ({detail})",
   "downgrade_rollback_incomplete": "rollback incomplete for job(s): {jobs}",

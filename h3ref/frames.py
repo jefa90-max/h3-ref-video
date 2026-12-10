@@ -65,6 +65,8 @@ def _extract_composition_json_text(raw_reply: str) -> str:
 NON_RETRYABLE_STATUSES = {400, 401, 402, 403, 404, 405, 413, 422, 429}
 FATAL_COMPOSITION_STATUSES = {401, 402, 403, 404, 429}
 MAX_POLL_ATTEMPTS = 600
+MAX_IMAGE_DIMENSION = 16384
+MAX_IMAGE_PIXELS = 33_554_432
 
 
 class ContentPolicyError(SubmissionRejected):
@@ -421,10 +423,15 @@ def is_valid_image(path: Path) -> bool:
         fd, _ = control.open_safe_regular_file(path.parent, path.name)
         with os.fdopen(fd, "rb") as source:
             with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
+                if (not 0 < image.width <= MAX_IMAGE_DIMENSION
+                        or not 0 < image.height <= MAX_IMAGE_DIMENSION
+                        or image.width * image.height > MAX_IMAGE_PIXELS):
+                    return False
+                verified_size = image.size
                 image.verify()
             source.seek(0)
             with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
-                if image.width <= 0 or image.height <= 0:
+                if image.size != verified_size:
                     return False
                 image.load()
     except (OSError, SyntaxError, ValueError, EOFError, struct.error, zlib.error, Image.DecompressionBombError):

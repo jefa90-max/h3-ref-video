@@ -2280,9 +2280,6 @@ def _mark_submit_backup_committed(backup: Path) -> None:
 def _publish_video_download(url, clip, *, key, provider, tail=None, bind=None):
     """Publish the download only after any unbound media is backed up and the task is saved."""
     download = comfy.download if provider == "comfyui" else http.download
-    if bind is None:
-        download(url, clip)
-        return
     if tail is not None:
         control.safe_mkdir_child(clip.parent.parent, clip.parent.name)
     if control._has_symlink_ancestor(clip.parent) or control.is_reparse_or_symlink(clip.parent):
@@ -2290,14 +2287,15 @@ def _publish_video_download(url, clip, *, key, provider, tail=None, bind=None):
     with tempfile.TemporaryDirectory(prefix=".video-", dir=clip.parent) as staging:
         candidate = Path(staging) / clip.name
         download(url, candidate)
-        names = [path.name for path in (clip, tail) if path is not None
-                 and control.safe_child_exists(clip.parent, path.name)]
-        # The remote task is already accepted. Do not restore old media over
-        # its output path, even if binding or publication is interrupted.
-        with _protect_submit_media(clip.parent, key, names, submission_unknown=lambda: True) as backup:
-            if backup is not None:
-                _mark_submit_backup_committed(backup)
-        bind()
+        if bind is not None:
+            names = [path.name for path in (clip, tail) if path is not None
+                     and control.safe_child_exists(clip.parent, path.name)]
+            # The remote task is already accepted. Do not restore old media over
+            # its output path, even if binding or publication is interrupted.
+            with _protect_submit_media(clip.parent, key, names, submission_unknown=lambda: True) as backup:
+                if backup is not None:
+                    _mark_submit_backup_committed(backup)
+            bind()
         control.publish_staged_regular_file(candidate, clip)
 
 

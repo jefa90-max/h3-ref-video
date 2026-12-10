@@ -15,6 +15,7 @@
   "subtitle_check_start": "Checking subtitles for clip {number}/{total}…",
   "subtitle_check_done": "Subtitle check finished for clip {number}.",
   "subtitle_check_failed": "Subtitle check could not finish for clip {number}; continuing: {error}",
+  "one_burned_subtitles": "Burned-in subtitles or text detected: {text}. Try another --seed or remove that line of dialogue.",
   "frame_moderation_failed": "Frame content review failed. Automatic retries are blocked. Edit the prompt and manually regenerate this frame. Original error: {reason}",
   "frames_partial": "All other frames have been processed. {count} failed frames are saved for manual repair. Complete the storyboard before generating video.",
   "frame_output_missing": "Frame output is missing: {path}",

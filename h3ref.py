@@ -59,14 +59,48 @@ def _cmd_one_locked(a, out: Path):
         control.atomic_write_text_safe(state_file, payload)
         if durable:
             control.fsync_directory(out)
+
     clip = out / "clip.mp4"
+    drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
+    t0 = time.time()
+
+    def check_clip_subtitles():
+        if (not drain_only and config.SUBTITLE_CHECKS_ENABLED and not st.get("subtitles")
+                and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check)):
+            st["subtitles"] = check.subtitles(clip, should_pause=pause_check)
+            save()
+            if (st.get("subtitles") or {}).get("burned_text"):
+                print(message("one_burned_subtitles", text=st["subtitles"].get("text")))
+
+    def finish_video(dur):
+        st.pop("phase", None)
+        st.pop("media_task", None)
+        st.update(file=str(clip), wall_s=round(time.time() - t0), submission_unknown=False)
+        save(durable=True)
+        film._retire_submit_backups(clip, key="clip", duration=dur)
+        check_clip_subtitles()
+        cost_label = f"¥{st['cny']:.3f}" if st["billing_complete"] is True and st.get("cny") is not None else "—"
+        print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {st.get('run_s')} 秒")
+
     if st.get("terminal_failed"):
         raise RuntimeError(message("one_terminal_failed", path=state_file))
-    if film.video_download_recorded(st) and control.require_nonempty_regular_file(out, "clip.mp4"):
+    if (prior_phase != "download" and film.video_download_recorded(st)
+            and control.require_nonempty_regular_file(out, clip.name)):
         film._retire_submit_backups(clip, key="clip")
+        check_clip_subtitles()
         return
     resumed_task = bool(st.get("task"))
-    drain_only = os.environ.get("H3_DRAIN_ONLY") == "1"
+    bound_clip = resumed_task and (st.get("media_task") == st["task"] or st.get("file") == str(clip))
+    if (prior_phase == "download" and bound_clip and isinstance(st.get("billing_complete"), bool)
+            and not st.get("submission_unknown") and not film.has_prior_billing(st)
+            and control.require_nonempty_regular_file(out, clip.name)):
+        # The download phase and its settled billing were saved before publication.
+        dur = media.duration(clip, require_video=True)
+        if dur > 0:
+            finish_video(dur)
+            return
+        control.safe_unlink_child(out, clip.name)
+        control.fsync_directory(out)
     if drain_only and not st.get("task"):
         raise control.JobPaused(control_path=control.control_file(out))
     if not st.get("task"):
@@ -76,7 +110,6 @@ def _cmd_one_locked(a, out: Path):
         for p in images:
             if not p.is_file():
                 raise SystemExit(f"找不到参考图：{p}")
-    t0 = time.time()
     if not st.get("h3") and not st.get("task"):
         control.check_pause(out, should_pause=pause_check)
         text = Path(a.prompt).read_text(encoding="utf-8")
@@ -227,7 +260,6 @@ def _cmd_one_locked(a, out: Path):
     last_progress_log = 0.0
     last_progress_save = 0.0
     saw_running = False
-    bound_clip = resumed_task and (st.get("media_task") == st["task"] or st.get("file") == str(clip))
     if not st.get("phase") and not (bound_clip and control.require_nonempty_regular_file(out, clip.name)):
         st["phase"] = "poll"
         save()
@@ -322,18 +354,8 @@ def _cmd_one_locked(a, out: Path):
         raise RuntimeError(f"下载的成片无效（时长 {dur:.1f}s）：{clip}")
     billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
     film.clear_prior_billing(st)
-    st.pop("phase", None)
-    st.pop("media_task", None)
-    st.update(file=str(clip), wall_s=round(time.time() - t0), submission_unknown=False, **billing)
-    save(durable=True)
-    film._retire_submit_backups(clip, key="clip", duration=dur)
-    if not drain_only and config.SUBTITLE_CHECKS_ENABLED and (any(ord(ch) > 0x2E80 for ch in (st.get("h3") or "")) or a.check):
-        st["subtitles"] = check.subtitles(clip, should_pause=pause_check)
-        save()
-    cost_label = f"¥{st['cny']:.3f}" if st["billing_complete"] is True and st["cny"] is not None else "—"
-    print(f"成片 {clip}，{dur:.1f} 秒，{cost_label}，GPU {st.get('run_s')} 秒")
-    if (st.get("subtitles") or {}).get("burned_text"):
-        print("注意：画面里烧了字幕/文字：", st["subtitles"].get("text"), "—— 换个种子（--seed）重跑，或者删掉那句台词")
+    st.update(billing)
+    finish_video(dur)
 
 
 def main():

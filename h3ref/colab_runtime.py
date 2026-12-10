@@ -40,6 +40,7 @@ CLI_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_START_WAIT_SEC = 45.0
 CLI_AUTH_SUBMIT_TIMEOUT_SEC = 60.0
 SESSION_CACHE_TTL_SEC = 5.0
+MAX_STUCK_SESSIONS_READERS = 2
 CRASH_GRACE_SEC = 1.5
 DEFAULT_REQUEST_TIMEOUT_SEC = "90"
 PROVISION_MAX_RETRIES = 5
@@ -1429,13 +1430,23 @@ class ColabRuntimeManager:
         cancel_slot: str | None = None,
     ) -> dict:
         unavailable = {"named": [], "orphans": [], "ok": False, "auth_required": False}
-        if not self._sessions_query_lock.acquire(blocking=force):
+        cancel_event = self._slot(normalize_slot(cancel_slot)).cancel_event if cancel_slot is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            return unavailable
+        if force and cancel_event is not None:
+            while not self._sessions_query_lock.acquire(timeout=0.05):
+                if cancel_event.is_set():
+                    return unavailable
+        elif not self._sessions_query_lock.acquire(blocking=force):
             return unavailable
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                return unavailable
             now = time.monotonic()
             with self._lock:
                 self._stuck_sessions_readers = [reader for reader in self._stuck_sessions_readers if reader.is_alive()]
-                if self._stuck_sessions_readers:
+                stuck_readers = len(self._stuck_sessions_readers)
+                if stuck_readers >= MAX_STUCK_SESSIONS_READERS or (stuck_readers and not force):
                     return unavailable
                 if not force:
                     if self._sessions_cache and now - self._sessions_cache[0] < SESSION_CACHE_TTL_SEC:

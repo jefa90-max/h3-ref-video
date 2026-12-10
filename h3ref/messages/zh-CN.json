@@ -15,6 +15,7 @@
   "subtitle_check_start": "正在检查字幕：第 {number}/{total} 段…",
   "subtitle_check_done": "第 {number} 段字幕检查完成。",
   "subtitle_check_failed": "第 {number} 段字幕检查未完成，继续处理：{error}",
+  "one_burned_subtitles": "注意：画面里烧了字幕/文字：{text} —— 换个种子（--seed）重跑，或者删掉那句台词",
   "frame_moderation_failed": "分镜图内容审核未通过，已记为失败且不会自动重试。请手工修改提示词后，从该分镜卡片重新生成。原始错误：{reason}",
   "frames_partial": "其余分镜已处理，{count} 张生成失败并已保留。请从分镜卡片手动处理；分镜完整后再生成视频。",
   "frame_output_missing": "分镜图输出文件缺失：{path}",

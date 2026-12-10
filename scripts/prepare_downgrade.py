@@ -606,16 +606,17 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
     return fingerprint, restore_req
 
 
-def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool):
+def _acquire_downgrade_lock(out_dir: Path, *, restore_request: bool, create: bool = True):
     try:
         if os.name == "nt":
             inputs = out_dir / "inputs"
             if _probe_output_dir_state(inputs) != "dir":
                 raise FileNotFoundError(_downgrade_message("downgrade_changed_inputs", path=inputs))
-            return control.acquire_windows_worker_lock(out_dir, create=True)
-        handle = _acquire_posix_worker_lock(out_dir)
+            return control.acquire_windows_worker_lock(out_dir, create=create)
+        handle = (_acquire_posix_worker_lock(out_dir) if create
+                  else _acquire_posix_worker_lock(out_dir, create=False))
     except OSError as exc:
-        if restore_request or exc.errno not in (errno.EACCES, errno.EROFS):
+        if not create or restore_request or exc.errno not in (errno.EACCES, errno.EROFS):
             raise
         # A record-only conversion can proceed when there is no lock to hold
         # and permissions prevent workers from creating one in inputs/.
@@ -771,6 +772,7 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             return 0, [], [f"{jobs_dir}: cannot list jobs metadata directory ({type(exc).__name__}: {exc})"]
 
         candidates: list[tuple[Path, dict, Path | None, bytes | None, tuple[Path, dict, str | None] | None]] = []
+        historical = []
         blockers: list[str] = []
         lock_label = "Windows" if os.name == "nt" else "POSIX"
 
@@ -884,23 +886,27 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
 
             if status in ("paused", "stopped") or restore_req is not None:
                 candidates.append((path, record, out_dir if out_state == "dir" else None, fingerprint, restore_req))
+            elif not dry_run and not record.get("demo") and out_state == "dir":
+                historical.append((path, record, out_dir, fingerprint, None))
 
         if blockers:
             return 0, [], blockers
 
-        # Historical records are scanned one at a time. Only conversion candidates
-        # require locks held across the transaction.
         use_worker_lock = not dry_run and worker_locked is _DEFAULT_WORKER_LOCKED
         sequential_locks = False
         expected_inputs = {}
-        if not dry_run and candidates:
-            if not _probe_dir_writable_safe(jobs_dir):
+        unlocked_historical = []
+        if not dry_run and (candidates or historical):
+            if candidates and not _probe_dir_writable_safe(jobs_dir):
                 blockers.append(f"jobs directory is not writable or unsafe: {jobs_dir}")
                 return 0, [], blockers
-            lock_targets: dict[tuple[int, int], tuple[str, Path, bool]] = {}
+            lock_targets: dict[str | tuple[int, int], tuple[str, Path, bool, bool]] = {}
+            candidate_paths = {candidate[0] for candidate in candidates}
+            has_historical_locks = False
             checked_write_dirs: set[str] = set()
-            for path, record, out_dir, _, restore_req in candidates:
+            for path, record, out_dir, _, restore_req in [*candidates, *historical]:
                 jid = str(record.get("id") or path.stem)
+                create_lock = path in candidate_paths
                 if out_dir is None:
                     if restore_req is not None:
                         blockers.append(f"job {jid}: output_dir is missing or unsafe for request.json restoration")
@@ -912,13 +918,25 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 if inputs_state != "dir":
                     if restore_req is not None:
                         blockers.append(f"job {jid}: inputs directory is missing or unsafe in {out_dir}")
-                    continue
                 dir_key = os.path.normcase(os.fspath(control._normalize_platform_root_alias(out_dir)))
+                lock_key = dir_key if identity is None or identity[1] == 0 else identity
                 if use_worker_lock:
-                    previous = lock_targets.get(identity)
-                    if previous is None or (restore_req is not None and not previous[2]):
-                        lock_targets[identity] = (jid, Path(dir_key), restore_req is not None)
-                if restore_req is not None and dir_key not in checked_write_dirs:
+                    if not create_lock:
+                        try:
+                            has_lock = control.safe_child_exists(out_dir / "inputs", "worker.lock")
+                        except OSError as exc:
+                            blockers.append(f"job {jid}: {_downgrade_message('downgrade_changed_lock')}: {exc}")
+                            continue
+                        if not has_lock:
+                            if lock_key not in lock_targets:
+                                unlocked_historical.append((jid, out_dir))
+                            continue
+                        has_historical_locks = True
+                    if inputs_state == "dir":
+                        previous = lock_targets.get(lock_key)
+                        if previous is None or (restore_req is not None and not previous[2]):
+                            lock_targets[lock_key] = (jid, Path(dir_key), restore_req is not None, create_lock)
+                if inputs_state == "dir" and restore_req is not None and dir_key not in checked_write_dirs:
                     checked_write_dirs.add(dir_key)
                     if not _probe_dir_writable_safe(out_dir / "inputs"):
                         blockers.append(f"job {jid}: inputs directory is not writable in {out_dir}")
@@ -929,14 +947,19 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if ordered_locks and os.name != "nt":
                 _raise_worker_lock_fd_limit(len(ordered_locks))
             candidate_locks = locks.enter_context(ExitStack())
-            for jid, out_dir, restore_request in ordered_locks:
+            for jid, out_dir, restore_request, create_lock in ordered_locks:
                 try:
-                    handle = _acquire_downgrade_lock(out_dir, restore_request=restore_request)
+                    if create_lock:
+                        handle = _acquire_downgrade_lock(out_dir, restore_request=restore_request)
+                    else:
+                        handle = _acquire_downgrade_lock(out_dir, restore_request=False, create=False)
                 except BlockingIOError:
                     return 0, [], [f"job {jid}: {lock_label} worker.lock is still held in {out_dir}"]
                 except OSError as exc:
                     if exc.errno not in (errno.EMFILE, errno.ENFILE):
                         return 0, [], [f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}"]
+                    if has_historical_locks:
+                        return 0, [], [f"job {jid}: {_downgrade_message('downgrade_lock_capacity')}"]
                     candidate_locks.close()
                     sequential_locks = True
                     break
@@ -946,20 +969,31 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
             if sequential_locks:
                 # A hard descriptor limit can prevent holding the full batch.
                 # Verify all locks before any writes, then recheck each under its own lock.
-                for jid, out_dir, _ in ordered_locks:
+                for jid, out_dir, _, _ in ordered_locks:
                     lock_state = _probe_downgrade_worker_lock(out_dir)
                     if lock_state == "held":
                         return 0, [], [f"job {jid}: {lock_label} worker.lock is still held in {out_dir}"]
                     if lock_state == "unreadable":
                         return 0, [], [f"job {jid}: {lock_label} worker.lock is unreadable or unsafe in {out_dir}"]
 
-            for candidate in candidates:
+            for candidate in [*candidates, *historical]:
                 path, record, *_ = candidate
                 jid = str(record.get("id") or path.stem)
                 try:
                     _revalidate_candidate(candidate, expected_inputs.get(path))
                 except (OSError, ValueError) as exc:
                     return 0, [], [f"job {jid}: {exc}"]
+
+        def historical_lock_changes():
+            # Leave old job layouts untouched. A new lock file means a CLI may
+            # have started since preflight, even if it has already released the lock.
+            for jid, out_dir in unlocked_historical:
+                try:
+                    if control.safe_child_exists(out_dir / "inputs", "worker.lock"):
+                        return [f"job {jid}: {_downgrade_message('downgrade_changed_lock')}"]
+                except OSError as exc:
+                    return [f"job {jid}: {_downgrade_message('downgrade_changed_lock')}: {exc}"]
+            return []
 
         def rollback(written_jobs):
             unrolled = _rollback_written(written_jobs, reacquire_locks=sequential_locks)
@@ -969,6 +1003,10 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
 
         converted_ids: list[str] = []
         written_jobs = []
+        if not dry_run:
+            blockers = historical_lock_changes()
+            if blockers:
+                return 0, [], blockers
 
         for candidate in candidates:
             path, record, out_dir, _, restore_req = candidate
@@ -1028,6 +1066,13 @@ def prepare_downgrade(storage: Path, *, dry_run: bool = False) -> tuple[int, lis
                 if job_backups:
                     written_jobs.append((jid, job_backups))
             converted_ids.append(jid)
+        if written_jobs:
+            blockers = historical_lock_changes()
+            if blockers:
+                unrolled = rollback(written_jobs)
+                if unrolled:
+                    blockers.append(_downgrade_message("downgrade_rollback_incomplete", jobs=", ".join(unrolled)))
+                return len(unrolled), unrolled, blockers
         return len(converted_ids), converted_ids, []
 
 
