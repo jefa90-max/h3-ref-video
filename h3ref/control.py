@@ -7,6 +7,7 @@ leftover control.json files so CLI usage is never trapped at exit 75.
 from contextlib import contextmanager
 import contextvars
 import errno
+from heapq import merge
 import json
 import os
 import re
@@ -422,7 +423,7 @@ def safe_read_text_bounded(
 ) -> str:
     """Safely read a regular UTF-8 text file without following symlinks/junctions or blocking on FIFOs."""
     target = path if isinstance(path, Path) else Path(path)
-    redactions = tuple(sorted(filter(None, redactions), key=len, reverse=True))
+    redactions = tuple(filter(None, redactions))
     fd = -1
     try:
         fd, _ = open_safe_regular_file(target.parent, target.name)
@@ -434,14 +435,22 @@ def safe_read_text_bounded(
             raw_bytes = handle.read(max_bytes + overlap)
         if not redactions:
             return raw_bytes.decode("utf-8", errors="replace")
+
+        def occurrences(secret):
+            start = raw_bytes.find(secret)
+            while start >= 0:
+                yield start, start + len(secret)
+                start = raw_bytes.find(secret, start + 1)
+
         pieces = bytearray()
         cursor = 0
-        for match in re.finditer(b"|".join(map(re.escape, redactions)), raw_bytes):
-            if match.start() >= max_bytes:
-                break
-            pieces.extend(raw_bytes[cursor:match.start()])
-            pieces.extend(b"[REDACTED]")
-            cursor = match.end()
+        for start, end in merge(*(occurrences(secret) for secret in redactions)):
+            if start > cursor or not pieces:
+                if start >= max_bytes:
+                    break
+                pieces.extend(raw_bytes[cursor:start])
+                pieces.extend(b"[REDACTED]")
+            cursor = max(cursor, end)
         pieces.extend(raw_bytes[cursor:max_bytes])
         bounded = pieces[:max_bytes].decode("utf-8", errors="replace")
         return bounded.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")

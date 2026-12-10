@@ -1593,12 +1593,12 @@ def _generate_segment(
             if "live_progress" in cur_seg:
                 cur_seg.pop("live_progress", None)
                 job.save()
+        bound_clip = resumed_task and not saw_running and (
+            prior_phase == "tail" or (prior_phase in (None, "download") and rec.get("media_task") == rec["task"])
+        )
         if st["state"] == "failed":
             err = st.get("error")
             moderated = st.get("moderation_failed") or frames.is_moderation_error(err)
-            bound_clip = resumed_task and not saw_running and (
-                prior_phase == "tail" or (prior_phase in (None, "download") and rec.get("media_task") == rec["task"])
-            )
             try:
                 has_live_clip = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
                 readable_clip = has_live_clip
@@ -1658,9 +1658,10 @@ def _generate_segment(
             if err:
                 job.log("failed", f"seg{i + 1}", str(err))
             raise RuntimeError(_terminal_failed_message(i + 1, job.file, err))
-        preserve_tail = prior_phase == "tail" or (video_download_recorded(rec)
+        preserve_tail = bound_clip and (prior_phase == "tail" or (video_download_recorded(rec)
             and (rec.get("file") or control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)))
-            and not control.has_nonempty_regular_file(job.dir, tail.relative_to(job.dir)))
+            and not control.has_nonempty_regular_file(job.dir, tail.relative_to(job.dir))))
+        needs_binding = resumed_task and not bound_clip
         incoming = {"cny": st.get("cny"), "coins": st.get("coins"), "run_s": st.get("run_seconds"),
                     "billing_complete": st.get("billing_complete", True) is True
                     and frames.finite_nonnegative_number(st.get("cny")) is not None}
@@ -1668,15 +1669,19 @@ def _generate_segment(
             cur = job.state["segs"][str(i)]
             billing = _settled_billing(cur, incoming, rec["task"], resumed=resumed_task, segment=True)
             clear_prior_billing(cur)
-            if not preserve_tail and (not video_download_recorded(cur)
-                    or not control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
+            if not preserve_tail and (not bound_clip or not video_download_recorded(cur)
+                                       or not control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
                 cur["file"] = None
+            if needs_binding:
+                cur.pop("media_task", None)
             cur.update(phase="tail" if preserve_tail else "download", **billing)
             job.save(durable=True)
-        if provider_name == "comfyui":
-            comfy.download(st["url"], out)
-        else:
-            http.download(st["url"], out)
+
+        def bind_download():
+            job.put("segs", str(i), media_task=rec["task"], durable=True)
+
+        _publish_video_download(st["url"], out, key=str(i), provider=provider_name, tail=tail,
+                                bind=bind_download if needs_binding else None)
         with job.lock:
             cur = job.state["segs"].setdefault(str(i), {})
             cur.pop("clip_prompts", None)
@@ -2270,6 +2275,30 @@ def _mark_submit_backup_committed(backup: Path) -> None:
     control.atomic_write_text_safe(backup / ".committed", "h3-submit\n")
     control.fsync_directory(backup)
     control.safe_unlink_child(backup, ".pending")
+
+
+def _publish_video_download(url, clip, *, key, provider, tail=None, bind=None):
+    """Publish the download only after any unbound media is backed up and the task is saved."""
+    download = comfy.download if provider == "comfyui" else http.download
+    if bind is None:
+        download(url, clip)
+        return
+    if tail is not None:
+        control.safe_mkdir_child(clip.parent.parent, clip.parent.name)
+    if control._has_symlink_ancestor(clip.parent) or control.is_reparse_or_symlink(clip.parent):
+        raise OSError(f"Unsafe video directory: {clip.parent}")
+    with tempfile.TemporaryDirectory(prefix=".video-", dir=clip.parent) as staging:
+        candidate = Path(staging) / clip.name
+        download(url, candidate)
+        names = [path.name for path in (clip, tail) if path is not None
+                 and control.safe_child_exists(clip.parent, path.name)]
+        # The remote task is already accepted. Do not restore old media over
+        # its output path, even if binding or publication is interrupted.
+        with _protect_submit_media(clip.parent, key, names, submission_unknown=lambda: True) as backup:
+            if backup is not None:
+                _mark_submit_backup_committed(backup)
+        bind()
+        control.publish_staged_regular_file(candidate, clip)
 
 
 def _restore_backup_media(backup: Path, names: list[str]) -> None:

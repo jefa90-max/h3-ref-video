@@ -86,6 +86,7 @@
   "segment_locked": "Segment {number} has an unresolved task or unknown submission. Resume the original task or verify acceptance manually; a new prompt cannot replace it.",
   "segment_terminal": "Segment {number} reached terminal failure. Resume will not pay again; explicitly start a new attempt from the card.",
   "segment_attempt_failed": "Segment {number} attempt failed (phase {phase}, revision {revision}). Previous video and prompts remain available; follow the recovery guidance.",
+  "segment_attempt_write_failed": "Could not save segment recovery details to {path}. {detail}",
   "segment_recovery_manual_check": "Acceptance is unknown. Verify the task with the provider and restore its ID before proceeding; duplicate submission is blocked.",
   "segment_recovery_new_revision": "The remote task has terminally failed. Explicitly start a new attempt after editing; new charges apply.",
   "segment_recovery_resume": "Resume this attempt or finish publication without creating a new generation task.",

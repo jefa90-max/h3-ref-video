@@ -1091,6 +1091,9 @@ def _record_billing_complete(record, *, has_output: bool | None = None, segment=
     film.collapse_prior_billing(record, segment=segment, has_output=bool(has_output))
     if record.get("billing_complete", True) is not True:
         return False
+    if segment and any(record.get(field) is not None and frames.finite_nonnegative_number(record[field]) is None
+                       for field in ("coins", "run_s")):
+        return False
     cny = record.get("cny")
     if cny is None:
         if has_output is None:
@@ -1269,7 +1272,6 @@ def _pending_edit_billing(out, state) -> tuple[bool, float, float, float]:
                        or segments.failed_staged_billing_transferred(live, edit, pending))
     complete &= all(
         _record_billing_complete(rec, has_output=True if identifier == target and edit_has_output else None, segment=True)
-        and not _safe_finite_float(rec.get("run_s"))[1]
         for identifier, rec in staged_records.items()
     )
     if already_counted:
@@ -1533,7 +1535,7 @@ def _scan_unsettled_tasks(job_dir: Path | str, kind: str, *, demo=False) -> tupl
 
     def bad_billing(record):
         return any(_safe_finite_float(record.get(field))[1]
-                   for field in ("cny", "run_s", "prior_cny", "prior_run_s", "prior_coins"))
+                   for field in ("cny", "coins", "run_s", "prior_cny", "prior_run_s", "prior_coins"))
 
     if kind == "one":
         if control.is_reparse_or_symlink(out / "clip.mp4"):

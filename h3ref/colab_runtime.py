@@ -890,6 +890,9 @@ class ColabRuntimeManager:
         self._cli_auth_gen = 0
         self._cli_auth_required_hint = False
         self._sessions_cache: tuple[float, dict] | None = None
+        self._sessions_query_lock = threading.Lock()
+        self._sessions_failed_at: float | None = None
+        self._stuck_sessions_readers: list[threading.Thread] = []
         self._last_activity_at: float | None = None
         self._keepalive_stop = threading.Event()
         self._keepalive_env_provider = None
@@ -1404,6 +1407,11 @@ class ColabRuntimeManager:
             # Only the reader can close stdout while a detached writer keeps it blocked.
             if not reader_stuck:
                 _close_pipe(proc.stdout)
+            elif sub_args == ["sessions"]:
+                with self._lock:
+                    self._stuck_sessions_readers.append(t)
+                with use_lang((environ or {}).get("H3_LANG")):
+                    self._append_log("[WARN] " + message("colab_sessions_stdout_busy"), environ=environ)
         output = collector.text()
         if sub_args == ["sessions"] and (reader_incomplete.is_set() or reader_stuck):
             rc = rc or -1
@@ -1420,10 +1428,25 @@ class ColabRuntimeManager:
         force: bool = False,
         cancel_slot: str | None = None,
     ) -> dict:
-        now = time.monotonic()
-        with self._lock:
-            if not force and self._sessions_cache and (now - self._sessions_cache[0]) < SESSION_CACHE_TTL_SEC:
-                return self._sessions_cache[1]
+        unavailable = {"named": [], "orphans": [], "ok": False, "auth_required": False}
+        if not self._sessions_query_lock.acquire(blocking=force):
+            return unavailable
+        try:
+            now = time.monotonic()
+            with self._lock:
+                self._stuck_sessions_readers = [reader for reader in self._stuck_sessions_readers if reader.is_alive()]
+                if self._stuck_sessions_readers:
+                    return unavailable
+                if not force:
+                    if self._sessions_cache and now - self._sessions_cache[0] < SESSION_CACHE_TTL_SEC:
+                        return self._sessions_cache[1]
+                    if self._sessions_failed_at is not None and now - self._sessions_failed_at < SESSION_CACHE_TTL_SEC:
+                        return unavailable
+            return self._fetch_sessions(colab_bin, auth_mode, environ, cancel_slot=cancel_slot)
+        finally:
+            self._sessions_query_lock.release()
+
+    def _fetch_sessions(self, colab_bin, auth_mode, environ, *, cancel_slot):
         parsed = {"named": [], "orphans": []}
         name_digests = set()
         raw_size = 0
@@ -1448,6 +1471,7 @@ class ColabRuntimeManager:
         if raw_size > MAX_COLLECTED_BYTES or (_OUTPUT_TRUNCATED in out and (rc != 0 or raw_size == 0)):
             with self._lock:
                 self._sessions_cache = None
+                self._sessions_failed_at = time.monotonic()
             return {"named": [], "orphans": [], "ok": False, "auth_required": False}
         if rc != 0:
             auth_required = auth_mode != "adc" and _is_cli_auth_required_output(out)
@@ -1465,10 +1489,12 @@ class ColabRuntimeManager:
             if raw_size > MAX_COLLECTED_BYTES:
                 with self._lock:
                     self._sessions_cache = None
+                    self._sessions_failed_at = time.monotonic()
                 return {"named": [], "orphans": [], "ok": False, "auth_required": False}
         parsed.update(ok=True, auth_required=False, _name_digests=name_digests)
         with self._lock:
             self._cli_auth_required_hint = False
+            self._sessions_failed_at = None
             self._sessions_cache = (time.monotonic(), parsed)
         return parsed
 

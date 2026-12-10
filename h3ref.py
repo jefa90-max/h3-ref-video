@@ -268,6 +268,7 @@ def _cmd_one_locked(a, out: Path):
         save()
     incoming = {"cny": res.get("cny"), "coins": res.get("coins"), "run_s": res.get("run_seconds"),
                 "billing_complete": res.get("billing_complete", True) is True}
+    task_media = bound_clip and not saw_running and prior_phase in (None, "download")
     if res["state"] == "failed":
         moderated = res.get("moderation_failed") or frames.is_moderation_error(res.get("error"))
         try:
@@ -275,7 +276,6 @@ def _cmd_one_locked(a, out: Path):
             readable_clip = has_live_clip
         except OSError:
             has_live_clip, readable_clip = True, False
-        task_media = bound_clip and not saw_running and prior_phase in (None, "download")
         dur = media.duration(clip, require_video=True) if task_media and readable_clip and not moderated else 0
         if dur <= 0:
             if task_media and readable_clip:
@@ -300,19 +300,20 @@ def _cmd_one_locked(a, out: Path):
         billing = film._settled_billing(st, incoming, st["task"], resumed=resumed_task, segment=True)
         film.clear_prior_billing(st)
         has_clip = control.has_nonempty_regular_file(out, clip.name)
-        if not saw_running and st.get("phase") in (None, "download") and not had_prior and st.get("file") == str(clip) and has_clip:
-            st["media_task"] = st["task"]
-        if saw_running or st.get("phase") == "poll" or prior_phase == "poll" or had_prior or not film.video_download_recorded(st) or not has_clip:
+        already_bound = not resumed_task or (task_media and not had_prior and st.get("media_task") == st["task"])
+        if not already_bound or not film.video_download_recorded(st) or not has_clip:
             st["file"] = None
+        if not already_bound:
+            st.pop("media_task", None)
         st.update(phase="download", **billing)
         save(durable=True)
-        if provider_name == "comfyui":
-            comfy.download(res["url"], clip)
-        else:
-            http.download(res["url"], clip)
-        if st.get("media_task") != st["task"]:
+
+        def bind_download():
             st["media_task"] = st["task"]
             save(durable=True)
+
+        film._publish_video_download(res["url"], clip, key="clip", provider=provider_name,
+                                     bind=None if already_bound else bind_download)
         dur = media.duration(clip, require_video=True)
     if dur <= 0:
         control.safe_unlink_child(out, clip.name)

@@ -39,6 +39,7 @@ from workbench.jobs import (  # noqa: E402
     _pid_reused,
     _posix_group_alive,
     _probe_output_dir_state,
+    _record_billing_complete,
     _safe_read_json_dict,
     _safe_read_state_json_dict,
     _validate_and_pin_request,
@@ -282,7 +283,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
         os.close(fd)
         clip_exists = True
         has_output = st.st_size > 0
-    _check_record_billing(state or {}, "state.json", has_output=has_output)
+    _check_record_billing(state or {}, "state.json", has_output=has_output, segment=True)
     if state:
         task = state.get("task")
         cny = state.get("cny")
@@ -292,7 +293,7 @@ def _inspect_one(out_dir: Path | None, record: dict) -> bytes:
                             or (not has_output and cny is not None)):
             raise ValueError(_downgrade_message("segment_media", path=out_dir / "clip.mp4"))
         if (task is not None and (not isinstance(task, str) or not task.strip())
-                or state.get("submission_unknown") and not task
+                or state.get("submission_unknown")
                 or task and not state.get("terminal_failed") and not state.get("h3")
                 and not (cny is not None and has_output)):
             raise ValueError("single-clip paid task state is incomplete; retrieve it before downgrading")
@@ -311,7 +312,7 @@ def _check_downgrade_billing(records, location: str, *, demo: bool = False) -> N
             _check_record_billing(rec, f"{location}.{key}")
 
 
-def _check_record_billing(record: dict, location: str, *, has_output: bool = False) -> None:
+def _check_record_billing(record: dict, location: str, *, has_output: bool = False, segment: bool = False) -> None:
     if film.has_prior_billing(record):
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
     if "file" in record and not record["file"] and any(
@@ -321,9 +322,8 @@ def _check_record_billing(record: dict, location: str, *, has_output: bool = Fal
     cny = record.get("cny")
     if cny is not None and frames.finite_nonnegative_number(cny) is None:
         raise ValueError(_downgrade_message("downgrade_invalid_cost", location=location))
-    if record.get("billing_complete", True) is not True or (
-        cny is None and (has_output or record.get("file") or record.get("downloaded"))
-    ):
+    if not _record_billing_complete(record, has_output=bool(has_output or record.get("file") or record.get("downloaded")),
+                                    segment=segment):
         raise ValueError(_downgrade_message("downgrade_incomplete_billing", location=location))
 
 
@@ -387,6 +387,8 @@ def _has_billing_or_output(record) -> bool:
 
 def _check_legacy_segment_tasks(records, location):
     for key, rec in (records or {}).items():
+        if rec.get("submission_unknown"):
+            raise ValueError(f"{location}.{key} has an unknown submission that older releases cannot recover")
         legacy_unresolved = "subtitles" not in rec and bool(
             rec.get("submitted") or rec.get("phase") in ("submit", "poll", "download", "tail")
             or ("file" in rec and not rec.get("file"))
@@ -572,7 +574,7 @@ def _inspect_film(out_dir: Path, record: dict) -> tuple[bytes, tuple[Path, dict,
             location = "inputs/segment-edit.json"
             if not isinstance(previous, dict):
                 raise ValueError(_downgrade_message("downgrade_request_mismatch"))
-            _check_record_billing(previous, f"{location}:previous")
+            _check_record_billing(previous, f"{location}:previous", segment=True)
             index = str(number - 1)
             live = (live_segments or {}).get(index, {})
             staged_record = ((staged or {}).get("segs") or {}).get(index, {})

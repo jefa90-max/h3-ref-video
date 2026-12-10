@@ -86,6 +86,7 @@
   "segment_locked": "第 {number} 段已有未决任务或提交结果未知。请恢复原任务或人工核对接单结果，不能用新词覆盖。",
   "segment_terminal": "第 {number} 段已终态失败；续跑不再付费，请从卡片明确新建一次生成。",
   "segment_attempt_failed": "第 {number} 段本次尝试失败（阶段 {phase}，版本 {revision}）。旧视频和提示词仍保留；请查看恢复指引。",
+  "segment_attempt_write_failed": "无法将片段恢复信息保存到 {path}。{detail}",
   "segment_recovery_manual_check": "接单结果未知，请先在供应商后台核对并恢复任务号；禁止重复提交。",
   "segment_recovery_new_revision": "远端已终态失败。修改后明确发起新一次生成，会产生新费用。",
   "segment_recovery_resume": "续跑仅恢复本次任务或完成发布，不新建生成任务。",

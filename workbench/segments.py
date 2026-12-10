@@ -2023,15 +2023,29 @@ def regenerate(request):
                             and live.get('revision') != pending['revision']
                             and not pending_superseded(live, pending, staged, out=out, number=number)):
                         _rollback_segment_publication(out, path, pending)
-            unknown = bool(staged.get('submission_unknown') and not staged.get('task'))
+            previous_attempt = pending.get('attempt_error')
+            task_present = bool(staged.get('task') or (
+                staged_bad and isinstance(previous_attempt, dict) and previous_attempt.get('task_present') is True
+            ))
+            unknown = staged_bad or bool(staged.get('submission_unknown') and not staged.get('task'))
             action = 'manual_check' if unknown else 'new_revision' if staged.get('terminal_failed') else 'resume' if staged.get('task') or pending.get('generated') else 'edit_prompt'
-            phase = staged.get('phase') if pending.get('phase') == 'generation' else pending.get('phase', 'prepare')
+            phase = pending.get('phase') or 'prepare'
+            if phase == 'generation' and not staged_bad:
+                phase = staged.get('phase')
             pending['error'] = message('segment_attempt_failed', request['lang'], phase=phase, number=pending['number'], revision=pending['revision'])
             pending['attempt_error'] = {'code': 'SEGMENT_ATTEMPT_FAILED', 'phase': phase, 'revision': pending['revision'],
-                                        'prompt_format': pending.get('prompt_format'), 'task_present': bool(staged.get('task')),
+                                        'prompt_format': pending.get('prompt_format'), 'task_present': task_present,
                                         'side_effects': 'unknown' if unknown else 'partial' if staged.get('task') or staged.get('h3') else 'none',
                                         'recovery': {'action': action, 'next_step': message('segment_recovery_' + action, request['lang']), 'retry_bound': 0 if action in ('manual_check', 'new_revision') else 1, 'attempts_used': 1}}
-            write_json(path, pending)
+            try:
+                write_json(path, pending)
+            except OSError as exc:
+                try:
+                    print(message('segment_attempt_write_failed', request['lang'], path=path, detail=exc),
+                          file=sys.stderr)
+                except OSError:
+                    # A broken stderr must not mask the generation error either.
+                    pass
         raise
 
 

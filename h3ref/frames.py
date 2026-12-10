@@ -372,6 +372,7 @@ def poll(task: str) -> dict:
             if expired or "cancelled" in low_detail or "canceled" in low_detail:
                 return {"state": "failed", "error": detail[:300], "moderation_failed": False, "expired": expired}
             raise RuntimeError(f"APIMart poll transient/auth error: {detail[:300]}")
+        return {"state": "running", "cny": None, "unconfirmed": True}
     usd = st.get("cost")
     cny_val = None
     if usd is not None and not isinstance(usd, bool):
@@ -516,7 +517,8 @@ def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k:
             error = "frame failed: " + str(st.get("error"))
             record(task_failed=True, moderation_error=None, error=error)
             raise RuntimeError(error)
-        published = False
+        if not st.get("unconfirmed"):
+            published = False
         time.sleep(6)
     if published and verified_publication:
         return None
