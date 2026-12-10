@@ -200,6 +200,48 @@ class ColabRuntimeTest(unittest.TestCase):
             self.assertIn(colab_runtime._OUTPUT_TRUNCATED, output)
             self.assertFalse(sessions["ok"])
 
+    def test_query_sessions_bounds_readers_while_detached_stdout_is_open(self):
+        with ExitStack() as cleanup:
+            root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            mgr = colab_runtime.ColabRuntimeManager(root)
+            writers = []
+            readers = []
+            thread_join = threading.Thread.join
+
+            def open_blocked_pipe(*args, **kwargs):
+                read_fd, write_fd = os.pipe()
+                writers.append(cleanup.enter_context(os.fdopen(write_fd, "w")))
+                return SimpleNamespace(stdout=os.fdopen(read_fd, "r"), stdin=None,
+                                       poll=lambda: 0, wait=lambda timeout: 0)
+
+            def shorten_join(thread, timeout=None):
+                if timeout == 2.0:
+                    readers.append(thread)
+                    timeout = 0.05
+                return thread_join(thread, timeout)
+
+            with patch.object(colab_runtime.subprocess, "Popen", side_effect=open_blocked_pipe) as spawn, \
+                 patch.object(threading.Thread, "join", shorten_join):
+                self.assertFalse(mgr._query_sessions("colab", "")["ok"])
+                self.assertFalse(mgr._query_sessions("colab", "")["ok"])
+                with patch.object(colab_runtime, "SESSION_CACHE_TTL_SEC", 0):
+                    for _ in range(3):
+                        self.assertFalse(mgr._query_sessions("colab", "")["ok"])
+                self.assertEqual(spawn.call_count, 1)
+                self.assertEqual(sum(thread.is_alive() for thread in readers), 1)
+                for writer in writers:
+                    writer.close()
+                for thread in readers:
+                    thread_join(thread, 1)
+                    self.assertFalse(thread.is_alive())
+                self.assertFalse(mgr._query_sessions("colab", "")["ok"])
+                self.assertEqual(spawn.call_count, 1)
+                spawn.side_effect = None
+                spawn.return_value = self._make_pipe_proc(["[comfy] https://demo.trycloudflare.com | Hardware: T4\n"])
+                self.assertTrue(mgr._query_sessions("colab", "", force=True)["ok"])
+                self.assertEqual(mgr._query_sessions("colab", "")["named"][0]["name"], "comfy")
+                self.assertEqual(spawn.call_count, 2)
+
     def _make_pipe_proc(self, before_lines, after_lines=(), *, wait_for_stdin=False, returncode=0):
         stdin_event = threading.Event()
         killed_event = threading.Event()
@@ -1271,29 +1313,40 @@ class ColabRuntimeTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         pid_path = root / "detached.pid"
+        ready_path = root / "writer-ready"
+        done_path = root / "writer-done"
         release_path = root / "parent-exited"
         auth_url = "https://accounts.google.com/o/oauth2/auth?state=late"
         writer = (
             "from pathlib import Path\n"
             "import time\n"
-            "for _ in range(500):\n"
-            f"    if Path({str(release_path)!r}).exists():\n"
-            "        break\n"
-            "    time.sleep(0.01)\n"
-            "else:\n"
-            "    raise SystemExit(2)\n"
-            "time.sleep(0.15)\n"
-            f"print('late writer: {auth_url}', flush=True)\n"
-            "time.sleep(0.5)\n"
+            "try:\n"
+            f"    Path({str(ready_path)!r}).touch()\n"
+            "    for _ in range(500):\n"
+            f"        if Path({str(release_path)!r}).exists():\n"
+            "            break\n"
+            "        time.sleep(0.01)\n"
+            "    else:\n"
+            "        raise SystemExit(2)\n"
+            "    time.sleep(0.15)\n"
+            f"    print('late writer: {auth_url}', flush=True)\n"
+            "    time.sleep(0.5)\n"
+            "finally:\n"
+            f"    Path({str(done_path)!r}).touch()\n"
         )
         script = root / "auth.py"
         script.write_text(
             "from pathlib import Path\n"
-            "import os, subprocess, sys\n"
+            "import os, subprocess, sys, time\n"
             "options = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'\n"
             "           else {'start_new_session': True})\n"
             f"writer = subprocess.Popen([sys.executable, '-c', {writer!r}], **options)\n"
             f"Path({str(pid_path)!r}).write_text(str(writer.pid), encoding='utf-8')\n"
+            f"ready = Path({str(ready_path)!r})\n"
+            "for _ in range(350):\n"
+            "    if ready.exists():\n"
+            "        break\n"
+            "    time.sleep(0.01)\n"
             "raise SystemExit(1)\n",
             encoding="utf-8",
         )
@@ -1302,14 +1355,14 @@ class ColabRuntimeTest(unittest.TestCase):
         self.addCleanup(mgr.close)
 
         def kill_detached_writer():
-            if pid_path.exists():
+            if pid_path.exists() and not done_path.exists():
                 try:
                     os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 except OSError as exc:
-                    # Windows reports an invalid parameter for an exited PID.
-                    if os.name != "nt" or exc.winerror != 87:
+                    # Windows can report access denied or an invalid parameter for an exited PID.
+                    if os.name != "nt" or exc.winerror not in (5, 87):
                         raise
 
         self.addCleanup(kill_detached_writer)

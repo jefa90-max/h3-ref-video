@@ -2913,14 +2913,20 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             }
             runner.records["sym-log"] = rec
             runner.save(rec)
-            (runner.storage / "jobs" / "sym-log.log").symlink_to(victim)
-            with self.assertRaises(jobs.JobLogUnsafeError):
-                runner.snapshot("sym-log", include_logs=True)
-            runner.append_job_log("sym-log", "injected line\n", record=rec)
-            self.assertEqual(victim.read_text(encoding="utf-8"), "SECRET_VICTIM\n")
+            log_link = runner.storage / "jobs" / "sym-log.log"
+            try:
+                log_link.symlink_to(victim)
+            except (OSError, NotImplementedError):
+                # The late-append assertions also apply on hosts without symlink privileges.
+                pass
+            else:
+                with self.assertRaises(jobs.JobLogUnsafeError):
+                    runner.snapshot("sym-log", include_logs=True)
+                runner.append_job_log("sym-log", "injected line\n", record=rec)
+                self.assertEqual(victim.read_text(encoding="utf-8"), "SECRET_VICTIM\n")
+                log_link.unlink()
 
             # 2. Late append_job_log after delete does not recreate <id>.log or leak _log_trackers.
-            (runner.storage / "jobs" / "sym-log.log").unlink()
             runner.delete("sym-log")
             runner.append_job_log("sym-log", "late stdout\n", record=rec)
             self.assertFalse((runner.storage / "jobs" / "sym-log.log").exists())
@@ -3067,10 +3073,15 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             }
             runner.records["p-sym"] = p_rec
             runner.save(p_rec)
-            (runner.storage / "jobs" / "p-sym.log").symlink_to(victim)
-            paused_snap = runner.pause("p-sym", operation_id="op-ps")
-            self.assertEqual(paused_snap["status"], "pausing")
-            self.assertIsNone(paused_snap["logs"])
+            try:
+                (runner.storage / "jobs" / "p-sym.log").symlink_to(victim)
+            except (OSError, NotImplementedError):
+                # The retrieve_only assertions below do not require a symlink.
+                pass
+            else:
+                paused_snap = runner.pause("p-sym", operation_id="op-ps")
+                self.assertEqual(paused_snap["status"], "pausing")
+                self.assertIsNone(paused_snap["logs"])
 
             # 4. retrieve_only drains inflight video segment even when an unrelated storyboard frame is missing.
             script = _sample_film(root, shots=2)

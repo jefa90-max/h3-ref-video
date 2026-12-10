@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from PIL import Image
+
 from h3ref import config, control, film, frames, http, media, rh
 from scripts import prepare_downgrade
 from workbench import jobs, segments, storyboard
@@ -74,6 +76,222 @@ class PaidMediaRecoveryTests(unittest.TestCase):
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
         cli._cmd_one_locked(SimpleNamespace(image=[], seed=1, seconds=8, aspect="9:16", check=False), self.out)
+
+    def test_invalid_paid_segment_metrics_are_unreadable(self):
+        for metric in ("coins", "run_s"):
+            for value in (-5, True, False, float("nan"), float("inf"), "1"):
+                with self.subTest(metric=metric, value=value):
+                    self.assertFalse(jobs._record_billing_complete({"cny": 1, metric: value}, segment=True))
+            for value in (None, 0, 1.5):
+                with self.subTest(metric=metric, value=value):
+                    self.assertTrue(jobs._record_billing_complete({"cny": 1, metric: value}, segment=True))
+
+    def test_invalid_paid_metrics_block_deletion_and_downgrade(self):
+        runner = self.runner(operation="pipeline")
+        self.clip.write_bytes(b"settled clip")
+        for metric in ("run_s", "coins"):
+            with self.subTest(metric=metric):
+                jobs.write_json(self.job.file, {
+                    "segs": {"0": {"task": "paid", "file": str(self.clip), "cny": 1, metric: -5}},
+                })
+                with self.subTest(gate="unsettled"):
+                    self.assertEqual(jobs.unsettled_tasks(self.out, "film"), ([], True))
+                with self.subTest(gate="downgrade"):
+                    self.assertTrue(prepare_downgrade.prepare_downgrade(runner.storage, dry_run=True)[2])
+                with self.subTest(gate="summary"):
+                    self.assertFalse(runner.snapshot("job")["billing_complete"])
+                    self.assertFalse(runner._compute_disk_summary(runner.records["job"])["billing_complete"])
+                with self.subTest(gate="delete"):
+                    with self.assertRaises(jobs.DeleteBlockedError):
+                        runner.delete("job")
+
+    def test_invalid_staged_coins_block_pending_edit_billing(self):
+        edit = {"revision": "edit", "number": 1, "previous": {}}
+        jobs.write_json(self.out / "inputs/segment-edit.json", edit)
+        staged = film.Job(self.out / "inputs/segment-edit")
+        staged.put("segs", "0", cny=1, coins=-5)
+        self.assertFalse(jobs._pending_edit_billing(self.out, {"segs": {}})[0])
+
+    def test_unreadable_staged_edit_preserves_paid_attempt_evidence(self):
+        edit_path = self.out / "inputs/segment-edit.json"
+        staged = self.out / "inputs/segment-edit/state.json"
+        staged.parent.mkdir()
+        staged.write_text("{invalid", encoding="utf-8")
+        jobs.write_json(edit_path, {"revision": "edit", "number": 1, "phase": "generation",
+                                    "attempt_error": {"task_present": True, "side_effects": "unknown"}})
+        request = {**self.request, "segment_revision": "edit"}
+        original = RuntimeError("paid segment interrupted")
+        with mock.patch.object(segments, "_regenerate", side_effect=original), self.assertRaises(RuntimeError):
+            segments.regenerate(request)
+        attempt = json.loads(edit_path.read_text(encoding="utf-8"))["attempt_error"]
+        self.assertEqual((attempt["phase"], attempt["task_present"], attempt["side_effects"],
+                          attempt["recovery"]["action"]), ("generation", True, "unknown", "manual_check"))
+        staged.unlink()
+        self.assertTrue(jobs.unsettled_tasks(self.out, "film")[1])
+
+    def test_attempt_error_write_failure_keeps_original_exception(self):
+        jobs.write_json(self.out / "inputs/segment-edit.json", {"revision": "edit", "number": 1})
+        original = RuntimeError("original segment failure")
+        warnings = io.StringIO()
+        with mock.patch.object(segments, "_regenerate", side_effect=original), \
+             mock.patch.object(segments, "write_json", side_effect=OSError("disk full")), redirect_stderr(warnings):
+            with self.assertRaisesRegex(RuntimeError, "original segment failure") as raised:
+                segments.regenerate({**self.request, "segment_revision": "edit"})
+        self.assertIs(raised.exception, original)
+        self.assertIn("disk full", warnings.getvalue())
+
+    def test_legacy_download_remains_owned_if_post_publication_save_is_interrupted(self):
+        for kind, clip in (("film", self.clip), ("one", self.out / "clip.mp4")):
+            with self.subTest(kind=kind):
+                legacy = {"task": "paid", "h3": "prompt", "file": None}
+                clip.write_bytes(b"old clip")
+                jobs.write_json(self.job.file, {"segs": {"0": legacy}, "frames": {}} if kind == "film" else legacy)
+                save = control.atomic_write_text_safe
+
+                def interrupt_after_publication(path, payload, **kwargs):
+                    if path == self.job.file and clip.exists() and clip.read_bytes() == b"new paid clip":
+                        raise OSError("post-publication crash")
+                    return save(path, payload, **kwargs)
+
+                def generate():
+                    if kind == "one":
+                        self.one()
+                    else:
+                        self.job = film.Job(self.out)
+                        self.generate()
+
+                done = {"state": "done", "cny": 2, "url": "fixture"}
+                with mock.patch.object(rh, "poll", return_value=done), \
+                     mock.patch.object(http, "download", side_effect=lambda _, target: target.write_bytes(b"new paid clip")), \
+                     mock.patch.object(media, "duration", return_value=8), \
+                     mock.patch.object(control, "atomic_write_text_safe", side_effect=interrupt_after_publication), \
+                     self.assertRaisesRegex(OSError, "post-publication crash"):
+                    generate()
+                self.assertEqual(clip.read_bytes(), b"new paid clip")
+                expired = {"state": "failed", "error": "expired"}
+                with mock.patch.object(rh, "poll", return_value=expired), \
+                     mock.patch.object(media, "duration", return_value=8), \
+                     mock.patch.object(media, "last_frame", side_effect=lambda _, tail: tail.write_bytes(b"new tail")):
+                    try:
+                        generate()
+                    except RuntimeError as exc:
+                        self.fail(f"Published paid {kind} clip was rejected on recovery: {exc}")
+                saved = json.loads(self.job.file.read_text(encoding="utf-8"))
+                record = saved["segs"]["0"] if kind == "film" else saved
+                self.assertFalse(record.get("terminal_failed"))
+                self.assertEqual(record["file"], str(clip))
+                self.assertEqual(clip.read_bytes(), b"new paid clip")
+                self.assertEqual(list(clip.parent.glob(".submit-*")), [])
+
+    def test_legacy_task_expiry_after_download_failure_does_not_adopt_old_clip(self):
+        for kind, clip in (("film", self.clip), ("one", self.out / "clip.mp4")):
+            with self.subTest(kind=kind):
+                legacy = {"task": "paid", "h3": "prompt", "file": None}
+                clip.write_bytes(b"old clip")
+                jobs.write_json(self.job.file, {"segs": {"0": legacy}, "frames": {}} if kind == "film" else legacy)
+                self.job = film.Job(self.out)
+                generate = self.generate if kind == "film" else self.one
+                with mock.patch.object(rh, "poll", return_value={"state": "done", "cny": 2, "url": "fixture"}), \
+                     mock.patch.object(http, "download", side_effect=OSError("download interrupted")), \
+                     self.assertRaisesRegex(OSError, "download interrupted"):
+                    generate()
+                self.job = film.Job(self.out)
+                with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+                     mock.patch.object(media, "duration", return_value=8) as probe, \
+                     self.assertRaises(RuntimeError):
+                    generate()
+                probe.assert_not_called()
+                record = film.Job(self.out).state
+                if kind == "film":
+                    record = record["segs"]["0"]
+                self.assertTrue(record["terminal_failed"])
+                self.assertEqual(clip.read_bytes(), b"old clip")
+
+    def test_interruption_after_binding_cannot_adopt_backed_up_old_media(self):
+        for kind, clip in (("film", self.clip), ("one", self.out / "clip.mp4")):
+            with self.subTest(kind=kind):
+                legacy = {"task": "paid", "h3": "prompt", "file": None}
+                clip.write_bytes(b"old clip")
+                jobs.write_json(self.job.file, {"segs": {"0": legacy}, "frames": {}} if kind == "film" else legacy)
+                self.job = film.Job(self.out)
+                generate = self.generate if kind == "film" else self.one
+                with mock.patch.object(rh, "poll", return_value={"state": "done", "cny": 2, "url": "fixture"}), \
+                     mock.patch.object(http, "download", side_effect=lambda _, target: target.write_bytes(b"new paid clip")), \
+                     mock.patch.object(control, "publish_staged_regular_file", side_effect=OSError("before rename")), \
+                     self.assertRaisesRegex(OSError, "before rename"):
+                    generate()
+                self.assertFalse(clip.exists())
+                backup, = clip.parent.glob(".submit-*")
+                self.assertEqual((backup / clip.name).read_bytes(), b"old clip")
+                self.job = film.Job(self.out)
+                saved = self.job.state["segs"]["0"] if kind == "film" else self.job.state
+                self.assertEqual((saved["phase"], saved["media_task"]), ("download", "paid"))
+                inspect = prepare_downgrade._inspect_film if kind == "film" else prepare_downgrade._inspect_one
+                with self.assertRaisesRegex(ValueError, "Media remains in submission backup"):
+                    inspect(self.out, {"status": "paused"})
+                with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}), \
+                     mock.patch.object(media, "duration", return_value=8) as probe, \
+                     self.assertRaisesRegex(RuntimeError, "TERMINAL_FAILED"):
+                    generate()
+                probe.assert_not_called()
+                self.assertEqual((backup / clip.name).read_bytes(), b"old clip")
+
+    def test_empty_apimart_poll_preserves_local_publication_on_expiry(self):
+        target = self.out / "frames/s1-1.png"
+        Image.new("RGB", (1, 1), "green").save(target)
+        png = target.read_bytes()
+        for verified in (True, False):
+            with self.subTest(verified=verified):
+                recorded = {}
+                with mock.patch.object(frames.config, "apimart_key", return_value="test"), \
+                     mock.patch.object(frames.http, "request", side_effect=[{}, {"_http_status": 404}]), \
+                     mock.patch.object(frames.time, "sleep"):
+                    try:
+                        result = frames.draw("prompt", [], "9:16", target, record=recorded.update,
+                                             task="paid", published=True, verified_publication=verified)
+                    except RuntimeError as exc:
+                        self.fail(f"Local frame was rejected on expiry: {exc}")
+                self.assertIsNone(result)
+                self.assertIs(recorded["task_failed"], False)
+                self.assertEqual(target.read_bytes(), png)
+
+    def test_downgrade_refuses_unknown_segment_submissions_without_changes(self):
+        runner = self.runner(operation="pipeline")
+        record = runner.records["job"]
+        (runner.storage / "server.lock").touch()
+        unknown = {"file": None, "submission_unknown": True}
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                self.job.state["segs"] = {} if staged else {"0": unknown}
+                self.job.save()
+                if staged:
+                    jobs.write_json(self.out / "inputs/segment-edit.json",
+                                    {"revision": "edit", "number": 1, "previous": {}})
+                    film.Job(self.out / "inputs/segment-edit").put("segs", "0", **unknown)
+                before = {p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()}
+                with self.subTest(gate="inspect"):
+                    with self.assertRaisesRegex(ValueError, "unknown submission"):
+                        prepare_downgrade._inspect_film(self.out, record)
+                with self.subTest(gate="prepare"):
+                    count, ids, blockers = prepare_downgrade.prepare_downgrade(runner.storage)
+                    self.assertEqual((count, ids), (0, []))
+                    self.assertRegex(str(blockers), "unknown submission")
+                    self.assertEqual({p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()}, before)
+
+    def test_bounded_report_redacts_overlapping_credentials(self):
+        report = self.out / "report.txt"
+        cases = (
+            (b"before KEYendABCDEFGHIJKLMNOPQRSTUVWXYZ after", (b"KEYend", b"dABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+             64, "before [REDACTED] after"),
+            (b"before 123456789 after", (b"1234", b"4567", b"789"), 64, "before [REDACTED] after"),
+            (b"abcdefghijklmnopqrst KEYendSECRETtail", (b"KEYend", b"dSECRETtail"),
+             35, "abcdefghijklmnopqrst [REDACTED]"),
+        )
+        for content, redactions, budget, expected in cases:
+            with self.subTest(redactions=redactions, budget=budget):
+                report.write_bytes(content)
+                self.assertEqual(control.safe_read_text_bounded(report, redactions=redactions, max_bytes=budget),
+                                 expected)
 
     def test_c01_old_submit_media_survives_recovery_without_replacement(self):
         backup = self.backup(".submit-", committed="h3-submit\n", clip=True)
