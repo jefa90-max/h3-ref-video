@@ -4129,7 +4129,12 @@ class Jobs:
             else:
                 output = Path(request["output_dir"]).expanduser() if request["output_dir"] else self.root / "jobs" / ("demo" if request["demo"] else "web") / identifier
             output = (output if output.is_absolute() else self.root / output).resolve()
-            if output.is_relative_to(self.storage) or self.storage.is_relative_to(output):
+            if _output_paths_overlap(output, self.storage):
+                if allocated_output:
+                    try:
+                        output.rmdir()
+                    except OSError:
+                        pass
                 raise InputError("output_reserved", path=str(output))
             for existing in self.records.values():
                 existing_output = existing.get("output_dir")

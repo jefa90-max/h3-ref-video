@@ -867,7 +867,16 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 out = job.dir / 'frames' / f'{key}.png'
                 if not rec.get('task') or rec.get('task_failed') or rec.get('moderation_error'):
                     continue
-                if control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir)) and not frames.task_pending(rec):
+                try:
+                    has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                except OSError as exc:
+                    try:
+                        failure(key, exc)
+                    except OSError as save_error:
+                        raise exc from save_error
+                    scheduled_keys.add(key)
+                    continue
+                if has_live_frame and not frames.task_pending(rec):
                     continue
                 if (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec)):
                     continue
@@ -885,8 +894,20 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                 saved = effective.get(key)
                 composition = staging.scope_wearable_look(saved, film, shot, changing)
                 out = job.dir / 'frames' / f'{key}.png'
-                skip = (key in scheduled_keys or (i, j) not in wanted_set or (control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir)) and not frames.task_pending(rec))
-                        or ((rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec))))
+                skip = key in scheduled_keys or (i, j) not in wanted_set
+                if not skip:
+                    try:
+                        has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                    except OSError as exc:
+                        try:
+                            failure(key, exc)
+                        except OSError as save_error:
+                            raise exc from save_error
+                        scheduled_keys.add(key)
+                        continue
+                    pending = frames.task_pending(rec)
+                    skip = (has_live_frame and not pending) or (
+                        (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and pending))
                 if not skip:
                     if drain_only or pause_check():
                         if not drain_only:
@@ -1270,6 +1291,7 @@ def is_retryable_fs_write_error(exc: Exception) -> bool:
 
 
 def is_corrupt_media_tail_error(exc: Exception) -> bool:
+    """Identify media errors that may warrant re-polling an accepted task."""
     if is_retryable_fs_write_error(exc):
         return False
     if isinstance(exc, RuntimeError):
@@ -1286,7 +1308,7 @@ def is_corrupt_media_tail_error(exc: Exception) -> bool:
     ))
 
 
-def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path) -> None:
+def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path, *, duration: float | None = None) -> None:
     media.last_frame(clip, tail)
     with job.lock:
         rec = job.state["segs"][str(idx)]
@@ -1295,7 +1317,7 @@ def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path) -> None:
         rec.pop("error_code", None)
         rec["error"] = None
         job.save(durable=True)
-    _retire_submit_backups(clip, key=str(idx))
+    _retire_submit_backups(clip, key=str(idx), duration=duration)
 
 
 def _generate_segment(
@@ -1320,7 +1342,7 @@ def _generate_segment(
     rec = job.state["segs"].get(str(i)) or {}
     resumed_task = bool(rec.get("task"))
     prior_phase = rec.get("phase")
-    local_tail_failed = retry_download
+    local_tail_error = None
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
     if not retry_download:
@@ -1335,7 +1357,7 @@ def _generate_segment(
             except (RuntimeError, subprocess.CalledProcessError) as exc:
                 if not resumed_task or not is_corrupt_media_tail_error(exc):
                     raise
-                local_tail_failed = True
+                local_tail_error = exc
             else:
                 return rec
     if not resumed_task:
@@ -1604,15 +1626,12 @@ def _generate_segment(
                 readable_clip = has_live_clip
             except OSError:
                 has_live_clip, readable_clip = True, False
-            corrupt_clip = local_tail_failed
-            if bound_clip and readable_clip and not local_tail_failed and not moderated:
+            corrupt_clip = False
+            if bound_clip and readable_clip and not moderated:
+                # A failed tail extraction can leave a valid, paid video on disk.
                 try:
-                    duration = media.duration(out)
-                    if duration > 0:
-                        media.last_frame(out, tail)
-                except control.JobPaused:
-                    raise
-                except (RuntimeError, subprocess.CalledProcessError) as exc:
+                    duration = media.duration(out, require_video=True)
+                except subprocess.CalledProcessError as exc:
                     if not is_corrupt_media_tail_error(exc):
                         raise
                     corrupt_clip = True
@@ -1627,11 +1646,14 @@ def _generate_segment(
                                 rec["task"], resumed=True, segment=True,
                             )
                             clear_prior_billing(cur)
-                            for field in ("clip_prompts", "manual_rewrite", "phase", "media_task", "error_code"):
+                            for field in ("clip_prompts", "manual_rewrite"):
                                 cur.pop(field, None)
-                            cur.update(file=str(out), error=None, submission_unknown=False, **billing, **extra_provider)
+                            cur.update(file=str(out), phase="tail", media_task=rec["task"],
+                                       error=None, submission_unknown=False, **billing, **extra_provider)
                             job.save(durable=True)
-                        _retire_submit_backups(out, key=str(i), duration=duration)
+                        if local_tail_error is not None:
+                            raise local_tail_error
+                        _finish_segment_tail(job, i, out, tail, duration=duration)
                         return cur
             if provider_name == "comfyui" and st.get("prompt_lost") and node_pool is not None and endpoint_url:
                 node_pool.mark_unhealthy(endpoint_url, str(err or "prompt lost")[:120])

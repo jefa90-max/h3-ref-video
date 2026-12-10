@@ -1839,7 +1839,7 @@ def _regenerate(request):
                 already_generated = False
             if not retry_download and not request.get("demo"):
                 if duration is None:
-                    duration = media.duration(candidate)
+                    duration = media.duration(candidate, require_video=True)
                 retry_download = duration <= 0
                 if retry_download and not can_repoll:
                     raise InputError("segment_media", path=str(candidate))

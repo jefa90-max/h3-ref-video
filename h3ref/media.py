@@ -147,15 +147,24 @@ def last_frame(video: Path, out: Path) -> Path:
     before_stat = _tail_file_version(out)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp_dir:
         tmp = Path(tmp_dir) / "frame.jpg"
+        # Give the JPEG encoder a full-range format even when the seek yields no frames.
+        jpeg_options = ("-pix_fmt", "yuvj420p", "-update", "1", "-q:v", "2", str(tmp))
         for offset in ("-0.15", "-0.5", "-1.0", "-2.0"):
             tmp.unlink(missing_ok=True)
-            ff("-sseof", offset, "-i", str(video), "-frames:v", "1", "-update", "1", "-q:v", "2", str(tmp))
+            ff("-sseof", offset, "-i", str(video), "-frames:v", "1", *jpeg_options)
             if control.has_nonempty_regular_file(tmp.parent, tmp.name):
                 control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
                 return out
             after_stat = _tail_file_version(out)
             if after_stat is not None and after_stat[1] > 0 and after_stat != before_stat:
                 return out
+        # Container-relative seeks can all land past the end of the video stream.
+        # Decode the video and overwrite one staged image until the last frame.
+        tmp.unlink(missing_ok=True)
+        ff("-i", str(video), "-map", "0:V:0", *jpeg_options)
+        if control.has_nonempty_regular_file(tmp.parent, tmp.name):
+            control.atomic_copy_regular_file(tmp.parent, tmp.name, out)
+            return out
     raise RuntimeError(f"last_frame failed to extract a frame from {video}")
 
 
