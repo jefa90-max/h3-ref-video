@@ -242,6 +242,69 @@ class ColabRuntimeTest(unittest.TestCase):
                 self.assertEqual(mgr._query_sessions("colab", "")["named"][0]["name"], "comfy")
                 self.assertEqual(spawn.call_count, 2)
 
+    def test_forced_sessions_can_query_both_nodes_with_one_stuck_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mgr = colab_runtime.ColabRuntimeManager(Path(directory))
+            closing = threading.Event()
+            readers = [threading.Thread(target=closing.wait, daemon=True) for _ in range(2)]
+            for reader in readers:
+                reader.start()
+            try:
+                mgr._stuck_sessions_readers.append(readers[0])
+                mgr._sessions_failed_at = time.monotonic()
+                lines = ["[comfy] https://demo.trycloudflare.com | Hardware: T4\n"]
+                with patch.object(colab_runtime.subprocess, "Popen", side_effect=lambda *a, **kw: self._make_pipe_proc(lines)) as spawn:
+                    for slot in ("primary", "secondary"):
+                        with self.subTest(slot=slot):
+                            result = mgr._query_sessions("colab", "", force=True, cancel_slot=slot)
+                            self.assertTrue(result["ok"])
+                            self.assertEqual(result["named"][0]["name"], "comfy")
+                    mgr._stuck_sessions_readers.append(readers[1])
+                    self.assertFalse(mgr._query_sessions("colab", "", force=True)["ok"])
+                    self.assertEqual(spawn.call_count, 2)
+            finally:
+                closing.set()
+                for reader in readers:
+                    reader.join(timeout=2)
+
+    def test_forced_sessions_wait_is_cancelled_before_other_query_releases_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mgr = colab_runtime.ColabRuntimeManager(Path(directory))
+            query_lock = mgr._sessions_query_lock
+            waiting = threading.Event()
+            finished = threading.Event()
+            results = []
+
+            def acquire(*args, **kwargs):
+                waiting.set()
+                return query_lock.acquire(*args, **kwargs)
+
+            def query():
+                results.append(mgr._query_sessions("colab", "", force=True, cancel_slot="secondary"))
+                finished.set()
+
+            mgr._sessions_query_lock = SimpleNamespace(acquire=acquire, release=query_lock.release)
+            worker = threading.Thread(target=query, daemon=True)
+            with patch.object(mgr, "_fetch_sessions", return_value={"ok": True}) as fetch:
+                try:
+                    with query_lock:
+                        worker.start()
+                        self.assertTrue(waiting.wait(2))
+                        mgr._slot("secondary").cancel_event.set()
+                        self.assertTrue(finished.wait(1), "cancelled query still waits for the sessions lock")
+                finally:
+                    worker.join(timeout=2)
+                self.assertFalse(results[0]["ok"])
+                fetch.assert_not_called()
+
+    def test_already_cancelled_session_query_does_not_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mgr = colab_runtime.ColabRuntimeManager(Path(directory))
+            mgr._slot("primary").cancel_event.set()
+            with patch.object(mgr, "_fetch_sessions", return_value={"ok": True}) as fetch:
+                self.assertFalse(mgr._query_sessions("colab", "", force=True, cancel_slot="primary")["ok"])
+            fetch.assert_not_called()
+
     def _make_pipe_proc(self, before_lines, after_lines=(), *, wait_for_stdin=False, returncode=0):
         stdin_event = threading.Event()
         killed_event = threading.Event()

@@ -125,7 +125,7 @@ class RunSevenPassOneBackendTests(unittest.TestCase):
             return "replacement"
 
         def download(url, target):
-            self.assertEqual([p.read_bytes() for p in target.parent.glob(".submit-*/seg1.mp4")], [b"paid clip"])
+            self.assertEqual([p.read_bytes() for p in self.clip.parent.glob(".submit-*/seg1.mp4")], [b"paid clip"])
             saved = film.Job(self.out).state["segs"]["0"]
             self.assertEqual((saved["task"], saved["media_task"]), ("replacement", "replacement"))
             target.write_bytes(b"replacement clip")

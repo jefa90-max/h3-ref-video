@@ -2,14 +2,16 @@
 import io
 import json
 import os
+from struct import pack
 import tempfile
 import unittest
 import urllib.error
+from zlib import crc32
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from h3ref import control, film, frames
 from workbench import storyboard
@@ -31,6 +33,21 @@ class FrameBatch(unittest.TestCase):
         return {"aspect": "9:16", "shots": [
             {"start": index * 2, "end": (index + 1) * 2, "action": f"Object {index} moves"}
             for index in range(4)]}
+
+    def test_oversized_frame_is_rejected_before_pixel_decode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame.png"
+            Image.new("RGB", (32, 32)).save(path)
+            self.assertTrue(frames.is_valid_image(path))
+            original = path.read_bytes()
+            for width, height in ((16385, 1), (1, 16385), (8192, 4097)):
+                with self.subTest(width=width, height=height):
+                    # PNG's header carries the dimensions independently of the compressed pixels.
+                    header = b"IHDR" + pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+                    path.write_bytes(original[:12] + header + pack(">I", crc32(header)) + original[33:])
+                    with patch.object(PngImagePlugin.PngImageFile, "load",
+                                      side_effect=AssertionError("oversized image reached pixel decode")):
+                        self.assertFalse(frames.is_valid_image(path))
 
     def test_pause_after_submission_marker_clears_attempt_before_create(self):
         saved = {}

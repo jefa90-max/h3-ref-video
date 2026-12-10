@@ -1,6 +1,7 @@
 """Offline regressions for Run 7 Pass 2 paid media recovery."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -14,7 +15,7 @@ from unittest import mock
 
 from PIL import Image
 
-from h3ref import config, control, film, frames, http, media, rh
+from h3ref import check, comfy, config, control, film, frames, http, media, rh
 from scripts import prepare_downgrade
 from workbench import jobs, segments, storyboard
 from workbench.inputs import InputError
@@ -71,11 +72,191 @@ class PaidMediaRecoveryTests(unittest.TestCase):
     def generate(self):
         return film._generate_segment(self.job, self.script, {"idx": 0, "seconds": 8}, [], reference_paths=[])
 
-    def one(self):
+    def one(self, *, check_subtitles=False):
         spec = importlib.util.spec_from_file_location("h3_cli_r7p2", Path(__file__).parents[1] / "h3ref.py")
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
-        cli._cmd_one_locked(SimpleNamespace(image=[], seed=1, seconds=8, aspect="9:16", check=False), self.out)
+        cli._cmd_one_locked(SimpleNamespace(image=[], seed=1, seconds=8, aspect="9:16", check=check_subtitles), self.out)
+
+    def test_bound_video_download_keeps_old_clip_until_durable_publication(self):
+        for provider, backend, tail in (("runninghub", http, None),
+                                        ("comfyui", comfy, self.clip.with_suffix(".jpg"))):
+            with self.subTest(provider=provider):
+                self.clip.write_bytes(b"old clip")
+
+                def download(_, target):
+                    target.write_bytes(b"new clip")
+                    self.assertEqual(self.clip.read_bytes(), b"old clip")
+                    self.assertEqual(target.parent.parent, self.clip.parent)
+
+                with mock.patch.object(backend, "download", side_effect=download), \
+                     mock.patch.object(control, "publish_staged_regular_file",
+                                       wraps=control.publish_staged_regular_file) as publish:
+                    film._publish_video_download("fixture", self.clip, key="0", provider=provider, tail=tail)
+                publish.assert_called_once()
+                self.assertEqual(self.clip.read_bytes(), b"new clip")
+                self.assertEqual(list(self.clip.parent.glob(".video-*")), [])
+
+    def test_bound_video_download_rejects_symlinked_parent(self):
+        linked = self.out / "linked"
+        self.symlink_or_skip(linked, self.clip.parent)
+        with mock.patch.object(http, "download", side_effect=lambda _, target: target.write_bytes(b"clip")), \
+             self.assertRaises(OSError):
+            film._publish_video_download("fixture", linked / self.clip.name, key="0", provider="runninghub")
+        self.assertFalse(self.clip.exists())
+
+    def test_one_recovers_published_download_without_provider(self):
+        clip = self.out / "clip.mp4"
+        clip.write_bytes(b"published clip")
+        for drain in ("0", "1"):
+            with self.subTest(drain=drain):
+                billing = {"cny": 1.5, "coins": 3, "run_s": 4, "billing_complete": drain == "0"}
+                jobs.write_json(self.job.file, {
+                    "file": None, "task": "paid", "media_task": "paid", "phase": "download", **billing,
+                })
+                with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": drain}), \
+                     mock.patch.object(rh, "poll", side_effect=AssertionError("local recovery must not poll")), \
+                     mock.patch.object(media, "duration", return_value=8) as duration:
+                    self.one()
+                duration.assert_called_once_with(clip, require_video=True)
+                saved = json.loads(self.job.file.read_text())
+                self.assertEqual({field: saved[field] for field in billing}, billing)
+                self.assertEqual(saved["file"], str(clip))
+                self.assertNotIn("phase", saved)
+                self.assertNotIn("media_task", saved)
+
+    def test_one_removes_corrupt_download_before_polling_again(self):
+        clip = self.out / "clip.mp4"
+        clip.write_bytes(b"corrupt clip")
+        jobs.write_json(self.job.file, {
+            "file": None, "task": "paid", "media_task": "paid", "phase": "download",
+            "cny": 1, "billing_complete": True, "billed_task": "paid",
+        })
+
+        def poll(task):
+            self.assertFalse(clip.exists())
+            return {"state": "done", "cny": 1, "url": "fixture"}
+
+        with mock.patch.object(rh, "poll", side_effect=poll), \
+             mock.patch.object(http, "download", side_effect=lambda _, target: target.write_bytes(b"valid clip")), \
+             mock.patch.object(media, "duration", side_effect=[0, 8]):
+            self.one()
+        self.assertEqual(clip.read_bytes(), b"valid clip")
+        self.assertEqual(json.loads(self.job.file.read_text())["cny"], 1)
+
+    def test_one_resumes_paused_subtitle_check_after_video_completion(self):
+        clip = self.out / "clip.mp4"
+        clip.write_bytes(b"published clip")
+        jobs.write_json(self.job.file, {"file": str(clip), "task": "paid", "cny": 1})
+        result = {"burned_text": True, "text": "fixture subtitle"}
+        output = io.StringIO()
+        with mock.patch.object(config, "SUBTITLE_CHECKS_ENABLED", True), \
+             mock.patch.object(rh, "poll", side_effect=AssertionError("finished video must not poll")), \
+             mock.patch.object(check, "subtitles", side_effect=[control.JobPaused(), result]) as subtitles, \
+             redirect_stdout(output):
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "1"}):
+                self.one(check_subtitles=True)
+                subtitles.assert_not_called()
+            with mock.patch.dict(os.environ, {"H3_DRAIN_ONLY": "0"}):
+                with self.assertRaises(control.JobPaused):
+                    self.one(check_subtitles=True)
+                self.assertNotIn("subtitles", json.loads(self.job.file.read_text()))
+                self.one(check_subtitles=True)
+                self.one(check_subtitles=True)
+        self.assertEqual(subtitles.call_count, 2)
+        self.assertEqual(json.loads(self.job.file.read_text())["subtitles"], result)
+        self.assertIn("fixture subtitle", output.getvalue())
+
+    def test_downgrade_holds_distinct_historical_locks_even_with_zero_inodes(self):
+        runner = self.runner(operation="pipeline")
+        historical = []
+        for status in ("succeeded", "failed", "interrupted"):
+            out = self.out / status
+            (out / "inputs").mkdir(parents=True)
+            (out / "inputs/worker.lock").touch()
+            runner.save({"id": status, "kind": "one", "status": status, "output_dir": str(out)})
+            historical.append(out)
+        for name in ("no-inputs", "no-lock"):
+            out = self.out / name
+            out.mkdir()
+            if name == "no-lock":
+                (out / "inputs").mkdir()
+            runner.save({"id": name, "kind": "one", "status": "succeeded", "output_dir": str(out)})
+
+        signature = prepare_downgrade._inputs_signature
+        writes = []
+
+        def zero_inode(out):
+            state, identity = signature(out)
+            return state, (identity[0], 0) if identity else None
+
+        def write(path, record):
+            writes.append([prepare_downgrade._probe_downgrade_worker_lock(out) for out in historical])
+            jobs.write_json(path, record)
+
+        with mock.patch.object(prepare_downgrade, "_inputs_signature", side_effect=zero_inode), \
+             mock.patch.object(prepare_downgrade, "write_json", side_effect=write):
+            self.assertEqual(prepare_downgrade.prepare_downgrade(runner.storage), (1, ["job"], []))
+        self.assertEqual(writes, [["held", "held", "held"]])
+        self.assertFalse((self.out / "no-lock/inputs/worker.lock").exists())
+        self.assertFalse((self.out / "no-inputs/inputs").exists())
+
+    def test_downgrade_revalidates_historical_state_after_locking(self):
+        runner = self.runner(operation="pipeline")
+        out = self.out / "historical"
+        (out / "inputs").mkdir(parents=True)
+        (out / "inputs/worker.lock").touch()
+        runner.save({"id": "historical", "kind": "one", "status": "succeeded", "output_dir": str(out)})
+        inspect = prepare_downgrade._inspect_one
+
+        def inspect_after_change(out_dir, record):
+            fingerprint = inspect(out_dir, record)
+            if not (out_dir / "state.json").exists():
+                jobs.write_json(out_dir / "state.json", {"h3": "changed after preflight"})
+            return fingerprint
+
+        with mock.patch.object(prepare_downgrade, "_inspect_one", side_effect=inspect_after_change):
+            count, ids, blockers = prepare_downgrade.prepare_downgrade(runner.storage)
+        self.assertEqual((count, ids), (0, []))
+        self.assertIn("state or request changed after preflight", str(blockers))
+        self.assertEqual(json.loads((runner.storage / "jobs/job.json").read_text())["status"], "paused")
+
+    def test_downgrade_rolls_back_if_historical_lock_appears_during_conversion(self):
+        runner = self.runner(operation="pipeline")
+        out = self.out / "historical"
+        (out / "inputs").mkdir(parents=True)
+        runner.save({"id": "historical", "kind": "one", "status": "succeeded", "output_dir": str(out)})
+        record_path = runner.storage / "jobs/job.json"
+        original = record_path.read_bytes()
+
+        def write(path, record):
+            jobs.write_json(path, record)
+            (out / "inputs/worker.lock").touch()
+
+        with mock.patch.object(prepare_downgrade, "write_json", side_effect=write):
+            count, ids, blockers = prepare_downgrade.prepare_downgrade(runner.storage)
+        self.assertEqual((count, ids), (0, []))
+        self.assertIn("historical", str(blockers))
+        self.assertEqual(record_path.read_bytes(), original)
+
+    def test_downgrade_refuses_conversion_if_historical_lock_exceeds_fd_limit(self):
+        runner = self.runner(operation="pipeline")
+        out = self.out / "historical"
+        (out / "inputs").mkdir(parents=True)
+        (out / "inputs/worker.lock").touch()
+        runner.save({"id": "historical", "kind": "one", "status": "succeeded", "output_dir": str(out)})
+        acquire = prepare_downgrade._acquire_downgrade_lock
+
+        def acquire_with_limit(out_dir, **kwargs):
+            if out_dir == out:
+                raise OSError(errno.EMFILE, "historical lock exceeds descriptor limit")
+            return acquire(out_dir, **kwargs)
+
+        with mock.patch.object(prepare_downgrade, "_acquire_downgrade_lock", side_effect=acquire_with_limit):
+            count, ids, blockers = prepare_downgrade.prepare_downgrade(runner.storage)
+        self.assertEqual((count, ids), (0, []))
+        self.assertIn("historical", str(blockers))
+        self.assertEqual(json.loads((runner.storage / "jobs/job.json").read_text())["status"], "paused")
 
     def test_invalid_paid_segment_metrics_are_unreadable(self):
         for metric in ("coins", "run_s"):
@@ -277,6 +458,35 @@ class PaidMediaRecoveryTests(unittest.TestCase):
                     self.assertEqual((count, ids), (0, []))
                     self.assertRegex(str(blockers), "unknown submission")
                     self.assertEqual({p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()}, before)
+
+    # Value: protects=scripts/prepare_downgrade.py _inspect_one submission_unknown-with-task gate and segment=True coins/run_s validation in _inspect_one and _inspect_film segment-edit.json:previous; fails_when=_inspect_one skips submission_unknown when task is present or _check_record_billing omits segment=True allowing corrupt coins/run_s through downgrade; why_new=existing test_r7p2_backend.py downgrade tests only cover film live/staged segs and never exercise _inspect_one submission_unknown+task, _inspect_one invalid coins/run_s, or segment-edit.json:previous invalid coins/run_s; seam=none; no_claim=older release runtime execution after downgrade
+    def test_downgrade_refuses_one_submission_unknown_and_invalid_segment_metrics(self):
+        one_clip = self.out / "clip.mp4"
+        one_clip.write_bytes(b"settled clip")
+        jobs.write_json(self.job.file, {"task": "paid", "cny": 1, "coins": 0, "run_s": 0})
+        self.assertIsInstance(prepare_downgrade._inspect_one(self.out, {"status": "paused"}), bytes)
+        jobs.write_json(self.job.file, {"task": "paid", "submission_unknown": True, "cny": 1})
+        with self.assertRaisesRegex(ValueError, "single-clip paid task state is incomplete"):
+            prepare_downgrade._inspect_one(self.out, {"status": "paused"})
+        for metric in ("coins", "run_s"):
+            with self.subTest(scope="one", metric=metric):
+                jobs.write_json(self.job.file, {"task": "paid", "cny": 1, metric: -5})
+                with self.assertRaisesRegex(ValueError, "state.json"):
+                    prepare_downgrade._inspect_one(self.out, {"status": "paused"})
+        one_clip.unlink()
+        runner = self.runner(operation="pipeline")
+        record = runner.records["job"]
+        jobs.write_json(self.job.file, {"segs": {}, "frames": {}})
+        film.Job(self.out / "inputs/segment-edit").save()
+        jobs.write_json(self.out / "inputs/segment-edit.json",
+                        {"revision": "edit", "number": 1, "previous": {"cny": 1, "coins": 0, "run_s": 0}})
+        self.assertIsInstance(prepare_downgrade._inspect_film(self.out, record), tuple)
+        for metric in ("coins", "run_s"):
+            with self.subTest(scope="segment-edit:previous", metric=metric):
+                jobs.write_json(self.out / "inputs/segment-edit.json",
+                                {"revision": "edit", "number": 1, "previous": {"cny": 1, metric: -5}})
+                with self.assertRaisesRegex(ValueError, "inputs/segment-edit.json:previous"):
+                    prepare_downgrade._inspect_film(self.out, record)
 
     def test_bounded_report_redacts_overlapping_credentials(self):
         report = self.out / "report.txt"
