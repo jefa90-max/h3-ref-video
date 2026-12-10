@@ -618,23 +618,15 @@ class DirectoriesPackagingAndPerfTest(unittest.TestCase):
                                 pass
 
                     fake_msvcrt = SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=MagicMock(side_effect=PermissionError(13, "Permission denied")))
-                    orig_open = Path.open
-                    def mandatory_locked_open(p, mode="r", *a, **kw):
-                        real_fh = orig_open(p, mode, *a, **kw)
-                        if p.name != "server.lock":
-                            return real_fh
-                        fh = MagicMock(wraps=real_fh)
-                        fh.__enter__.return_value = fh
-                        fh.__exit__.side_effect = lambda *exc: real_fh.__exit__(*exc)
-                        fh.read.side_effect = PermissionError(13, "Permission denied")
-                        return fh
                     nt_lock_dir = root / "nt-lock"
-                    with patch.object(instance_mod, "os", SimpleNamespace(name="nt", SEEK_END=os.SEEK_END)), \
-                         patch.dict("sys.modules", {"msvcrt": fake_msvcrt}), \
-                         patch.object(Path, "open", mandatory_locked_open):
+                    locked_read = MagicMock(side_effect=PermissionError(13, "Permission denied"))
+                    nt_os = SimpleNamespace(**{**vars(os), "name": "nt", "read": locked_read})
+                    with patch.object(instance_mod, "os", nt_os), \
+                         patch.dict("sys.modules", {"msvcrt": fake_msvcrt}):
                         with self.assertRaises(SystemExit):
                             with single_instance(nt_lock_dir):
                                 pass
+                    locked_read.assert_not_called()
 
                     # Demo run produces demo-film.json, demo-frames.json, seg1-last.jpg, and report.md
                     from workbench import demo
@@ -1325,7 +1317,7 @@ class DirectoriesPackagingAndPerfTest(unittest.TestCase):
             fjob.put("segs", "0", revision="orig1", file=str(job_out / "clips" / "seg1.mp4"), cny=0.1, zh="s1", h3="h3-1")
             from workbench.storyboard import review_state
             (job_out / "inputs" / "segment-edit.json").write_text(
-                json.dumps({"number": 1, "revision": "revdead", "applied": False, "previous": {"revision": "orig1"}, "prompt": "retry s1", "prompt_format": "source"}),
+                json.dumps({"number": 1, "revision": "revdead", "applied": False, "previous": fjob.state["segs"]["0"], "prompt": "retry s1", "prompt_format": "source"}),
                 encoding="utf-8",
             )
             (job_out / "inputs" / "segment-revdead" / "state.json").write_text(

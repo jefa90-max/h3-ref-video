@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 import uuid
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-from . import config, http, rh
+from . import config, control, http, rh
 from .i18n import message
 
 SAVE, PROMPT, DURATION, LENGTH, SIZE, SAMPLER, STEPS, SEED, CLIP = "92", "138", "132", "131", "136", "123", "124", "129", "128"
@@ -106,14 +107,17 @@ def endpoint_label(base_url: str) -> str:
     cleaned = str(base_url or "").strip()
     if not cleaned:
         return ""
-    parts = urlsplit(cleaned)
-    host = parts.hostname or cleaned
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
     try:
         port = parts.port
     except ValueError:
         port = None
     default_port = 443 if parts.scheme.lower() == "https" else 80 if parts.scheme.lower() == "http" else None
-    if port and port != default_port:
+    if host and port and port != default_port:
         return f"{host}:{port}"
     return host
 
@@ -145,11 +149,17 @@ def assert_resume_endpoint_key_allowed(
     *,
     expected_key_fp: str | None = None,
     environ=None,
+    allow_invalid_config: bool = False,
 ) -> None:
     """Block sending a rotated/new COMFYUI_API_KEY to a previously removed remote endpoint."""
     if not endpoint_url:
         return
-    vcfg = config.video_settings(environ)
+    try:
+        vcfg = config.video_settings(environ)
+    except ValueError:
+        if not (allow_invalid_config or (environ is None and os.environ.get("H3_DRAIN_ONLY") == "1")):
+            raise
+        vcfg = config.video_settings(config.drain_video_env(environ))
     key = key_for_endpoint(endpoint_url, vcfg["comfyui_api_key"])
     if not key:
         return
@@ -272,13 +282,17 @@ def upload_many(
         call_kwargs["base_url"] = base_url
     if api_key is not None:
         call_kwargs["api_key"] = api_key
+    checker = control.active_pause_checker()
     if len(unique_paths) == 1:
         only_key, only_path = next(iter(unique_paths.items()))
         uploaded = {only_key: upload(only_path, **call_kwargs)}
     else:
+        def _upload_one(p):
+            with control.admission_scope(checker):
+                return upload(p, **call_kwargs)
         workers = max(1, min(int(max_workers), len(unique_paths)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {k: pool.submit(upload, p, **call_kwargs) for k, p in unique_paths.items()}
+            futures = {k: pool.submit(_upload_one, p) for k, p in unique_paths.items()}
             uploaded = {k: fut.result() for k, fut in futures.items()}
     return [uploaded[k] for k in keys]
 
@@ -401,7 +415,13 @@ def estimate_cny(seconds: float) -> float:
     return 0.0
 
 
-def submit(g: dict, *, base_url: str | None = None, api_key: str | None = None) -> str:
+def submit(
+    g: dict,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    should_pause=None,
+) -> str:
     base, key = _resolve_endpoint(base_url, api_key)
     try:
         out = http.request(
@@ -411,6 +431,7 @@ def submit(g: dict, *, base_url: str | None = None, api_key: str | None = None) 
             timeout=90,
             tries=1,
             extra_headers=_headers(),
+            should_pause=should_pause,
         )
     except http.HTTPResponseError as exc:
         if _is_ngrok_offline_error(exc):
@@ -447,14 +468,31 @@ def submit_with_retry(
     record_submission=None,
     base_url: str | None = None,
     api_key: str | None = None,
+    should_pause=None,
 ) -> str:
     """Submit prompt to ComfyUI; never auto-retry ambiguous network failures."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
+    control.check_pause(should_pause=checker)
     if record_submission:
         record_submission(True)
     try:
+        control.check_pause(should_pause=checker)
+    except control.JobPaused:
+        if record_submission:
+            record_submission(False)
+        raise
+    try:
         if base_url is None and api_key is None:
-            return submit(g)
-        return submit(g, base_url=base_url, api_key=api_key)
+            if checker is None:
+                return submit(g)
+            return submit(g, should_pause=checker)
+        if checker is None:
+            return submit(g, base_url=base_url, api_key=api_key)
+        return submit(g, base_url=base_url, api_key=api_key, should_pause=checker)
+    except (control.JobPaused, config.MissingConfiguration, ValueError) as exc:
+        if record_submission and not isinstance(exc, json.JSONDecodeError):
+            record_submission(False)
+        raise
     except RuntimeError as exc:
         if (isinstance(exc, SubmissionRejected) or _is_tunnel_offline_error(exc)) and record_submission:
             record_submission(False)
@@ -715,7 +753,7 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
                 blips = _TRANSIENT_COUNTS.get((base, task), 0) + 1
                 if blips <= 3:
                     _TRANSIENT_COUNTS[(base, task)] = blips
-                    return {"state": "running", "queued": False}
+                    return {"state": "running", "queued": False, "unconfirmed": True}
                 _TRANSIENT_COUNTS.pop((base, task), None)
         raise
     if not isinstance(hist, dict):
@@ -759,7 +797,7 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
                 blips = _TRANSIENT_COUNTS.get((base, task), 0) + 1
                 if blips <= 3:
                     _TRANSIENT_COUNTS[(base, task)] = blips
-                    return {"state": "running", "queued": False}
+                    return {"state": "running", "queued": False, "unconfirmed": True}
                 _TRANSIENT_COUNTS.pop((base, task), None)
         raise
     if not isinstance(q, dict):
@@ -790,12 +828,17 @@ def poll(task: str, *, base_url: str | None = None, api_key: str | None = None) 
             _MISSING_COUNTS.pop((base, task), None)
             return {"state": "failed", "error": message("comfy_prompt_lost", task=task), "prompt_lost": True}
         _MISSING_COUNTS[(base, task)] = misses
-    return {"state": "running", "queued": False}
+    return {"state": "running", "queued": False, "unconfirmed": True}
 
 
 def download(url: str, out: Path, *, api_key: str | None = None) -> Path:
     raw_key = api_key.strip() if api_key is not None else config.comfy_key()
     return http.download(url, out, key=key_for_endpoint(url, raw_key), extra_headers=_headers())
+
+
+def valid_system_stats(payload: object) -> bool:
+    devices = payload.get("devices") if isinstance(payload, dict) else None
+    return isinstance(devices, list) and all(isinstance(device, dict) for device in devices)
 
 
 def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float = 12.0) -> dict:
@@ -866,7 +909,7 @@ def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float 
             "queue_running": 0,
             "queue_pending": 0,
         }
-    if isinstance(st_code, int) and st_code >= 400:
+    if (isinstance(st_code, int) and st_code >= 400) or not valid_system_stats(stats):
         return {
             "url": base,
             "label": label,
@@ -889,7 +932,7 @@ def probe_endpoint(base_url: str, api_key: str | None = None, *, timeout: float 
         pass
     devices = [
         {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-        for d in (stats.get("devices") or []) if isinstance(d, dict)
+        for d in stats["devices"]
     ]
     return {
         "url": base,
@@ -991,10 +1034,19 @@ class ComfyNodePool:
         with self._cond:
             self._cond.notify_all()
 
-    def acquire(self, *, exclude: set[str] | None = None, abort: threading.Event | None = None) -> str:
+    def acquire(
+        self,
+        *,
+        exclude: set[str] | None = None,
+        abort: threading.Event | None = None,
+        should_pause=None,
+    ) -> str:
+        checker = should_pause if should_pause is not None else control.active_pause_checker()
         excluded = set(exclude or ())
         with self._cond:
             while True:
+                if checker is not None and checker():
+                    raise control.JobPaused()
                 if abort is not None and abort.is_set():
                     raise DispatchAbortedError("Segment dispatch aborted")
                 candidates = [u for u in self._order if u not in self._unhealthy and u not in excluded]
@@ -1007,7 +1059,7 @@ class ComfyNodePool:
                         self._busy.add(cand)
                         self._rr_index = (self._rr_index + offset + 1) % max(1, n)
                         return cand
-                self._cond.wait(timeout=0.5 if abort is not None else None)
+                self._cond.wait(timeout=0.5 if (abort is not None or checker is not None) else None)
 
     def release(self, base_url: str) -> None:
         if not base_url:
@@ -1039,9 +1091,11 @@ def account() -> dict:
         q = http.request(f"{base}/queue", key, timeout=20, tries=3, extra_headers=hdrs)
         if any(isinstance(d.get("_http_status"), int) and d["_http_status"] >= 400 for d in (stats, q) if isinstance(d, dict)):
             raise RuntimeError(f"ComfyUI status check failed: {json.dumps(stats, ensure_ascii=False)[:200]}")
+        if not valid_system_stats(stats):
+            raise RuntimeError("ComfyUI returned malformed system statistics")
         devices = [
             {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-            for d in (stats.get("devices") or []) if isinstance(d, dict)
+            for d in stats["devices"]
         ]
         return {
             "provider": "comfyui",

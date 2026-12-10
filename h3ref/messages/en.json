@@ -5,6 +5,9 @@
   "submission_exhausted": "RunningHub submission {attempt}/{limit} failed; stopped after {limit} attempts: {reason}. Resume this task after the issue is resolved.",
   "submission_failed": "RunningHub submission failed: {reason}",
   "submission_unknown": "The previous submission result for segment {number} is unknown. Automatic resubmission is blocked to avoid duplicate charges. Check the task in RunningHub before restoring the local task record: {path}",
+  "film_redo_deferred": "Regeneration deferred for segments {segments}. After the pending tasks settle, run --redo again.",
+  "media_invalid_video_dimensions": "Invalid video dimensions {width}x{height}: {path}",
+  "film_assembly_cleanup_failed": "Could not clean up stale assembly files at {path}. {detail}",
   "film_assembly_start": "All {count} clips are ready. Assembling the full video…",
   "film_assembly_done": "Full video saved and ready to preview: {path}",
   "subtitle_check_help": "Always check for burned subtitles after generation",
@@ -12,6 +15,7 @@
   "subtitle_check_start": "Checking subtitles for clip {number}/{total}…",
   "subtitle_check_done": "Subtitle check finished for clip {number}.",
   "subtitle_check_failed": "Subtitle check could not finish for clip {number}; continuing: {error}",
+  "one_burned_subtitles": "Burned-in subtitles or text detected: {text}. Try another --seed or remove that line of dialogue.",
   "frame_moderation_failed": "Frame content review failed. Automatic retries are blocked. Edit the prompt and manually regenerate this frame. Original error: {reason}",
   "frames_partial": "All other frames have been processed. {count} failed frames are saved for manual repair. Complete the storyboard before generating video.",
   "frame_output_missing": "Frame output is missing: {path}",
@@ -76,6 +80,7 @@
   "colab_orphan_blocked": "Detected orphaned remote Colab session(s) ({sessions}); blocked allocating another GPU runtime to prevent double billing. Inspect or release them in Colab first.",
   "colab_drive_timeout": "Timed out waiting for Google Drive authorization ({seconds}s); cancelled mount. Click Start again and complete browser consent.",
   "colab_start_failed": "Failed to start ComfyUI on Colab: {reason}",
+  "colab_sessions_stdout_busy": "Colab session queries are paused while a detached process still holds the previous query's output pipe open.",
   "colab_provision_retry": "[provision] Attempt {attempt}/{total} to allocate {gpu} failed ({reason}); retrying in {seconds}s…",
   "colab_provision_exhausted": "Failed to allocate Colab {gpu} after {attempts} attempts ({reason}); Google Colab may be temporarily out of capacity. Retry later or switch GPU tier.",
   "colab_tunnel_unready": "Remote bootstrap finished, but /system_stats did not respond HTTP 200.",
@@ -150,5 +155,6 @@
   "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG.",
   "dialogue_raw_shot": "{shot} (JSON #{raw_shot})",
   "dialogue_source_changed": "The current script differs from the original source. This estimate uses the current script. The original snapshot is preserved.",
-  "dialogue_arguments_invalid": "Use preflight --film <path|-> [--json] [--fail-on-warn]."
+  "dialogue_arguments_invalid": "Use preflight --film <path|-> [--json] [--fail-on-warn].",
+  "job_paused_exit": "Paused before dispatching new paid work; completed assets and accepted task IDs are saved in state.json for safe resume."
 }

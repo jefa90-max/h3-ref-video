@@ -5,13 +5,15 @@ miniature prop stays miniature, a prop stays where the script put it. Each frame
 references without using other generated frames.
 """
 import json
+import math
+import os
 import re
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from . import config, http, media, rewrite, staging
+from . import config, control, http, media, rewrite, staging
 from .i18n import message
 
 ORIENT = {"9:16": "竖屏", "16:9": "横屏", "1:1": "方形"}
@@ -63,6 +65,8 @@ def _extract_composition_json_text(raw_reply: str) -> str:
 NON_RETRYABLE_STATUSES = {400, 401, 402, 403, 404, 405, 413, 422, 429}
 FATAL_COMPOSITION_STATUSES = {401, 402, 403, 404, 429}
 MAX_POLL_ATTEMPTS = 600
+MAX_IMAGE_DIMENSION = 16384
+MAX_IMAGE_PIXELS = 33_554_432
 
 
 class ContentPolicyError(SubmissionRejected):
@@ -76,8 +80,12 @@ def is_moderation_error(error) -> bool:
 
 
 def task_pending(record) -> bool:
-    return bool(record.get("task") and record.get("error")
-                and not record.get("task_failed") and not record.get("moderation_error"))
+    return bool(
+        record.get("task")
+        and not record.get("task_failed")
+        and not record.get("moderation_error")
+        and (record.get("error") or not record.get("file"))
+    )
 
 
 def without_anchor_reference(text: str) -> str:
@@ -102,8 +110,10 @@ COMPOSITION_RULES = (
 
 def describe_composition(film: dict, shot: dict, *, previous_composition: dict | None = None,
                          known_scenes: dict | None = None, locked_looks: dict[str, str] | None = None,
-                         max_retries: int = 3, rules_override: str | None = None, infer=None) -> dict:
+                         max_retries: int = 3, rules_override: str | None = None, infer=None,
+                         should_pause=None) -> dict:
     """Describe only this shot's opening image, using earlier shots for continuity."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     shots = film.get("shots") or [shot]
     number = shots.index(shot) + 1
     visible = lambda item: {key: item.get(key, "") for key in ("camera", "action", "line")}
@@ -120,10 +130,11 @@ def describe_composition(film: dict, shot: dict, *, previous_composition: dict |
         key = config.llm_key()
 
         def infer(messages):
+            req_kw = {"should_pause": checker} if checker is not None else {}
             return http.request(llm["base_url"] + "/chat/completions", key,
                                 {"model": llm["composition_model"], "messages": messages,
                                  "max_tokens": 8000, "stream": False},
-                                timeout=600, tries=1)
+                                timeout=600, tries=1, **req_kw)
 
     base_messages = [{"role": "system", "content": COMPOSITION_RULES if rules_override is None else rules_override},
                      {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
@@ -131,6 +142,7 @@ def describe_composition(film: dict, shot: dict, *, previous_composition: dict |
     attempts = max(1, int(max_retries) + 1)
     last_error = ""
     for _ in range(attempts):
+        control.check_pause(should_pause=checker)
         out = infer(base_messages + retry_messages)
         http_status = out.get("_http_status") if isinstance(out, dict) else None
         if isinstance(out, dict) and ((isinstance(http_status, int) and http_status >= 400)
@@ -265,20 +277,28 @@ def _upload(path: Path) -> str:
     return url
 
 
-def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: None) -> str:
+def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: None, should_pause=None) -> str:
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     if len(refs) > config.MAX_IMAGES:
         raise SubmissionRejected(message("frame_too_many_refs", count=len(refs), limit=config.MAX_IMAGES))
-    with tempfile.TemporaryDirectory() as tmp:
+    control.check_pause(should_pause=checker)
+    with tempfile.TemporaryDirectory() as tmp, control.admission_scope(checker):
         urls = [_upload(media.shrink(Path(p), Path(tmp) / f"ref{i}.jpg")) for i, p in enumerate(refs)]
     body = {"model": config.IMAGE_MODEL, "prompt": text, "size": aspect, "resolution": config.IMAGE_RESOLUTION,
             "quality": config.IMAGE_QUALITY, "n": 1}
     if urls:
         body["image_urls"] = urls
     key = config.apimart_key()
+    control.check_pause(should_pause=checker)
     before_submit()
     try:
+        control.check_pause(should_pause=checker)
+    except control.JobPaused:
+        raise
+    req_kw = {"should_pause": checker} if checker is not None else {}
+    try:
         # A rejected submission must reach the caller before any HTTP-level retry.
-        out = http.request(config.APIMART_BASE + "/images/generations", key, body, tries=1)
+        out = http.request(config.APIMART_BASE + "/images/generations", key, body, tries=1, **req_kw)
     except RuntimeError as exc:
         if is_moderation_error(exc):
             raise ContentPolicyError(str(exc)) from exc
@@ -300,6 +320,16 @@ def submit(text: str, refs: list[Path], aspect: str, *, before_submit=lambda: No
     return task
 
 
+def finite_nonnegative_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 def poll(task: str) -> dict:
     """{state: running|done|failed, url, cny, error}; APIMart reports cost in US dollars."""
     try:
@@ -308,7 +338,7 @@ def poll(task: str) -> dict:
         if is_moderation_error(exc):
             raise ContentPolicyError(str(exc)) from exc
         if exc.status_code == 404:
-            return {"state": "failed", "error": str(exc), "moderation_failed": False}
+            return {"state": "failed", "error": str(exc), "moderation_failed": False, "expired": True}
         raise
     except RuntimeError as exc:
         if is_moderation_error(exc):
@@ -324,7 +354,8 @@ def poll(task: str) -> dict:
         if is_moderation_error(st.get("error") or out):
             raise ContentPolicyError(json.dumps(st, ensure_ascii=False))
         if http_status == 404:
-            return {"state": "failed", "error": json.dumps(out, ensure_ascii=False)[:300], "moderation_failed": False}
+            return {"state": "failed", "error": json.dumps(out, ensure_ascii=False)[:300],
+                    "moderation_failed": False, "expired": True}
         raise RuntimeError(f"APIMart poll HTTP {http_status}: {json.dumps(out, ensure_ascii=False)[:260]}")
     bad_code = isinstance(out.get("code"), int) and out["code"] not in (0, 200)
     gateway_error = not has_data and not st.get("id") and raw_status == "error"
@@ -337,13 +368,24 @@ def poll(task: str) -> dict:
             err_code = err_payload.get("code") if isinstance(err_payload, dict) else out.get("code")
             detail = json.dumps(err_payload, ensure_ascii=False) if isinstance(err_payload, dict) else str(err_payload)
             low_detail = detail.lower()
-            if err_code in (404, "not_found", "task_not_found") or any(
-                tok in low_detail for tok in ("not exist", "not found", "cancelled", "canceled", "expired")
-            ):
-                return {"state": "failed", "error": detail[:300], "moderation_failed": False}
+            expired = err_code in (404, "not_found", "task_not_found") or any(
+                tok in low_detail for tok in ("not exist", "not found", "expired")
+            )
+            if expired or "cancelled" in low_detail or "canceled" in low_detail:
+                return {"state": "failed", "error": detail[:300], "moderation_failed": False, "expired": expired}
             raise RuntimeError(f"APIMart poll transient/auth error: {detail[:300]}")
+        return {"state": "running", "cny": None, "unconfirmed": True}
     usd = st.get("cost")
-    res = {"state": "running", "cny": round(float(usd) * config.USD_CNY, 4) if usd is not None else None}
+    cny_val = None
+    if usd is not None and not isinstance(usd, bool):
+        try:
+            usd_f = float(usd)
+            cny_raw = usd_f * config.USD_CNY
+            if math.isfinite(usd_f) and math.isfinite(cny_raw) and usd_f >= 0 and cny_raw >= 0:
+                cny_val = round(cny_raw, 4)
+        except (TypeError, ValueError, OverflowError):
+            cny_val = None
+    res = {"state": "running", "cny": cny_val}
     if st.get("status") == "completed":
         images = (st.get("result") or {}).get("images") or []
         urls = (images[0].get("url") if images else None) or []
@@ -353,36 +395,138 @@ def poll(task: str) -> dict:
     elif st.get("status") in ("failed", "cancelled", "canceled", "expired", "error"):
         err = st.get("error") or {}
         detail = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err or st.get("status"))
-        res.update(state="failed", error=detail, moderation_failed=is_moderation_error(err))
+        res.update(state="failed", error=detail, moderation_failed=is_moderation_error(err),
+                   expired=raw_status == "expired")
     return res
 
 
+def _strict_value_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b or (isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b))
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_value_equal(a[key], b[key]) for key in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_value_equal(left, right) for left, right in zip(a, b))
+    return a == b
+
+
+def is_valid_image(path: Path) -> bool:
+    import struct
+    import zlib
+    from PIL import Image
+
+    try:
+        fd, _ = control.open_safe_regular_file(path.parent, path.name)
+        with os.fdopen(fd, "rb") as source:
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
+                if (not 0 < image.width <= MAX_IMAGE_DIMENSION
+                        or not 0 < image.height <= MAX_IMAGE_DIMENSION
+                        or image.width * image.height > MAX_IMAGE_PIXELS):
+                    return False
+                verified_size = image.size
+                image.verify()
+            source.seek(0)
+            with Image.open(source, formats=["PNG", "JPEG", "WEBP"]) as image:
+                if image.size != verified_size:
+                    return False
+                image.load()
+    except (OSError, SyntaxError, ValueError, EOFError, struct.error, zlib.error, Image.DecompressionBombError):
+        return False
+    return True
+
+
 def draw(text: str, refs: list[Path], aspect: str, out: Path, record=lambda **k: None, task: str | None = None,
-         *, settle=None) -> float:
+         *, settle=None, should_pause=None, published: bool = False, verified_publication: bool = True) -> float | None:
     """Draw one frame to `out`; `record(task=…)` is called with the task id before waiting, so a rerun resumes it.
-    Returns the cost in CNY."""
+    Returns the cost in CNY, or None when the provider could not confirm it.
+    A published but unverified batch image is eligible only for legacy expiry recovery."""
     if not task:
+        submit_kw = {"should_pause": should_pause} if should_pause is not None else {}
+        marked_unknown = False
+
+        def _mark_unknown():
+            nonlocal marked_unknown
+            marked_unknown = True
+            record(submission_unknown=True, submission_attempt=uuid.uuid4().hex)
+
         try:
-            task = submit(text, refs, aspect,
-                          before_submit=lambda: record(submission_unknown=True, submission_attempt=uuid.uuid4().hex))
+            task = submit(text, refs, aspect, before_submit=_mark_unknown, **submit_kw)
         except SubmissionRejected:
             record(submission_unknown=False, submission_attempt=None)
             raise
+        except json.JSONDecodeError:
+            raise
+        except (control.JobPaused, ValueError, config.MissingConfiguration):
+            if marked_unknown:
+                record(submission_unknown=False, submission_attempt=None)
+            raise
     record(task=task, task_failed=False, submission_unknown=False, submission_attempt=None)
     for _ in range(MAX_POLL_ATTEMPTS):
-        st = poll(task)
-        if settle is not None and st["state"] in ("done", "failed"):
-            settle(st.get("cny"))
+        try:
+            st = poll(task)
+        except ContentPolicyError:
+            raise
+        except (RuntimeError, config.MissingConfiguration):
+            if published and verified_publication:
+                return None
+            raise
+        cny = finite_nonnegative_number(st.get("cny"))
+        if settle is not None:
+            if st["state"] == "done":
+                settle(cny)
+            elif st["state"] == "failed" and cny is not None:
+                settle(cny, failed=True)
         if st["state"] == "done":
-            http.download(st["url"], out)
-            return float(st.get("cny") or 0)
+            url = st.get("url")
+            if url:
+                temporary = None
+                try:
+                    if control._has_symlink_ancestor(out.parent) or control.is_reparse_or_symlink(out.parent):
+                        raise OSError(f"Unsafe frame directory: {out.parent}")
+                    fd, name = tempfile.mkstemp(prefix=".frame-", suffix=out.suffix, dir=out.parent)
+                    temporary = Path(name)
+                    os.close(fd)
+                    http.download(url, temporary)
+                    if not is_valid_image(temporary):
+                        raise RuntimeError(f"Invalid replacement frame: {out}")
+                    fd, _ = control.open_safe_regular_file(temporary.parent, temporary.name, writable=os.name == "nt")
+                    try:
+                        control._fsync_fd(fd)
+                    finally:
+                        os.close(fd)
+                    control.move_regular_file(temporary, out)
+                    temporary = None
+                except (RuntimeError, OSError):
+                    if not (published and verified_publication and is_valid_image(out)):
+                        raise
+                else:
+                    control.fsync_directory(out.parent)
+                finally:
+                    if temporary is not None:
+                        try:
+                            control.safe_unlink_child(temporary.parent, temporary.name)
+                        except OSError:
+                            pass
+            elif not (published and verified_publication):
+                raise RuntimeError(message("frame_output_missing", path=out))
+            return cny
         if st["state"] == "failed":
             if st.get("moderation_failed") or is_moderation_error(st.get("error")):
                 error = ContentPolicyError(st.get("error"))
                 record(task_failed=True, moderation_error=error.reason, error=str(error))
                 raise error
+            if published and (verified_publication or (st.get("expired") and cny is None)):
+                return None
             error = "frame failed: " + str(st.get("error"))
             record(task_failed=True, moderation_error=None, error=error)
             raise RuntimeError(error)
+        if not st.get("unconfirmed"):
+            published = False
         time.sleep(6)
+    if published and verified_publication:
+        return None
     raise RuntimeError(f"frame poll timed out for task {task}")

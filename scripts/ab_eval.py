@@ -285,7 +285,7 @@ class Run:
 
         try:
             frames.draw(prompt, references, aspect, path, record=record, task=step.get("task"),
-                        settle=lambda charge: self.journal.record_charge(key, charge))
+                        settle=lambda charge, *, failed=False: self.journal.record_charge(key, charge))
         except frames.ContentPolicyError:
             self.journal.update(key, status="failed", moderation_failed=True)
             return None

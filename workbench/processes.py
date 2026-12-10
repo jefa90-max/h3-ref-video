@@ -38,6 +38,117 @@ def windows_process_alive(pid):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+class _FileTime(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+def windows_boot_filetime() -> int:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(_FileTime)]
+    kernel.GetSystemTimeAsFileTime.restype = None
+    kernel.GetTickCount64.argtypes = []
+    kernel.GetTickCount64.restype = ctypes.c_uint64
+    now = _FileTime()
+    kernel.GetSystemTimeAsFileTime(ctypes.byref(now))
+    return ((int(now.dwHighDateTime) << 32) | int(now.dwLowDateTime)) - kernel.GetTickCount64() * 10_000
+
+
+def windows_process_create_time(pid):
+    """Return 'win:<100ns-FILETIME>' for a live Windows PID, 'inaccessible' on ACCESS_DENIED, or None if dead."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:
+            return None
+        return "inaccessible"
+    try:
+        created, exited, kernel_t, user_t = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+        if not kernel.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_t), ctypes.byref(user_t)
+        ):
+            return "inaccessible"
+        ft = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        return f"win:{ft}"
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def windows_terminate_verified_pid(pid, expected_identity, timeout=5.0):
+    """Terminate a Windows process ONLY after verifying its creation time matches expected_identity."""
+    if not expected_identity or not isinstance(expected_identity, str) or not expected_identity.startswith("win:"):
+        raise PermissionError(f"Refusing to terminate unverified Windows pid={pid}")
+    actual = windows_process_create_time(pid)
+    if actual is None:
+        return
+    if actual == "inaccessible":
+        raise PermissionError(f"Refusing to treat inaccessible Windows pid={pid} as exited")
+    if actual != expected_identity:
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.TerminateProcess.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    # PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:
+            return
+        raise ctypes.WinError(error)
+    try:
+        # Re-verify on the opened handle before terminating to prevent PID-reuse TOCTOU.
+        created, exited, kernel_t, user_t = _FileTime(), _FileTime(), _FileTime(), _FileTime()
+        if not kernel.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_t), ctypes.byref(user_t)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ft = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        if f"win:{ft}" != expected_identity:
+            return
+        if not kernel.TerminateProcess(handle, 1):
+            error = ctypes.get_last_error()
+            # Handle holds SYNCHRONIZE; WaitForSingleObject(handle, 0) detects an already-exited
+            # process even while our open handle keeps its PID pinned in PspCidTable.
+            if kernel.WaitForSingleObject(handle, 0) == 0:
+                return
+            raise ctypes.WinError(error)
+        wait_res = kernel.WaitForSingleObject(handle, int(max(timeout, 0.1) * 1000))
+        if wait_res != 0:
+            raise TimeoutError(f"Timed out waiting for verified Windows pid={pid} to exit")
+    finally:
+        kernel.CloseHandle(handle)
+
+
 class JobBasicLimits(ctypes.Structure):
     _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
                 ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
@@ -79,7 +190,7 @@ def windows_job_api():
 class WindowsJob:
     def __init__(self):
         self.kernel = windows_job_api()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -91,9 +202,12 @@ class WindowsJob:
             raise error
 
     def close_handle(self):
-        if not self.kernel.CloseHandle(self.handle):
-            raise ctypes.WinError(ctypes.get_last_error())
-        self.handle = None
+        with self.lock:
+            if self.handle is None:
+                return
+            if not self.kernel.CloseHandle(self.handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.handle = None
 
     def stop(self, child):
         # Shutdown and the worker's finally block may both reach this method.
@@ -119,11 +233,28 @@ class WindowsJob:
                 time.sleep(0.01)
             self.close_handle()
 
+    def has_active_processes(self):
+        with self.lock:
+            if self.handle is None:
+                return False
+            accounting = JobAccounting()
+            try:
+                if not self.kernel.QueryInformationJobObject(
+                    self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None
+                ):
+                    return True
+                return bool(accounting.ActiveProcesses)
+            except OSError:
+                return True
+
     def wait_for_exit(self, child):
-        child.wait()
-        # A dead worker's descendants may still hold stdout open. Stop the job
-        # independently of the log reader so it can receive EOF and finish.
-        self.stop(child)
+        try:
+            child.wait()
+            # A dead worker's descendants may still hold stdout open. Stop the job
+            # independently of the log reader so it can receive EOF and finish.
+            self.stop(child)
+        except Exception:
+            pass
 
 
 def start_windows_child(argv, **options):

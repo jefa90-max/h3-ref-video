@@ -545,8 +545,9 @@ def _response_status(resp) -> int:
 
 
 def request(url: str, key: str, body: dict | None = None, method: str | None = None, timeout: float = 120, tries: int = 3,
-            extra_headers: dict | None = None) -> dict:
+            extra_headers: dict | None = None, *, should_pause=None) -> dict:
     """POST (with body) or GET; network errors and 5xx retry, 4xx answers come back as they are."""
+    from . import control
     data = json.dumps(body).encode() if body is not None else None
     headers = {"User-Agent": config.UA}
     if data is not None:
@@ -561,6 +562,8 @@ def request(url: str, key: str, body: dict | None = None, method: str | None = N
         req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"), headers=headers)
         req._deadline = time.monotonic() + float(timeout)
         open_fn = _open_fn()
+        if should_pause is not None:
+            control.check_pause(should_pause=should_pause)
         try:
             with open_fn(req, timeout=timeout) as r:
                 raw_text = r.read().decode(errors="replace")
@@ -588,13 +591,18 @@ def request(url: str, key: str, body: dict | None = None, method: str | None = N
                 parsed["_http_status"] = exc.code
                 return parsed
             last = f"{exc.code}: {_summarize_error_body(raw_text, key, limit=200)}"
+        except control.JobPaused:
+            raise
         except Exception as exc:
             error_cls = TransportError if isinstance(exc, urllib.error.URLError) else RuntimeError
             last = _scrub(f"{type(exc).__name__}: {exc}", key)
             if isinstance(exc, (_UnsafeRedirectError, _UnsafeProxyError)):
                 break
         if attempt + 1 < tries:
-            time.sleep(4 * (attempt + 1))
+            if should_pause is not None:
+                control.sleep_interruptible(4 * (attempt + 1), should_pause=should_pause, step=1.0, sleep=time.sleep)
+            else:
+                time.sleep(4 * (attempt + 1))
     raise error_cls(f"{url}: {_scrub(str(last), key)[:300]}")
 
 
@@ -605,6 +613,8 @@ _NON_RETRYABLE_DOWNLOAD_STATUSES = {400, 401, 402, 403, 405, 410, 422}
 def upload(url: str, key: str, path: Path, fields: dict | None = None, timeout: int = 300, *,
            file_field_name: str = "file", filename: str | None = None, extra_headers: dict | None = None) -> dict:
     """Multipart upload via urllib.request so uploads share request()'s OpenSSL and proxy handling without POST redirects."""
+    from . import control
+    pause_check = control.active_pause_checker()
     if urlsplit(url).scheme.lower() not in ("http", "https"):
         raise RuntimeError(f"upload rejected unsafe url: {url[:120]}")
     file_path = Path(path)
@@ -618,6 +628,8 @@ def upload(url: str, key: str, path: Path, fields: dict | None = None, timeout: 
     headers["Content-Type"] = content_type
     last = ""
     for attempt in range(4):
+        if pause_check is not None:
+            control.check_pause(should_pause=pause_check)
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         req._no_redirect = True
         open_fn = _open_fn()
@@ -632,18 +644,26 @@ def upload(url: str, key: str, path: Path, fields: dict | None = None, timeout: 
         except urllib.error.HTTPError as exc:
             status_code = exc.code
             raw_body = _read_bounded_error(exc)
+        except control.JobPaused:
+            raise
         except Exception as exc:
             last = _scrub(f"{type(exc).__name__}: {exc}", key)[:200]
             if isinstance(exc, (_UnsafeRedirectError, _UnsafeProxyError)):
                 break
             if attempt + 1 < 4:
-                time.sleep(5 * (attempt + 1))
+                if pause_check is not None:
+                    control.sleep_interruptible(5 * (attempt + 1), should_pause=pause_check, step=1.0, sleep=time.sleep)
+                else:
+                    time.sleep(5 * (attempt + 1))
             continue
         safe_summary = _summarize_error_body(raw_body, key, limit=200)
         if status_code >= 500:
             last = f"{status_code}: {safe_summary}"
             if attempt + 1 < 4:
-                time.sleep(5 * (attempt + 1))
+                if pause_check is not None:
+                    control.sleep_interruptible(5 * (attempt + 1), should_pause=pause_check, step=1.0, sleep=time.sleep)
+                else:
+                    time.sleep(5 * (attempt + 1))
             continue
         if 300 <= status_code < 400:
             raise HTTPResponseError(status_code, f"{_scrub(url, key)} {status_code}: {safe_summary}")
@@ -662,7 +682,10 @@ def upload(url: str, key: str, path: Path, fields: dict | None = None, timeout: 
         if status_code in _NON_RETRYABLE_UPLOAD_STATUSES:
             raise HTTPResponseError(status_code, f"{_scrub(url, key)} {status_code}: {last}")
         if attempt + 1 < 4:
-            time.sleep(5 * (attempt + 1))
+            if pause_check is not None:
+                control.sleep_interruptible(5 * (attempt + 1), should_pause=pause_check, step=1.0, sleep=time.sleep)
+            else:
+                time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"upload {file_path.name} failed: {last}")
 
 

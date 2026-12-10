@@ -276,7 +276,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
         self.assertEqual(r_regen.status_code, 200, r_regen.json)
         req_seg = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
 
-        def fake_gen(staged_job, f_dict, seg, pics, *, reference_paths=None):
+        def fake_gen(staged_job, f_dict, seg, pics, *, reference_paths=None, **_kw):
             cand = staged_job.dir / "clips" / "seg1.mp4"
             cand.write_bytes(b"NEW_MP4")
             (staged_job.dir / "clips" / "seg1-last.jpg").write_bytes(b"NEW_TAIL")
@@ -356,7 +356,7 @@ class ReviewFixesRegressionTest(unittest.TestCase):
         self.assertEqual(r_reg.status_code, 200, r_reg.json)
         req_seg2 = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
 
-        def fake_gen2(staged_job, f_dict, seg, pics, *, reference_paths=None):
+        def fake_gen2(staged_job, f_dict, seg, pics, *, reference_paths=None, **_kw):
             cand = staged_job.dir / "clips" / "seg2.mp4"
             cand.write_bytes(b"NEW_C2")
             (staged_job.dir / "clips" / "seg2-last.jpg").write_bytes(b"NEW_T2")
@@ -392,6 +392,9 @@ class ReviewFixesRegressionTest(unittest.TestCase):
             "applied": False, "error": "failed",
         })
         self.jobs.records["term-rw-job"].update(status="failed", operation="segment")
+        req_t = json.loads((out_t / "inputs/request.json").read_text(encoding="utf-8"))
+        req_t["operation"] = "segment"
+        write_json(out_t / "inputs/request.json", req_t)
 
         with patch.object(self.jobs, "launch"):
             r_batch = self.client.post("/api/jobs/term-rw-job/segments/rewrite", json={"scope": "all"}, headers=self.headers)

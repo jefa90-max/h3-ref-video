@@ -11,7 +11,7 @@ FILES = (
     ".env.example", "LICENSE", "start-windows.cmd",
     "examples/film.example.json", "examples/dialogue-budget.json",
     "docs/windows.md", "docs/workbench.md", "docs/vendor-plyr.md",
-    "scripts/start_colab.py", "scripts/windows-start.ps1", "scripts/windows-runtime.json",
+    "scripts/start_colab.py", "scripts/prepare_downgrade.py", "scripts/windows-start.ps1", "scripts/windows-runtime.json",
     "scripts/messages/windows-zh-CN.json", "scripts/messages/windows-en.json",
 )
 DIRECTORIES = ("h3ref", "workbench", "prompts", "workflows")

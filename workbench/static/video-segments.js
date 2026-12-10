@@ -82,7 +82,7 @@ function reconcileSegmentSubmissions(job) {
       }
     }
     const rewritePending = state.segmentRewrites.get(segment.number);
-    if (rewritePending && ["failed", "interrupted"].includes(job.status)) {
+    if (rewritePending && ["failed", "interrupted", "paused", "stopped"].includes(job.status)) {
       state.segmentRewrites.delete(segment.number);
     } else if (rewritePending && job.status === "succeeded") {
       if (segment.h3_prompt && segment.source_prompt === rewritePending.prompt && !segment.source_rewrite_required) {

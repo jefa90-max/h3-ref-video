@@ -96,7 +96,8 @@ class WorkbenchComfyTest(unittest.TestCase):
                 (seg_out / "inputs").mkdir(parents=True)
                 (seg_out / "state.json").write_text(json.dumps({"frames": {}, "segs": {}}), encoding="utf-8")
                 (seg_out / "inputs" / "segment-edit.json").write_text(
-                    json.dumps({"number": 1, "revision": "rev1", "prompt": "new", "prompt_format": "h3", "applied": False}),
+                    json.dumps({"number": 1, "revision": "rev1", "prompt": "new", "prompt_format": "h3",
+                                "applied": False, "previous": {}}),
                     encoding="utf-8",
                 )
                 seg_req = {
@@ -104,6 +105,7 @@ class WorkbenchComfyTest(unittest.TestCase):
                     "demo": False,
                     "operation": "segment",
                     "segment": 1,
+                    "segment_revision": "rev1",
                     "frames": "none",
                     "output_dir": str(seg_out),
                     "lang": "zh-CN",

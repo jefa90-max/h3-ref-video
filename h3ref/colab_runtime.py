@@ -5,8 +5,10 @@ and run full video generation whenever the remote ComfyUI endpoint is online.
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import re
@@ -21,16 +23,24 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import comfy, config, http
+from . import comfy, config, control, http
 from .i18n import message, use_lang
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _ORIG_SLEEP = time.sleep
+MAX_SLOT_LOGS = 200
+MIN_SLOT_LOGS = 20
+MAX_SLOT_LOGS_CEILING = 2000
+MAX_READER_LINE_BYTES = 64 * 1024
+_REDACT_OVERLAP_BYTES = 4096
+_READER_TRUNCATED = " [truncated]"
+MAX_COLLECTED_BYTES = 2 * 1024 * 1024
 DRIVE_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_TIMEOUT_SEC = 600.0
 CLI_AUTH_START_WAIT_SEC = 45.0
 CLI_AUTH_SUBMIT_TIMEOUT_SEC = 60.0
 SESSION_CACHE_TTL_SEC = 5.0
+MAX_STUCK_SESSIONS_READERS = 2
 CRASH_GRACE_SEC = 1.5
 DEFAULT_REQUEST_TIMEOUT_SEC = "90"
 PROVISION_MAX_RETRIES = 5
@@ -144,7 +154,11 @@ _STRIPPED_PROJECT_SECRETS = (
     "CLAUDE_CODE_OAUTH_TOKEN",
     "NGROK_AUTHTOKEN",
 )
-_URL_RE = re.compile(r"(https://accounts\.google\.com/\S+)")
+_URL_RE = re.compile(r"(https://accounts\.google\.com/[^\s\x1b]+)")
+# Start once per run of scheme characters to keep long log lines cheap to scan.
+_URI_RE = re.compile(r"(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*://[^\s\x1b]+)", re.I)
+_DRIVE_AUTH_URL_PREFIX = "https://accounts.google.com/"
+_MAX_DRIVE_AUTH_URL_CHARS = 8192
 _OAUTH_TOKEN_RE = re.compile(
     r"(?:ya29\.[^\s\"'&,}\\)]+|1//[^\s\"'&,}\\)]+|(?i:Bearer)\s+[^\s\"',}]+)"
 )
@@ -169,6 +183,134 @@ def normalize_slot(slot: str | None) -> str:
     if cleaned not in MANAGED_SLOTS:
         raise ValueError(f"Unknown Colab runtime slot {slot!r} (primary | secondary)")
     return cleaned
+
+
+STATUS_LOG_SLOT_MAX_BYTES = 128 * 1024
+
+
+def _trim_logs_to_byte_budget(lines: list[str], max_bytes: int = STATUS_LOG_SLOT_MAX_BYTES) -> tuple[list[str], bool]:
+    """Keep the newest log lines within a hard worst-case JSON-escaped byte budget."""
+    if not lines or max_bytes <= 0:
+        return [], bool(lines)
+    kept: list[str] = []
+    used = 0
+    truncated = False
+    for raw_line in reversed(lines):
+        line = str(raw_line)
+        cost = len(json.dumps(line, ensure_ascii=True)) + 2
+        if used + cost <= max_bytes:
+            kept.append(line)
+            used += cost
+            continue
+        truncated = True
+        if not kept:
+            marker = "[...truncated...] "
+            avail = max(64, max_bytes - len(marker) - 4)
+            # Binary search longest suffix whose ASCII JSON encoding fits inside avail.
+            lo, hi = 0, len(line)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if len(json.dumps(line[-mid:], ensure_ascii=True)) <= avail:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            kept.append(marker + (line[-lo:] if lo > 0 else ""))
+        break
+    kept.reverse()
+    return kept, truncated
+
+
+def _max_slot_logs(environ=None) -> int:
+    source = os.environ if environ is None else environ
+    raw = str(source.get("H3_COLAB_MAX_LOGS", "") or "").strip()
+    if not raw:
+        return MAX_SLOT_LOGS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return MAX_SLOT_LOGS
+    return max(MIN_SLOT_LOGS, min(MAX_SLOT_LOGS_CEILING, parsed))
+
+
+_OUTPUT_TRUNCATED = "\n...[output truncated]...\n"
+
+
+class _BoundedTextCollector:
+    """Retain up to max_bytes split evenly between head and rolling tail."""
+
+    def __init__(self, max_bytes: int = MAX_COLLECTED_BYTES):
+        self._lock = threading.Lock()
+        self._head_cap = max(1024, max_bytes // 2)
+        self._tail_cap = max(1024, max_bytes - self._head_cap)
+        self._head: list[str] = []
+        self._head_bytes = 0
+        self._tail: deque[tuple[str, int]] = deque()
+        self._tail_bytes = 0
+        self._pinned: deque[str] = deque(maxlen=4)
+        self._pinned_errors: deque[str] = deque(maxlen=24)
+        self._capturing_traceback = False
+        self._pinned_tb_header: str | None = None
+        self._dropped = False
+
+    def _capture_traceback_lines(self, text: str) -> None:
+        if not self._capturing_traceback and "Traceback (most recent call last)" not in text:
+            return
+        for raw_line in text.splitlines(keepends=True):
+            if "Traceback (most recent call last)" in raw_line:
+                self._capturing_traceback = True
+                snippet = raw_line[:512]
+                if "Traceback (most recent call last)" not in snippet:
+                    snippet = "Traceback (most recent call last):"
+                self._pinned_tb_header = snippet.rstrip("\n") + "\n"
+                self._pinned_errors.append(self._pinned_tb_header)
+                continue
+            if self._capturing_traceback:
+                snippet = raw_line[:512]
+                self._pinned_errors.append(snippet if snippet.endswith("\n") else snippet + "\n")
+                stripped = raw_line.strip()
+                if stripped and not raw_line[0].isspace() and not stripped.startswith(("│", "╭", "╰")):
+                    self._capturing_traceback = False
+
+    def append(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            if _TUNNEL_READY_RE.search(text):
+                self._pinned.append(text if text.endswith("\n") else text + "\n")
+            self._capture_traceback_lines(text)
+            encoded = text.encode("utf-8", errors="replace")
+            size = len(encoded)
+            if not self._tail and not self._dropped and self._head_bytes + size <= self._head_cap:
+                self._head.append(text)
+                self._head_bytes += size
+                return
+            if size > self._tail_cap:
+                # Keep trailing slice of an oversized chunk so tail markers survive.
+                text = encoded[-self._tail_cap:].decode("utf-8", errors="ignore")
+                size = len(text.encode("utf-8"))
+                self._dropped = True
+            self._tail.append((text, size))
+            self._tail_bytes += size
+            while self._tail and self._tail_bytes > self._tail_cap:
+                _, dropped_size = self._tail.popleft()
+                self._tail_bytes -= dropped_size
+                self._dropped = True
+
+    def text(self) -> str:
+        with self._lock:
+            head_str = "".join(self._head)
+            tail_str = "".join(item for item, _ in self._tail)
+            if not self._dropped:
+                return head_str + tail_str
+            pinned_str = "".join(m for m in self._pinned if m not in tail_str)
+            pinned_err_str = "".join(
+                m for m in self._pinned_errors if m not in tail_str and m not in head_str
+            )
+            if self._pinned_tb_header and all(
+                "Traceback (most recent call last)" not in part for part in (head_str, pinned_err_str, tail_str)
+            ):
+                pinned_err_str = self._pinned_tb_header + pinned_err_str
+            return head_str + _OUTPUT_TRUNCATED + pinned_err_str + pinned_str + tail_str
 
 
 def secondary_session_name(primary_session: str) -> str:
@@ -433,6 +575,15 @@ def _popen_kwargs(environ=None, *, os_name: str | None = None) -> dict:
     return kwargs
 
 
+def _close_pipe(stream) -> None:
+    close = getattr(stream, "close", None)
+    if callable(close) and getattr(stream, "closed", False) is not True:
+        try:
+            close()
+        except OSError:
+            pass
+
+
 def _kill_process_tree(proc) -> None:
     if proc is None:
         return
@@ -487,10 +638,10 @@ def _probe_single_node(url: str, shared_key: str, *, timeout: float = 12.0, incl
     key = comfy.key_for_endpoint(url, shared_key)
     label = comfy.endpoint_label(url)
     status_code, payload = _probe_json(f"{url}/system_stats", key, timeout=timeout)
-    if status_code == 200 and isinstance(payload, dict):
+    if status_code == 200 and comfy.valid_system_stats(payload):
         devices = [
             {"name": d.get("name"), "vram_total": d.get("vram_total"), "vram_free": d.get("vram_free")}
-            for d in (payload.get("devices") or []) if isinstance(d, dict)
+            for d in payload["devices"]
         ]
         version = (payload.get("system") or {}).get("comfyui_version") if isinstance(payload.get("system"), dict) else None
         queue_running = 0
@@ -538,6 +689,15 @@ def _probe_single_node(url: str, shared_key: str, *, timeout: float = 12.0, incl
     }
 
 
+def _probe_node_or_offline(url, shared_key, *, timeout, include_queue):
+    try:
+        return _probe_single_node(url, shared_key, timeout=timeout, include_queue=include_queue)
+    except Exception:
+        return {"url": url, "label": comfy.endpoint_label(url), "online": False,
+                "auth_failed": False, "status_code": None, "devices": [], "comfyui_version": None,
+                "queue_running": 0, "queue_pending": 0}
+
+
 def probe_comfyui_nodes(environ=None, *, timeout: float = 12.0, include_queue: bool = False) -> list[dict]:
     settings = config.video_settings(environ)
     urls = settings["comfyui_urls"]
@@ -545,10 +705,10 @@ def probe_comfyui_nodes(environ=None, *, timeout: float = 12.0, include_queue: b
         return []
     key = settings["comfyui_api_key"]
     if len(urls) == 1:
-        return [_probe_single_node(urls[0], key, timeout=timeout, include_queue=include_queue)]
+        return [_probe_node_or_offline(urls[0], key, timeout=timeout, include_queue=include_queue)]
     workers = max(1, min(8, len(urls)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_probe_single_node, u, key, timeout=timeout, include_queue=include_queue) for u in urls]
+        futures = [pool.submit(_probe_node_or_offline, u, key, timeout=timeout, include_queue=include_queue) for u in urls]
         return [fut.result() for fut in futures]
 
 
@@ -670,7 +830,11 @@ class _SlotState:
         self.auth_url: str | None = None
         self.last_error: str | None = None
         self.auth_required_error = False
-        self.logs: list[str] = []
+        self.logs: deque[str] = deque()
+        self.logs_bytes = 0
+        self.logs_truncated: bool = False
+        self.max_logs: int | None = None
+        self.log_tracker = control.LogAlertTracker()
         self.drive_ack_event = threading.Event()
         self.cancel_event = threading.Event()
         self.drive_proc = None
@@ -700,6 +864,7 @@ class ColabRuntimeManager:
         keepalive_retry_cooldown_sec: float = KERNEL_KEEPALIVE_RETRY_COOLDOWN_SEC,
         clock=time.monotonic,
         on_ephemeral_url_change=None,
+        redactor=None,
     ):
         self.storage = Path(storage)
         self.drive_auth_timeout = float(drive_auth_timeout)
@@ -714,6 +879,7 @@ class ColabRuntimeManager:
         self.keepalive_retry_cooldown_sec = float(keepalive_retry_cooldown_sec)
         self._clock = clock
         self._on_ephemeral_url_change = on_ephemeral_url_change
+        self._redactor = redactor
         self._lock = threading.RLock()
         now_init = float(self._clock())
         self._slots: dict[str, _SlotState] = {
@@ -725,6 +891,9 @@ class ColabRuntimeManager:
         self._cli_auth_gen = 0
         self._cli_auth_required_hint = False
         self._sessions_cache: tuple[float, dict] | None = None
+        self._sessions_query_lock = threading.Lock()
+        self._sessions_failed_at: float | None = None
+        self._stuck_sessions_readers: list[threading.Thread] = []
         self._last_activity_at: float | None = None
         self._keepalive_stop = threading.Event()
         self._keepalive_env_provider = None
@@ -772,7 +941,9 @@ class ColabRuntimeManager:
 
     @_logs.setter
     def _logs(self, val):
-        self._slots["primary"].logs = val
+        st = self._slots["primary"]
+        st.logs = deque(val)
+        st.logs_bytes = sum(len(line.encode("utf-8", errors="replace")) for line in st.logs)
 
     @property
     def _drive_ack_event(self):
@@ -1001,25 +1172,124 @@ class ColabRuntimeManager:
                 self._append_log(f"[nodes] URL sync callback error: {type(exc).__name__}: {exc}", slot=slot_name)
         return old_url, new_url
 
-    def _logs_tail(self, slot: str = "primary") -> list[str]:
-        st = self._slot(slot)
-        with self._lock:
-            return list(st.logs[-15:])
+    def _redact_secrets(self, text: str) -> str:
+        redactor = self._redactor
+        if callable(redactor):
+            text = str(redactor(text))
 
-    def _append_log(self, line: str, *, slot: str = "primary") -> None:
-        cleaned = line.rstrip("\r\n")
+        def screen_encoded_url(match):
+            prefix, url = match.groups()
+            if "%" not in url and "+" not in url:
+                return match[0]
+            checked = {url}
+            variants = {url}
+            for _ in range(5):
+                variants = {decode(candidate) for candidate in variants
+                            for decode in (urllib.parse.unquote, urllib.parse.unquote_plus)} - checked
+                if not variants:
+                    return match[0]
+                if any(_OAUTH_TOKEN_RE.search(candidate) or _OAUTH_SECRET_FIELD_RE.search(candidate)
+                       or (callable(redactor) and str(redactor(candidate)) != candidate) for candidate in variants):
+                    return prefix + "[REDACTED]"
+                checked.update(variants)
+            return prefix + "[REDACTED]"
+
+        text = _URI_RE.sub(screen_encoded_url, text)
+        text = _OAUTH_TOKEN_RE.sub("[REDACTED]", text)
+        return _OAUTH_SECRET_FIELD_RE.sub(r"\1[REDACTED]", text)
+
+    def _redact_text(self, text: str) -> str:
+        screened = _URL_RE.sub(lambda match: self._safe_drive_auth_url(match[0]) or "[REDACTED]", text)
+        return self._redact_secrets(screened)
+
+    def _safe_drive_auth_url(self, url: str | None) -> str | None:
+        if not (url and url.startswith(_DRIVE_AUTH_URL_PREFIX)
+                and len(_DRIVE_AUTH_URL_PREFIX) < len(url) <= _MAX_DRIVE_AUTH_URL_CHARS):
+            return None
+        checked = set()
+        variants = {url}
+        for _ in range(5):
+            if any(self._redact_secrets(candidate) != candidate for candidate in variants):
+                return None
+            checked.update(variants)
+            variants = {decode(candidate) for candidate in variants
+                        for decode in (urllib.parse.unquote, urllib.parse.unquote_plus)} - checked
+            if not variants:
+                return url
+        return None
+
+    def _reader_line(self, text: str, *, truncated=False, complete=True) -> str:
+        if not complete:
+            # A truncated line can lose the part that identifies a credential.
+            prefix = re.match(
+                r"\s*(\[(?:ERROR|ERR|FATAL|WARN|WARNING)\]|(?:ERROR|FATAL|CRITICAL|WARN|WARNING):"
+                r"|(?:TERMINAL_FAILED|STAGING_PLAN_FAILED)\b)|\s*[A-Za-z_]\w*(?:Error|Exception):",
+                text, re.I,
+            )
+            label = (prefix[1] or "ERROR:") + " " if prefix else ""
+            text = self._redact_text(label + "[REDACTED]")
+        else:
+            text = self._redact_text(text)
+        raw = text.rstrip("\r\n").encode("utf-8", errors="replace")
+        if not truncated and len(text.encode("utf-8", errors="replace")) <= MAX_READER_LINE_BYTES:
+            return text
+        # Keep the head, including the alert prefix, within the byte budget.
+        head = raw[:MAX_READER_LINE_BYTES - len(_READER_TRUNCATED) - 1].decode("utf-8", errors="ignore")
+        return head + _READER_TRUNCATED + "\n"
+
+    def _snapshot_logs_locked(self, slot: str, environ):
+        st = self._slots[slot]
+        if environ is not None:
+            st.max_logs = _max_slot_logs(environ)
+        cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
+        return list(st.logs)[-cap:], bool(st.logs_truncated or len(st.logs) > cap)
+
+    def _redact_logs_tail(self, raw: list[str], had_truncated: bool) -> tuple[list[str], bool]:
+        redacted = [self._redact_text(str(item)) for item in raw]
+        trimmed, byte_trimmed = _trim_logs_to_byte_budget(redacted, STATUS_LOG_SLOT_MAX_BYTES)
+        return trimmed, bool(had_truncated or byte_trimmed)
+
+    def _append_log(self, line: str, *, slot: str = "primary", environ=None) -> None:
+        cleaned = self._redact_text(line.rstrip("\r\n"))
         if not cleaned:
             return
+        encoded = cleaned.encode("utf-8", errors="replace")
+        alert_text = cleaned
+        line_truncated = cleaned.endswith(_READER_TRUNCATED)
+        fills_status_budget = False
+        if len(encoded) > MAX_READER_LINE_BYTES:
+            line_truncated = True
+            fills_status_budget = (
+                len(encoded) >= STATUS_LOG_SLOT_MAX_BYTES
+                or len(json.dumps(cleaned, ensure_ascii=True)) + 4 > STATUS_LOG_SLOT_MAX_BYTES
+            )
+            marker = b"[...truncated...] "
+            cleaned = marker.decode() + encoded[-(MAX_READER_LINE_BYTES - len(marker)):].decode("utf-8", errors="ignore")
+            encoded = cleaned.encode("utf-8")
         st = self._slot(slot)
         with self._lock:
+            if environ is not None:
+                cap = _max_slot_logs(environ)
+                st.max_logs = cap
+            else:
+                cap = st.max_logs if st.max_logs is not None else _max_slot_logs(None)
+            if fills_status_budget:
+                # An oversized newest entry already displaced older lines in status responses.
+                st.logs.clear()
+                st.logs_bytes = 0
             st.logs.append(cleaned)
-            if len(st.logs) > 80:
-                st.logs = st.logs[-80:]
+            st.logs_bytes += len(encoded)
+            st.logs_truncated |= line_truncated
+            st.log_tracker.feed_line(alert_text)
+            while len(st.logs) > cap or st.logs_bytes > STATUS_LOG_SLOT_MAX_BYTES:
+                st.logs_bytes -= len(st.logs.popleft().encode("utf-8", errors="replace"))
+                st.logs_truncated = True
 
     def _run_command(self, colab_bin: str, auth_mode: str, sub_args: list[str], *,
                      environ=None, stdin_text: str | None = None, timeout: float = 60.0,
                      slot: str = "primary", record_slot: bool = True,
-                     cancel_event: threading.Event | None = None) -> tuple[int, str]:
+                     cancel_event: threading.Event | None = None,
+                     raw_line_handler=None) -> tuple[int, str]:
         st = self._slot(slot)
         argv = _build_argv(colab_bin, auth_mode, sub_args)
         kwargs = _popen_kwargs(environ)
@@ -1040,24 +1310,64 @@ class ColabRuntimeManager:
                 proc.stdin.close()
             except OSError:
                 pass
-        collected: list[str] = []
+        collector = _BoundedTextCollector(MAX_COLLECTED_BYTES)
         cli_crashed = threading.Event()
+        reader_incomplete = threading.Event()
 
         def reader():
             saw_rich_box_end = False
             saw_traceback = False
+
+            def _handle_line(line: str) -> None:
+                nonlocal saw_rich_box_end, saw_traceback
+                collector.append(line)
+                if record_slot:
+                    self._append_log(line, slot=slot, environ=environ)
+                crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
+                    line, saw_rich_box_end, saw_traceback
+                )
+                if crashed:
+                    cli_crashed.set()
+
+            def _handle_complete_line(line: str) -> None:
+                if len(line.encode("utf-8", errors="replace")) > MAX_READER_LINE_BYTES:
+                    reader_incomplete.set()
+                elif raw_line_handler is not None:
+                    raw_line_handler(line)
+                _handle_line(self._reader_line(line))
+
             try:
-                for line in proc.stdout:
-                    collected.append(line)
-                    if record_slot:
-                        self._append_log(line, slot=slot)
-                    crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
-                        line, saw_rich_box_end, saw_traceback
-                    )
-                    if crashed:
-                        cli_crashed.set()
+                stream = proc.stdout
+                if stream is None:
+                    return
+                readline_fn = getattr(stream, "readline", None)
+                if not callable(readline_fn):
+                    for line in stream:
+                        _handle_complete_line(line)
+                    return
+                discarding = False
+                while True:
+                    chunk = readline_fn(MAX_READER_LINE_BYTES)
+                    if not chunk:
+                        break
+                    ends_nl = chunk.endswith("\n")
+                    if discarding:
+                        if ends_nl:
+                            discarding = False
+                        continue
+                    if not ends_nl and len(chunk) >= MAX_READER_LINE_BYTES:
+                        reader_incomplete.set()
+                        overlap = readline_fn(_REDACT_OVERLAP_BYTES)
+                        overlap_ends_nl = bool(overlap) and overlap.endswith("\n")
+                        complete = not overlap or overlap_ends_nl or len(overlap) < _REDACT_OVERLAP_BYTES
+                        _handle_line(self._reader_line(chunk + (overlap or ""), truncated=True, complete=complete))
+                        discarding = not complete
+                    else:
+                        _handle_complete_line(chunk)
             except Exception:
-                pass
+                reader_incomplete.set()
+            finally:
+                _close_pipe(proc.stdout)
 
         t = threading.Thread(target=reader, daemon=True)
         t.start()
@@ -1093,17 +1403,22 @@ class ColabRuntimeManager:
                     if st.active_proc is proc:
                         st.active_proc = None
             t.join(timeout=2.0)
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-        return rc, "".join(collected)
+            reader_stuck = t.is_alive()
+            _close_pipe(proc.stdin)
+            # Only the reader can close stdout while a detached writer keeps it blocked.
+            if not reader_stuck:
+                _close_pipe(proc.stdout)
+            elif sub_args == ["sessions"]:
+                with self._lock:
+                    self._stuck_sessions_readers.append(t)
+                with use_lang((environ or {}).get("H3_LANG")):
+                    self._append_log("[WARN] " + message("colab_sessions_stdout_busy"), environ=environ)
+        output = collector.text()
+        if sub_args == ["sessions"] and (reader_incomplete.is_set() or reader_stuck):
+            rc = rc or -1
+            if _OUTPUT_TRUNCATED not in output:
+                output += _OUTPUT_TRUNCATED
+        return rc, output
 
     def _query_sessions(
         self,
@@ -1114,22 +1429,61 @@ class ColabRuntimeManager:
         force: bool = False,
         cancel_slot: str | None = None,
     ) -> dict:
-        now = time.monotonic()
-        with self._lock:
-            if not force and self._sessions_cache and (now - self._sessions_cache[0]) < SESSION_CACHE_TTL_SEC:
-                return self._sessions_cache[1]
-        if cancel_slot is not None:
-            rc, out = self._run_command(
-                colab_bin,
-                auth_mode,
-                ["sessions"],
-                environ=environ,
-                timeout=45.0,
-                record_slot=False,
-                cancel_event=self._slot(normalize_slot(cancel_slot)).cancel_event,
-            )
-        else:
-            rc, out = self._run_command(colab_bin, auth_mode, ["sessions"], environ=environ, timeout=45.0, record_slot=False)
+        unavailable = {"named": [], "orphans": [], "ok": False, "auth_required": False}
+        cancel_event = self._slot(normalize_slot(cancel_slot)).cancel_event if cancel_slot is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            return unavailable
+        if force and cancel_event is not None:
+            while not self._sessions_query_lock.acquire(timeout=0.05):
+                if cancel_event.is_set():
+                    return unavailable
+        elif not self._sessions_query_lock.acquire(blocking=force):
+            return unavailable
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return unavailable
+            now = time.monotonic()
+            with self._lock:
+                self._stuck_sessions_readers = [reader for reader in self._stuck_sessions_readers if reader.is_alive()]
+                stuck_readers = len(self._stuck_sessions_readers)
+                if stuck_readers >= MAX_STUCK_SESSIONS_READERS or (stuck_readers and not force):
+                    return unavailable
+                if not force:
+                    if self._sessions_cache and now - self._sessions_cache[0] < SESSION_CACHE_TTL_SEC:
+                        return self._sessions_cache[1]
+                    if self._sessions_failed_at is not None and now - self._sessions_failed_at < SESSION_CACHE_TTL_SEC:
+                        return unavailable
+            return self._fetch_sessions(colab_bin, auth_mode, environ, cancel_slot=cancel_slot)
+        finally:
+            self._sessions_query_lock.release()
+
+    def _fetch_sessions(self, colab_bin, auth_mode, environ, *, cancel_slot):
+        parsed = {"named": [], "orphans": []}
+        name_digests = set()
+        raw_size = 0
+
+        def parse_line(line):
+            nonlocal raw_size
+            raw_size += len(line.encode("utf-8", errors="replace"))
+            if raw_size > MAX_COLLECTED_BYTES:
+                return
+            for group, rows in parse_sessions_output(line).items():
+                for row in rows:
+                    if group == "named":
+                        name_digests.add(hashlib.sha256(row["name"].encode("utf-8", errors="replace")).digest())
+                    parsed[group].append({field: self._redact_text(value) for field, value in row.items()})
+
+        cancel_kwargs = ({"cancel_event": self._slot(normalize_slot(cancel_slot)).cancel_event}
+                         if cancel_slot is not None else {})
+        rc, out = self._run_command(
+            colab_bin, auth_mode, ["sessions"], environ=environ, timeout=45.0,
+            record_slot=False, raw_line_handler=parse_line, **cancel_kwargs,
+        )
+        if raw_size > MAX_COLLECTED_BYTES or (_OUTPUT_TRUNCATED in out and (rc != 0 or raw_size == 0)):
+            with self._lock:
+                self._sessions_cache = None
+                self._sessions_failed_at = time.monotonic()
+            return {"named": [], "orphans": [], "ok": False, "auth_required": False}
         if rc != 0:
             auth_required = auth_mode != "adc" and _is_cli_auth_required_output(out)
             res = {"named": [], "orphans": [], "ok": False, "auth_required": auth_required}
@@ -1141,11 +1495,25 @@ class ColabRuntimeManager:
                 with self._lock:
                     self._cli_auth_required_hint = False
             return res
-        parsed = {**parse_sessions_output(out), "ok": True, "auth_required": False}
+        if raw_size == 0:
+            parse_line(out)
+            if raw_size > MAX_COLLECTED_BYTES:
+                with self._lock:
+                    self._sessions_cache = None
+                    self._sessions_failed_at = time.monotonic()
+                return {"named": [], "orphans": [], "ok": False, "auth_required": False}
+        parsed.update(ok=True, auth_required=False, _name_digests=name_digests)
         with self._lock:
             self._cli_auth_required_hint = False
+            self._sessions_failed_at = None
             self._sessions_cache = (time.monotonic(), parsed)
         return parsed
+
+    @staticmethod
+    def _has_named_session(sessions: dict, name: str) -> bool:
+        if sessions.get("_name_digests"):
+            return hashlib.sha256(name.encode("utf-8", errors="replace")).digest() in sessions["_name_digests"]
+        return any(row["name"] == name for row in sessions.get("named", []))
 
     def _session_name(self, settings: dict, slot: str = "primary") -> str:
         slot_name = normalize_slot(slot)
@@ -1214,19 +1582,38 @@ class ColabRuntimeManager:
                 urls.append(sec_url)
 
         transitional_states = ("provisioning", "awaiting_drive_auth", "starting_comfy", "stopping")
+        log_cap = _max_slot_logs(env_copy)
         with self._lock:
             p_slot = self._slots["primary"]
             s_slot = self._slots["secondary"]
             p_active = "stopping" if self._is_stopping(p_slot) else p_slot.active_state
             s_active = "stopping" if self._is_stopping(s_slot) else s_slot.active_state
-            p_auth_url, p_error, p_logs = p_slot.auth_url, p_slot.last_error, list(p_slot.logs[-15:])
-            s_auth_url, s_error, s_logs = s_slot.auth_url, s_slot.last_error, list(s_slot.logs[-15:])
+            p_auth_url, p_error, p_logs_raw = p_slot.auth_url, p_slot.last_error, list(p_slot.logs)[-log_cap:]
+            s_auth_url, s_error, s_logs_raw = s_slot.auth_url, s_slot.last_error, list(s_slot.logs)[-log_cap:]
+            p_had_truncated = bool(p_slot.logs_truncated or len(p_slot.logs) > log_cap)
+            s_had_truncated = bool(s_slot.logs_truncated or len(s_slot.logs) > log_cap)
+            p_alert_seq, p_alert_counts = p_slot.log_tracker.seq, p_slot.log_tracker.counts
+            s_alert_seq, s_alert_counts = s_slot.log_tracker.seq, s_slot.log_tracker.counts
             cli_auth_id = self._cli_auth.auth_id
             cli_auth_state = self._cli_auth.active_state
             cli_auth_url = self._cli_auth.auth_url
             cli_auth_error = self._cli_auth.error
             cli_auth_keyring_warning = self._cli_auth.keyring_warning
             cli_auth_hint_initial = self._cli_auth_required_hint
+
+        p_auth_url = self._safe_drive_auth_url(p_auth_url)
+        s_auth_url = self._safe_drive_auth_url(s_auth_url)
+        cli_auth_url = self._safe_drive_auth_url(cli_auth_url)
+        p_logs, p_byte_trimmed = _trim_logs_to_byte_budget(
+            [self._redact_text(str(item)) for item in p_logs_raw],
+            STATUS_LOG_SLOT_MAX_BYTES,
+        )
+        s_logs, s_byte_trimmed = _trim_logs_to_byte_budget(
+            [self._redact_text(str(item)) for item in s_logs_raw],
+            STATUS_LOG_SLOT_MAX_BYTES,
+        )
+        p_truncated = bool(p_had_truncated or p_byte_trimmed)
+        s_truncated = bool(s_had_truncated or s_byte_trimmed)
 
         primary_url = self._primary_url(settings, sec_url)
         p_node = probed_by_url.get(primary_url) if primary_url else None
@@ -1265,8 +1652,9 @@ class ColabRuntimeManager:
         }
         primary_session = self._session_name(settings, "primary")
         secondary_session = self._session_name(settings, "secondary")
-        has_primary_session = any(s["name"] == primary_session for s in sessions["named"])
-        has_secondary_session = any(s["name"] == secondary_session for s in sessions["named"])
+        has_primary_session = self._has_named_session(sessions, primary_session)
+        has_secondary_session = self._has_named_session(sessions, secondary_session)
+        primary_display = self._redact_text(primary_session)
 
         # Drop dead remembered ephemeral URL only when CLI confirmed the secondary VM is gone (rc == 0)
         # and the slot is still non-transitional with the same URL (prevents TOCTOU wipe on transient errors).
@@ -1311,6 +1699,9 @@ class ColabRuntimeManager:
             last_error: str | None,
             logs_tail: list[str],
             has_session: bool,
+            logs_truncated: bool = False,
+            log_alert_seq: int = 0,
+            log_alert_counts: dict | None = None,
         ) -> dict:
             if active == "stopping":
                 st = "stopping"
@@ -1342,7 +1733,7 @@ class ColabRuntimeManager:
                 devices = list(probe.get("devices") or [])
             return {
                 "slot": slot_name,
-                "session": session_name,
+                "session": self._redact_text(session_name),
                 "tunnel": self._tunnel_provider(slot_name),
                 "ephemeral": slot_name == "secondary",
                 "url": node_url,
@@ -1358,15 +1749,20 @@ class ColabRuntimeManager:
                 "auth_url": auth_url if st == "awaiting_drive_auth" else None,
                 "error": err,
                 "logs": logs_tail,
+                "logs_truncated": bool(logs_truncated),
+                "log_alert_seq": int(log_alert_seq),
+                "log_alert_counts": dict(log_alert_counts or {"warn": 0, "error": 0}),
             }
 
         managed_primary = _build_managed_entry(
             "primary", primary_session, primary_url, p_node, p_online, p_auth_failed,
             p_active, p_auth_url, p_error, p_logs, has_primary_session,
+            p_truncated, p_alert_seq, p_alert_counts,
         )
         managed_secondary = _build_managed_entry(
             "secondary", secondary_session, sec_url, s_node, s_online, s_auth_failed,
             s_active, s_auth_url, s_error, s_logs, has_secondary_session,
+            s_truncated, s_alert_seq, s_alert_counts,
         )
         managed_nodes = [managed_primary, managed_secondary]
 
@@ -1392,7 +1788,15 @@ class ColabRuntimeManager:
             "total_count": total_count,
             "managed_nodes": managed_nodes,
             "cli_auth": cli_auth_info,
+            "logs_truncated": p_truncated,
+            "log_alert_seq": p_alert_seq,
+            "log_alert_counts": p_alert_counts,
         }
+        fallback_logs = {"logs": p_logs, "logs_truncated": p_truncated,
+                         "log_alert_seq": p_alert_seq, "log_alert_counts": p_alert_counts}
+        if not p_logs and s_logs:
+            fallback_logs = {"logs": s_logs, "logs_truncated": s_truncated,
+                             "log_alert_seq": s_alert_seq, "log_alert_counts": s_alert_counts}
         all_devices = [d for n in online_nodes_list for d in (n.get("devices") or [])] or list(probe.get("devices") or [])
 
         if any_online:
@@ -1404,7 +1808,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": urls[0] if urls else settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": cli_available,
                 "has_session": has_primary_session or p_online,
@@ -1413,7 +1817,7 @@ class ColabRuntimeManager:
                 "auth_url": managed_primary["auth_url"] or managed_secondary["auth_url"],
                 "error": None,
                 "orphan_sessions": [],
-                "logs": p_logs or s_logs,
+                **fallback_logs,
             }
         if p_active in transitional_states:
             return {
@@ -1421,7 +1825,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": cli_available,
                 "devices": [],
@@ -1438,7 +1842,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": cli_available,
                 "devices": [],
@@ -1454,7 +1858,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": False,
                 "devices": [],
@@ -1470,7 +1874,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": True,
                 "has_session": False,
@@ -1487,7 +1891,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": True,
                 "has_session": has_primary_session,
@@ -1503,7 +1907,7 @@ class ColabRuntimeManager:
                 "provider": settings["provider"],
                 "comfyui_url": settings["comfyui_url"],
                 **node_meta,
-                "session": primary_session,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": True,
                 "has_session": has_primary_session,
@@ -1518,7 +1922,7 @@ class ColabRuntimeManager:
             "provider": settings["provider"],
             "comfyui_url": settings["comfyui_url"],
             **node_meta,
-            "session": primary_session,
+            "session": primary_display,
             "gpu": settings["colab_gpu"],
             "cli_available": True,
             "has_session": has_primary_session,
@@ -1526,7 +1930,7 @@ class ColabRuntimeManager:
             "auth_url": None,
             "error": None,
             "orphan_sessions": [],
-            "logs": p_logs or s_logs,
+            **fallback_logs,
         }
 
     def _reset_cli_auth(self, *, kill_proc: bool = True, expected: _CliAuthState | None = None) -> None:
@@ -1591,7 +1995,7 @@ class ColabRuntimeManager:
                 "started": True,
                 "already_authenticated": False,
                 "auth_id": existing_auth_id,
-                "auth_url": existing_url,
+                "auth_url": self._safe_drive_auth_url(existing_url),
                 "keyring_warning": existing_warning,
                 "status": self.status(env_copy),
             }
@@ -1633,7 +2037,7 @@ class ColabRuntimeManager:
                 raise RuntimeError(message("colab_cli_auth_failed", reason="login cancelled"))
 
             def _scrub_code(text: str, code_val: str | None) -> str:
-                out = text
+                out = self._redact_text(text)
                 if code_val and len(code_val) >= 6:
                     quoted = urllib.parse.quote(code_val, safe="")
                     for variant in (
@@ -1659,19 +2063,27 @@ class ColabRuntimeManager:
                     nonlocal collected_chars, saw_keyring_warning
                     if _KEYRING_SAVE_WARNING_MARKER in chunk:
                         saw_keyring_warning = True
-                    if len(chunk) > 65536:
-                        chunk = chunk[-65536:]
+                    auth_url = None
+
+                    def _screen_url(match):
+                        nonlocal auth_url
+                        safe_url = self._safe_drive_auth_url(match.group(1))
+                        if safe_url and auth_url is None:
+                            auth_url = safe_url
+                        return safe_url or "[REDACTED]"
+
+                    chunk = _URL_RE.sub(_screen_url, chunk)
                     collected.append(chunk)
                     collected_chars += len(chunk)
                     while collected_chars > 65536 and len(collected) > 1:
                         dropped = collected.pop(0)
                         collected_chars -= len(dropped)
-                    m = _URL_RE.search(chunk)
-                    if m:
+                    if auth_url:
                         should_signal = False
                         with self._lock:
-                            if self._cli_auth is ca and not ca.code_submitted.is_set() and not ca.cancel_event.is_set():
-                                ca.auth_url = m.group(1).strip()
+                            if (self._cli_auth is ca and ca.proc is proc and ca.auth_url is None
+                                    and not ca.code_submitted.is_set() and not ca.cancel_event.is_set()):
+                                ca.auth_url = auth_url
                                 ca.active_state = "awaiting_cli_auth"
                                 should_signal = True
                         if should_signal:
@@ -1679,6 +2091,9 @@ class ColabRuntimeManager:
 
                 def _read_stdout() -> None:
                     buf = ""
+                    url_start = None
+                    discard_url = False
+                    prefix = _DRIVE_AUTH_URL_PREFIX
                     try:
                         while True:
                             ch = proc.stdout.read(1)
@@ -1686,16 +2101,45 @@ class ColabRuntimeManager:
                                 if buf:
                                     _handle_chunk(buf)
                                 break
+                            delimiter = ch.isspace() or ch == "\x1b"
+                            if discard_url:
+                                if not delimiter:
+                                    continue
+                                discard_url = False
                             buf += ch
-                            if ch == "\n" or "Enter the authorization code:" in buf or len(buf) >= 8192:
+                            if delimiter:
+                                url_start = None
+                            elif url_start is None and buf.endswith(prefix):
+                                url_start = len(buf) - len(prefix)
+                            if url_start is not None:
+                                if len(buf) - url_start > _MAX_DRIVE_AUTH_URL_CHARS:
+                                    _handle_chunk(buf[:url_start] + "[REDACTED]")
+                                    buf = ""
+                                    url_start = None
+                                    discard_url = True
+                                continue
+                            if ch == "\n" or buf.endswith("Enter the authorization code:"):
                                 _handle_chunk(buf)
                                 buf = ""
+                            elif len(buf) >= 8192:
+                                # Keep any partial Google URL prefix at the chunk boundary.
+                                start = buf.rfind(prefix[0], -(len(prefix) - 1))
+                                if start >= 0 and prefix.startswith(buf[start:]):
+                                    _handle_chunk(buf[:start])
+                                    buf = buf[start:]
+                                else:
+                                    _handle_chunk(buf)
+                                    buf = ""
                     except Exception:
                         pass
+                    finally:
+                        _close_pipe(proc.stdout)
 
                 rt = threading.Thread(target=_read_stdout, daemon=True)
-                rt.start()
+                reader_stuck = False
                 try:
+                    rt.start()
+                    reader_stuck = True
                     deadline = time.monotonic() + self.cli_auth_timeout
                     extended_for_submit = False
                     while proc.poll() is None:
@@ -1720,12 +2164,15 @@ class ColabRuntimeManager:
                     except subprocess.TimeoutExpired:
                         _kill_process_tree(proc)
                         rc = -9
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc:
+                            ca.proc = None
                     rt.join(timeout=2.0)
-                    raw_out = _scrub_code("".join(collected), code_snapshot or ca.submitted_code)
+                    reader_stuck = rt.is_alive()
+                    raw_out = self._redact_text(_scrub_code("".join(collected), code_snapshot or ca.submitted_code))
                     with use_lang(env_copy.get("H3_LANG")):
                         with self._lock:
                             if self._cli_auth is ca:
-                                ca.proc = None
                                 ca.active_state = None
                                 ca.auth_url = None
                                 self._sessions_cache = None
@@ -1755,20 +2202,19 @@ class ColabRuntimeManager:
                                         clean_tail = _strip_rich_traceback_frames(raw_out)[-240:] or f"exit {rc}"
                                         ca.error = message("colab_cli_auth_failed", reason=clean_tail)
                 finally:
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc:
+                            ca.proc = None
                     try:
                         if proc.poll() is None:
                             _kill_process_tree(proc)
                     except Exception:
                         pass
-                    for stream in (proc.stdin, proc.stdout):
-                        if stream is not None:
-                            try:
-                                stream.close()
-                            except OSError:
-                                pass
+                    _close_pipe(proc.stdin)
+                    if not reader_stuck:
+                        _close_pipe(proc.stdout)
                     with self._lock:
                         if self._cli_auth is ca and ca.active_state is not None:
-                            ca.proc = None
                             ca.active_state = None
                             ca.auth_url = None
                             self._sessions_cache = None
@@ -1781,31 +2227,23 @@ class ColabRuntimeManager:
             ca.thread = wt
             wt.start()
 
+            url = None
             wait_deadline = time.monotonic() + min(CLI_AUTH_START_WAIT_SEC, max(1.0, self.cli_auth_timeout))
-            while time.monotonic() < wait_deadline:
-                if ca.url_ready.is_set() or ca.done_event.is_set():
-                    break
+            while not ca.done_event.is_set():
+                if ca.url_ready.is_set():
+                    with self._lock:
+                        if self._cli_auth is ca and ca.proc is proc and proc.poll() is None:
+                            url = self._safe_drive_auth_url(ca.auth_url)
+                    if url:
+                        break
+                if time.monotonic() >= wait_deadline:
+                    self._reset_cli_auth(kill_proc=True, expected=ca)
+                    raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
                 time.sleep(0.02)
-            if not ca.url_ready.is_set() and not ca.done_event.is_set():
-                self._reset_cli_auth(kill_proc=True, expected=ca)
-                raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
         finally:
             with self._lock:
                 self._cli_auth_starting = False
 
-        if ca.url_ready.is_set() and not ca.done_event.is_set():
-            with self._lock:
-                url = ca.auth_url if self._cli_auth is ca else None
-                auth_id = ca.auth_id if self._cli_auth is ca else None
-            if url:
-                return {
-                    "started": True,
-                    "already_authenticated": False,
-                    "auth_id": auth_id,
-                    "auth_url": url,
-                    "keyring_warning": None,
-                    "status": self.status(env_copy),
-                }
         if ca.done_event.is_set():
             if ca.authenticated and ca.already_authenticated:
                 return {
@@ -1817,8 +2255,14 @@ class ColabRuntimeManager:
                     "status": self.status(env_copy),
                 }
             raise RuntimeError(ca.error or message("colab_cli_auth_failed", reason="login process exited"))
-        self._reset_cli_auth(kill_proc=True, expected=ca)
-        raise RuntimeError(message("colab_cli_auth_failed", reason="timed out waiting for authorization URL"))
+        return {
+            "started": True,
+            "already_authenticated": False,
+            "auth_id": ca.auth_id,
+            "auth_url": url,
+            "keyring_warning": None,
+            "status": self.status(env_copy),
+        }
 
     def submit_cli_auth_code(self, code: str, environ=None, *, auth_id: str | None = None) -> dict:
         if os.environ.get("H3_WORKBENCH_WORKER") == "1":
@@ -1936,51 +2380,122 @@ class ColabRuntimeManager:
             st.active_proc = proc
             st.drive_ack_event.clear()
 
-        lines: list[str] = []
+        collector = _BoundedTextCollector(MAX_COLLECTED_BYTES)
         prompted = threading.Event()
         cli_crashed = threading.Event()
 
         def read_output():
-            buf = ""
             saw_rich_box_end = False
             saw_traceback = False
+
+            def _publish_drive_url(url_parts) -> None:
+                url = self._safe_drive_auth_url("".join(url_parts))
+                if url:
+                    with self._lock:
+                        if st.drive_proc is proc and not st.drive_ack_event.is_set():
+                            st.auth_url = url
+                            st.active_state = "awaiting_drive_auth"
+                    prompted.set()
+
+            def _emit_drive_line(text: str) -> None:
+                nonlocal saw_rich_box_end, saw_traceback
+                collector.append(text)
+                self._append_log(text, slot=slot, environ=environ)
+                crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
+                    text, saw_rich_box_end, saw_traceback
+                )
+                if crashed:
+                    cli_crashed.set()
+                if "Press Enter after you have granted access" in text:
+                    with self._lock:
+                        if (st.drive_proc is proc and not st.drive_ack_event.is_set()
+                                and st.active_state != "awaiting_drive_auth"):
+                            st.active_state = "awaiting_drive_auth"
+                    prompted.set()
+
+            _DRIVE_PROMPT = "Press Enter after you have granted access"
+            _DRIVE_PROMPT_LEN = len(_DRIVE_PROMPT)
             try:
+                buf_parts: list[str] = []
+                buf_len = 0
+                pending_head: str | None = None
+                overlap_parts: list[str] = []
+                overlap_len = 0
+                tail_win = ""
+                discarding = False
+                url_prefix = ""
+                url_parts: list[str] = []
                 while True:
                     ch = proc.stdout.read(1)
+                    if url_parts:
+                        if not ch or ch.isspace() or ch == "\x1b":
+                            _publish_drive_url(url_parts)
+                            url_parts.clear()
+                        elif len(url_parts) <= _MAX_DRIVE_AUTH_URL_CHARS:
+                            url_parts.append(ch)
+                    elif ch:
+                        url_prefix = (url_prefix + ch)[-len(_DRIVE_AUTH_URL_PREFIX):]
+                        if url_prefix == _DRIVE_AUTH_URL_PREFIX:
+                            url_parts.append(url_prefix)
+                            url_prefix = ""
                     if not ch:
-                        if buf:
-                            lines.append(buf)
-                            self._append_log(buf, slot=slot)
-                            crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
-                                buf, saw_rich_box_end, saw_traceback
-                            )
-                            if crashed:
-                                cli_crashed.set()
+                        if pending_head is not None:
+                            _emit_drive_line(self._reader_line(pending_head + "".join(overlap_parts), truncated=True))
+                        elif buf_parts:
+                            _emit_drive_line(self._reader_line("".join(buf_parts)))
                         break
-                    buf += ch
-                    if ch == "\n" or "Press Enter after you have granted access" in buf:
-                        lines.append(buf)
-                        self._append_log(buf, slot=slot)
-                        crashed, saw_rich_box_end, saw_traceback = _is_terminal_cli_crash_line(
-                            buf, saw_rich_box_end, saw_traceback
-                        )
-                        if crashed:
-                            cli_crashed.set()
-                        m = _URL_RE.search(buf)
-                        if m:
-                            with self._lock:
-                                if not st.drive_ack_event.is_set():
-                                    st.auth_url = m.group(1).strip()
-                                    st.active_state = "awaiting_drive_auth"
-                            prompted.set()
-                        elif "Press Enter after you have granted access" in buf:
-                            with self._lock:
-                                if not st.drive_ack_event.is_set() and st.active_state != "awaiting_drive_auth":
-                                    st.active_state = "awaiting_drive_auth"
-                            prompted.set()
-                        buf = ""
+                    tail_win = (tail_win + ch)[-_DRIVE_PROMPT_LEN:]
+                    hit_prompt = tail_win == _DRIVE_PROMPT
+                    if pending_head is not None:
+                        if ch == "\n":
+                            _emit_drive_line(self._reader_line(pending_head + "".join(overlap_parts), truncated=True))
+                            pending_head = None
+                            overlap_parts.clear()
+                            overlap_len = 0
+                            tail_win = ""
+                        elif hit_prompt:
+                            _emit_drive_line(self._reader_line(pending_head, truncated=True, complete=False))
+                            _emit_drive_line(_DRIVE_PROMPT)
+                            pending_head = None
+                            overlap_parts.clear()
+                            overlap_len = 0
+                            tail_win = ""
+                        else:
+                            overlap_parts.append(ch)
+                            overlap_len += len(ch)
+                            if overlap_len >= _REDACT_OVERLAP_BYTES:
+                                _emit_drive_line(self._reader_line(pending_head, truncated=True, complete=False))
+                                pending_head = None
+                                overlap_parts.clear()
+                                overlap_len = 0
+                                discarding = True
+                        continue
+                    if discarding:
+                        if ch == "\n":
+                            discarding = False
+                            tail_win = ""
+                        elif hit_prompt:
+                            _emit_drive_line(_DRIVE_PROMPT)
+                            discarding = False
+                            tail_win = ""
+                        continue
+                    buf_parts.append(ch)
+                    buf_len += len(ch)
+                    if ch == "\n" or hit_prompt:
+                        _emit_drive_line(self._reader_line("".join(buf_parts)))
+                        buf_parts.clear()
+                        buf_len = 0
+                        tail_win = ""
+                    elif buf_len >= MAX_READER_LINE_BYTES:
+                        pending_head = "".join(buf_parts)
+                        buf_parts.clear()
+                        buf_len = 0
+                        overlap_parts.clear()
+                        overlap_len = 0
             except Exception:
                 pass
+            finally:
+                _close_pipe(proc.stdout)
 
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
@@ -2036,21 +2551,15 @@ class ColabRuntimeManager:
                 if st.drive_proc is proc:
                     st.drive_proc = None
             reader.join(timeout=2.0)
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+            reader_stuck = reader.is_alive()
+            _close_pipe(proc.stdin)
+            if not reader_stuck:
+                _close_pipe(proc.stdout)
             with self._lock:
                 if st.active_proc is proc:
                     st.active_proc = None
                 st.auth_url = None
-        return rc, "".join(lines), timed_out_auth
+        return rc, collector.text(), timed_out_auth
 
     def _startup_worker(self, env_copy: dict, colab_bin: str, lock_ctx, *, slot: str = "primary") -> None:
         slot_name = normalize_slot(slot)
@@ -2070,7 +2579,7 @@ class ColabRuntimeManager:
                             st.auth_required_error = True
                         raise RuntimeError(message("colab_cli_auth_required"))
                     raise RuntimeError(message("colab_start_failed", reason="colab sessions query failed"))
-                has_target = any(s["name"] == session_name for s in sessions["named"])
+                has_target = self._has_named_session(sessions, session_name)
                 if not has_target and sessions["orphans"]:
                     endpoints = ", ".join(s["endpoint"] for s in sessions["orphans"])
                     raise RuntimeError(message("colab_orphan_blocked", sessions=endpoints))
@@ -2116,7 +2625,7 @@ class ColabRuntimeManager:
                                     return
                                 if check_sessions.get("ok") is False:
                                     raise RuntimeError(message("colab_start_failed", reason="colab sessions query failed after timeout"))
-                                if any(s["name"] == session_name for s in check_sessions["named"]):
+                                if self._has_named_session(check_sessions, session_name):
                                     provisioned = True
                                     break
                                 if check_sessions["orphans"]:
@@ -2437,6 +2946,9 @@ class ColabRuntimeManager:
                 st.auth_required_error = False
                 st.auth_url = None
                 st.logs.clear()
+                st.logs_bytes = 0
+                st.logs_truncated = False
+                st.log_tracker = control.LogAlertTracker()
                 st.active_state = "provisioning"
                 st.worker_thread = t
                 set_active = True
@@ -2757,7 +3269,7 @@ class ColabRuntimeManager:
                 if allow_cached_absent:
                     return 0, False, True
                 sess = self._query_sessions(colab_bin, settings["colab_auth"], env_copy, force=True)
-                has_active_session = any(item["name"] == session_name for item in sess.get("named", []))
+                has_active_session = self._has_named_session(sess, session_name)
                 unknown = (not sess.get("ok")) or has_active_session
                 return 0, unknown, (not unknown)
             return int(rq), False, False
@@ -2952,6 +3464,11 @@ class ColabRuntimeManager:
                     "queue_running": 0,
                     "queue_pending": 0,
                 })
+            with self._lock:
+                primary_log_snapshot = self._snapshot_logs_locked("primary", env_copy)
+                p_alert_seq = int(self._slots["primary"].log_tracker.seq)
+                p_alert_counts = dict(self._slots["primary"].log_tracker.counts)
+            p_logs, p_truncated = self._redact_logs_tail(*primary_log_snapshot)
             managed_nodes = []
             for entry in (other_status.get("managed_nodes") or []):
                 if isinstance(entry, dict) and entry.get("slot") == "primary":
@@ -2968,7 +3485,10 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("primary"),
+                        "logs": p_logs,
+                        "logs_truncated": p_truncated,
+                        "log_alert_seq": p_alert_seq,
+                        "log_alert_counts": dict(p_alert_counts),
                     })
                 else:
                     managed_nodes.append(entry)
@@ -2983,8 +3503,23 @@ class ColabRuntimeManager:
                 "total_count": len(nodes_list),
                 "managed_nodes": managed_nodes,
                 "has_session": False,
+                "logs": p_logs,
+                "logs_truncated": p_truncated,
+                "log_alert_seq": p_alert_seq,
+                "log_alert_counts": dict(p_alert_counts),
             }
         else:
+            with self._lock:
+                primary_log_snapshot = self._snapshot_logs_locked("primary", env_copy)
+                secondary_log_snapshot = self._snapshot_logs_locked("secondary", env_copy)
+                p_alert_seq = int(self._slots["primary"].log_tracker.seq)
+                p_alert_counts = dict(self._slots["primary"].log_tracker.counts)
+                s_alert_seq = int(self._slots["secondary"].log_tracker.seq)
+                s_alert_counts = dict(self._slots["secondary"].log_tracker.counts)
+            p_logs, p_truncated = self._redact_logs_tail(*primary_log_snapshot)
+            s_logs, s_truncated = self._redact_logs_tail(*secondary_log_snapshot)
+            primary_display = self._redact_text(session_name)
+            secondary_display = self._redact_text(self._session_name(settings, "secondary"))
             primary_node = {
                 "url": primary_url,
                 "label": comfy.endpoint_label(primary_url) if primary_url else "",
@@ -3007,7 +3542,7 @@ class ColabRuntimeManager:
                 "managed_nodes": [
                     {
                         "slot": "primary",
-                        "session": session_name,
+                        "session": primary_display,
                         "tunnel": self._tunnel_provider("primary"),
                         "ephemeral": False,
                         "url": primary_url,
@@ -3022,11 +3557,14 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("primary"),
+                        "logs": p_logs,
+                        "logs_truncated": p_truncated,
+                        "log_alert_seq": p_alert_seq,
+                        "log_alert_counts": dict(p_alert_counts),
                     },
                     {
                         "slot": "secondary",
-                        "session": self._session_name(settings, "secondary"),
+                        "session": secondary_display,
                         "tunnel": self._tunnel_provider("secondary"),
                         "ephemeral": True,
                         "url": "",
@@ -3041,10 +3579,13 @@ class ColabRuntimeManager:
                         "queue_pending": 0,
                         "auth_url": None,
                         "error": None,
-                        "logs": self._logs_tail("secondary"),
+                        "logs": s_logs,
+                        "logs_truncated": s_truncated,
+                        "log_alert_seq": s_alert_seq,
+                        "log_alert_counts": dict(s_alert_counts),
                     },
                 ],
-                "session": session_name,
+                "session": primary_display,
                 "gpu": settings["colab_gpu"],
                 "cli_available": True,
                 "has_session": False,
@@ -3052,7 +3593,10 @@ class ColabRuntimeManager:
                 "auth_url": None,
                 "error": None,
                 "orphan_sessions": [],
-                "logs": self._logs_tail("primary"),
+                "logs": p_logs,
+                "logs_truncated": p_truncated,
+                "log_alert_seq": p_alert_seq,
+                "log_alert_counts": dict(p_alert_counts),
             }
         return {
             "stopped": True,

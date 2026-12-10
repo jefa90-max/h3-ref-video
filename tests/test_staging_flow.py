@@ -35,7 +35,7 @@ class StagingFlow(unittest.TestCase):
         self.segments = film.plan(self.script['shots'])
         self.pictures = {s['idx']:film.refs(self.script,s,mode) for s in self.segments}
 
-    def draw(self, text, references, aspect, output, record, task=None):
+    def draw(self, text, references, aspect, output, record, task=None, *, settle=None):
         output.write_bytes(b'frame')
         return 0.1
 

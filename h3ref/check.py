@@ -6,7 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import config, http, media
+from . import config, control, http, media
 
 ASK = ("These are frames sampled in order from one AI-generated video clip. Did the video model burn text into the "
        "picture: subtitles or captions along the bottom, speech text, titles, or words floating over the scene? Writing "
@@ -14,14 +14,17 @@ ASK = ("These are frames sampled in order from one AI-generated video clip. Did 
        '{"burned_text": true/false, "frames": [1-based frame numbers with such text], "text": "what it says, if readable"}.')
 
 
-def subtitles(video: Path) -> dict:
+def subtitles(video: Path, *, should_pause=None) -> dict:
     """{burned_text, frames, text} from 8 frames of the clip."""
+    control.check_pause(should_pause=should_pause)
     with tempfile.TemporaryDirectory() as tmp:
         frames = media.sample_frames(video, Path(tmp))
         parts = [{"type": "text", "text": ASK}] + [
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(p.read_bytes()).decode()}} for p in frames]
+    control.check_pause(should_pause=should_pause)
     out = http.request(config.VISION_BASE + "/chat/completions", config.vision_key(),
-                       {"model": config.VISION_MODEL, "messages": [{"role": "user", "content": parts}], "max_tokens": 2000, "stream": False})
+                       {"model": config.VISION_MODEL, "messages": [{"role": "user", "content": parts}], "max_tokens": 2000, "stream": False},
+                       should_pause=should_pause)
     text = ((out.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     m = re.search(r"\{.*\}", text, re.S)
     try:

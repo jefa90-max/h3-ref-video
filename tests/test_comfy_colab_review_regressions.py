@@ -768,7 +768,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             seg1 = {"idx": 1, "shots": [{"action": "b", "start": 5, "end": 10}], "seconds": 5}
             waiting_entered = threading.Event()
 
-            def fake_gen_segment(j, f, seg, p, *, reference_paths=None, node_pool=None, abort=None):
+            def fake_gen_segment(j, f, seg, p, *, reference_paths=None, node_pool=None, abort=None, **_kw):
                 if seg["idx"] == 0:
                     waiting_entered.set()
                     # Block in real acquire() until seg 1 fails and sets abort
@@ -1129,7 +1129,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             pics = {0: [], 1: [], 2: []}
             dispatched_other: list[int] = []
 
-            def fake_gen_seg(j, f_obj, seg, p_list, node_pool=None, abort=None):
+            def fake_gen_seg(j, f_obj, seg, p_list, node_pool=None, abort=None, **_kw):
                 if seg["idx"] == 0:
                     raise RuntimeError("inflight seg1 prompt_lost")
                 dispatched_other.append(seg["idx"])
@@ -1828,7 +1828,9 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "0\\.0s"):
                     cli_entry.cmd_one(args_zero)
             self.assertFalse((one_zero / "clip.mp4").exists())
-            self.assertNotIn("cny", json.loads((one_zero / "state.json").read_text(encoding="utf-8")))
+            zero_state = json.loads((one_zero / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual((zero_state["cny"], zero_state["billed_task"], zero_state["run_s"]), (0.0, "pid-zero", 3.0))
+            self.assertIsNone(zero_state["file"])
 
             # 7. p1/adversarial-native#1 & p2/red-team#5: _is_terminal_cli_crash_line ignores non-traceback Rich boxes
             #    and caught standard tracebacks, triggering only on Rich traceback panels
@@ -2282,7 +2284,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
             seg_dir = root / "seg-https-resume"
             (seg_dir / "inputs" / "segment-rev1").mkdir(parents=True)
             (seg_dir / "inputs" / "segment-edit.json").write_text(
-                json.dumps({"revision": "rev1", "segment": 1, "applied": False, "generated": False}),
+                json.dumps({"revision": "rev1", "number": 1, "applied": False, "generated": False, "previous": {}}),
                 encoding="utf-8",
             )
             (seg_dir / "inputs" / "segment-rev1" / "state.json").write_text(
@@ -2299,7 +2301,7 @@ class ComfyColabReviewRegressionsTest(unittest.TestCase):
                 encoding="utf-8",
             )
             seg_req = {
-                "kind": "film", "demo": False, "operation": "segment", "segment": 1,
+                "kind": "film", "demo": False, "operation": "segment", "segment": 1, "segment_revision": "rev1",
                 "film": {"shots": [{"id": "s1", "start": 0, "end": 10, "prompt": "Shot 1"}]},
                 "frames": {}, "output_dir": str(seg_dir), "lang": "en",
             }

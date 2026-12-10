@@ -137,7 +137,7 @@ class ReviewFlow(unittest.TestCase):
         request = json.loads(path.read_text())
         request.update(operation="pipeline", redo=[1], reset_applied=False)
         path.write_text(json.dumps(request))
-        self.jobs.find(job["id"])["status"] = "failed"
+        self.jobs.find(job["id"]).update(status="failed", operation="pipeline")
         with patch.object(self.jobs, "launch") as launch:
             resumed = self.client.post(f"/api/jobs/{job['id']}/resume", json={}, headers=self.headers)
         self.assertEqual(resumed.status_code, 200)
@@ -188,7 +188,7 @@ class ReviewFlow(unittest.TestCase):
             response = self.client.post(f"/api/jobs/{job['id']}/segments/1/regenerate", json=dict(version=card['version'], prompt_version=card['prompt_version'], prompt=h3, prompt_format='h3'), headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
         submitted = []
-        with patch.object(rh, 'upload', return_value='uploaded'), patch.object(rh, 'submit_with_retry', side_effect=lambda graph, **kw: submitted.append(graph) or 'edited-task'), patch.object(rh, 'poll', return_value=dict(state='done', url='offline://video', cny=1)), patch.object(film.http, 'download', side_effect=lambda url, path: path.write_bytes(f'new video {len(submitted)}'.encode())), patch.object(media, 'last_frame', side_effect=lambda clip, path: path.write_bytes(b'new tail')), patch.object(media, 'duration', return_value=4), patch.object(media, 'join', side_effect=lambda paths, path: path.write_bytes(b'assembled')), patch.object(rewrite, 'rewrite', side_effect=AssertionError('rewrote H3 override')):
+        with patch.object(rh, 'upload', return_value='uploaded'), patch.object(rh, 'submit_with_retry', side_effect=lambda graph, **kw: submitted.append(graph) or 'edited-task'), patch.object(rh, 'poll', return_value=dict(state='done', url='offline://video', cny=1)), patch.object(film.http, 'download', side_effect=lambda url, path: path.write_bytes(f'new video {len(submitted)}'.encode())), patch.object(media, 'last_frame', side_effect=lambda clip, path: path.write_bytes(b'new tail')), patch.object(media, 'duration', return_value=4), patch.object(media, 'join', side_effect=lambda paths, path, **kwargs: path.write_bytes(b'assembled')), patch.object(rewrite, 'rewrite', side_effect=AssertionError('rewrote H3 override')):
             segments.regenerate(json.loads((out / 'inputs/request.json').read_text()))
             self.jobs.find(job['id'])['status'] = 'succeeded'
             with patch('workbench.jobs.preflight'), patch.object(self.jobs, 'launch'):
@@ -239,7 +239,7 @@ class ReviewFlow(unittest.TestCase):
              patch.object(rh, "poll", return_value={"state": "done", "url": "https://cdn.example/v.mp4", "cny": 1}), \
              patch.object(film.http, "download", side_effect=lambda u, p: p.write_bytes(b"new")), \
              patch.object(media, "last_frame", side_effect=lambda c, p: p.write_bytes(b"new-tail")), \
-             patch.object(media, "join", side_effect=lambda ps, p: p.write_bytes(b"film")), \
+             patch.object(media, "join", side_effect=lambda ps, p, **kwargs: p.write_bytes(b"film")), \
              patch.object(media, "duration", return_value=24):
             storyboard.run(json.loads((out / "inputs/request.json").read_text()))
         self.assertEqual((out / "clips/seg1.mp4").read_bytes(), b"old-1")
@@ -282,7 +282,7 @@ class ReviewFlow(unittest.TestCase):
                      patch.object(rh, "poll", return_value={"state": "done", "url": "https://cdn.example/v.mp4", "cny": 1}), \
                      patch.object(film.http, "download", side_effect=lambda u, p: p.write_bytes(b"new-shot-2")), \
                      patch.object(media, "last_frame", side_effect=lambda c, p: p.write_bytes(b"new-tail")), \
-                     patch.object(media, "join", side_effect=lambda ps, p: p.write_bytes(b"film")), \
+                     patch.object(media, "join", side_effect=lambda ps, p, **kwargs: p.write_bytes(b"film")), \
                      patch.object(media, "duration", return_value=24):
                     storyboard.run(json.loads((out / "inputs/request.json").read_text()))
                 from unittest.mock import MagicMock

@@ -81,10 +81,14 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default.strip()
 
 
+class MissingConfiguration(SystemExit):
+    """A required environment setting is absent."""
+
+
 def need(name: str, what: str) -> str:
     v = env(name)
     if not v:
-        raise SystemExit(f"缺少 {name}（{what}）：写进仓库根目录的 .env，或者 export {name}=…；格式见 .env.example")
+        raise MissingConfiguration(f"缺少 {name}（{what}）：写进仓库根目录的 .env，或者 export {name}=…；格式见 .env.example")
     return v
 
 
@@ -93,7 +97,17 @@ RH_BASE = env("RUNNINGHUB_BASE", "https://www.runninghub.cn")
 RH_WORKFLOW_ID = "2113525277564424193"
 RH_GRAPH = ROOT / "workflows/h3-ref2va-turbo.json"
 COMFY_GRAPH = ROOT / "workflows/comfy-h3-ref2va.json"
-RH_CONCURRENCY = int(env("RUNNINGHUB_CONCURRENCY", "3"))          # set to the account's API allowance; website tasks share it
+
+
+def _default_rh_concurrency() -> int:
+    try:
+        concurrency = int(env("RUNNINGHUB_CONCURRENCY", "3"))
+    except ValueError:
+        return 3
+    return concurrency if concurrency > 0 else 3
+
+
+RH_CONCURRENCY = _default_rh_concurrency()  # website tasks share the API allowance
 RH_COIN_CNY = float(env("RUNNINGHUB_COIN_CNY", str(399 / 180000)))  # what one RH coin cost you (Max monthly: ¥399 for 180k)
 H3_STEPS = int(env("H3_STEPS", "20"))
 SIZES = {"9:16": (544, 960), "16:9": (960, 544), "1:1": (736, 736)}
@@ -151,6 +165,9 @@ def _parse_positive_int(raw: str, name: str) -> int:
 
 
 def validate_endpoint_url(raw: str, name: str) -> str:
+    if ("," in raw or raw.splitlines(keepends=True) != raw.splitlines()
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw)):
+        raise ValueError(f"{name} must be a single URL without delimiters or control characters")
     cleaned = raw.strip()
     if not cleaned:
         return ""
@@ -240,7 +257,9 @@ def video_settings(environ=None) -> dict:
         comfy_concurrency = max(1, len(comfyui_urls))
         comfy_concurrency_explicit = False
     raw_rh_conc = values.get("RUNNINGHUB_CONCURRENCY", "").strip()
-    rh_concurrency = _parse_positive_int(raw_rh_conc, "RUNNINGHUB_CONCURRENCY") if raw_rh_conc else RH_CONCURRENCY
+    rh_concurrency = 3 if "RUNNINGHUB_CONCURRENCY" in values else RH_CONCURRENCY
+    if raw_rh_conc:
+        rh_concurrency = _parse_positive_int(raw_rh_conc, "RUNNINGHUB_CONCURRENCY")
     colab_session = values.get("COLAB_SESSION", "").strip() or "comfy-a100"
     colab_gpu = values.get("COLAB_GPU", "").strip().upper() or "G4"
     if colab_gpu not in COLAB_GPUS:
@@ -347,8 +366,45 @@ def comfy_url(environ=None) -> str:
     return comfy_urls(environ)[0]
 
 
+_VIDEO_NON_KEY_VARS = (
+    "VIDEO_PROVIDER",
+    "COMFYUI_URL",
+    "COMFYUI_PRESET",
+    "COMFYUI_RESOLUTION",
+    "COMFYUI_UPSCALE",
+    "COMFYUI_CONCURRENCY",
+    "RUNNINGHUB_CONCURRENCY",
+    "COLAB_GPU",
+    "COLAB_AUTO_START",
+    "COLAB_AUTH",
+)
+
+
+def drain_video_env(environ=None, *, comfyui_urls: list[str] | None = None) -> dict[str, str]:
+    """Return a copy of environ with non-key video_settings() vars reset for drain-only recovery.
+
+    Preserves API keys and valid configured COMFYUI_URL (unless comfyui_urls overrides it),
+    never injecting unverified saved URLs into configured origins.
+    """
+    source = os.environ if environ is None else environ
+    out = dict(source)
+    for var in _VIDEO_NON_KEY_VARS:
+        out[var] = ""
+    if comfyui_urls is not None:
+        out["COMFYUI_URL"] = format_endpoint_urls(list(comfyui_urls))
+    else:
+        raw_urls = str(source.get("COMFYUI_URL") or "").strip()
+        if raw_urls:
+            try:
+                out["COMFYUI_URL"] = format_endpoint_urls(parse_endpoint_urls(raw_urls, "COMFYUI_URL"))
+            except ValueError:
+                out["COMFYUI_URL"] = ""
+    return out
+
+
 def comfy_key(environ=None) -> str:
-    return video_settings(environ)["comfyui_api_key"]
+    values = os.environ if environ is None else environ
+    return str(values.get("COMFYUI_API_KEY") or "").strip()
 
 
 def apimart_key() -> str:

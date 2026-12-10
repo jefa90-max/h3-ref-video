@@ -42,7 +42,7 @@ class FilmCompletion(unittest.TestCase):
         stack.enter_context(patch.object(film.media, "join", side_effect=self.join_saved_clips))
         stack.enter_context(patch.object(film.media, "duration", return_value=20))
 
-    def join_saved_clips(self, paths, output):
+    def join_saved_clips(self, paths, output, **kwargs):
         self.assertEqual([path.read_bytes() for path in paths], [b"saved clip 1", b"saved clip 2"])
         output.write_bytes(b"assembled saved clips")
 

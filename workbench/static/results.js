@@ -12,7 +12,7 @@ Object.assign(state, {
 });
 
 function canGenerateVideo(job) {
-  if (!job?.can_continue || job.status !== "succeeded" || !job.review?.version) return false;
+  if (!job?.can_continue || !["succeeded", "paused", "stopped"].includes(job.status) || !job.review?.version) return false;
   const frames = job.storyboard || [];
   return job.review.kind === "script" || (frames.length === job.review.total && frames.every((frame) => frame.url));
 }
@@ -21,7 +21,7 @@ function renderResultActions() {
   const job = state.selectedJob;
   if (!job) return;
   const locked = state.submitting || running(job);
-  $("resume-job").disabled = locked || job.can_resume_video === false;
+  $("resume-job").disabled = locked || (job.can_resume_video === false && job.recovery_action !== "retrieve_only");
   $("continue-job").disabled = locked || !canGenerateVideo(job);
   $("assemble-job").disabled = locked || !job.can_assemble;
   $("rewrite-missing-prompts").disabled = locked || !job.can_rewrite_prompts || !(job.missing_h3_count > 0);
@@ -123,7 +123,7 @@ function createStoryboardCard(frame, job, carousel) {
     link.append(image);
     media.append(link);
   } else media.append(element("p", "frame-placeholder hint", t("frameWaiting")));
-  if (frame.error || frame.submission_unknown || frame.task_pending) {
+  if (frame.error || (!running(job) && (frame.submission_unknown || frame.task_pending))) {
     const failureMessage = t(frame.submission_unknown ? "frameSubmissionUnknown" : frame.task_pending ? "frameTaskPending" : frame.moderation_failed ? "frameModerationFailed" : "frameGenerationFailed");
     if (!frame.url) media.replaceChildren(element("p", "frame-placeholder hint", failureMessage));
     information.append(element("p", "hint", failureMessage));
@@ -381,9 +381,10 @@ function renderJob(job) {
   $("job-operation").textContent = t({ frames: "operationFrames", frame: "operationFrame", segment: "operationSegment", assemble: "operationAssemble", rewrite_segment: "operationRewriteSegment", rewrite_prompts: "operationRewritePrompts" }[job.operation] || "operationPipeline");
   $("job-created").textContent = dateLabel(job.created_at);
   const failed = ["failed", "interrupted"].includes(job.status);
+  const resumableStatus = failed || ["paused", "stopped"].includes(job.status);
   const activeStage = { pipeline: "stageGeneratingVideo", segment: "stageRegeneratingSegment", assemble: "stageAssembling", rewrite_segment: "stageRewritingPrompts", rewrite_prompts: "stageRewritingPrompts" }[job.operation] || "stageGeneratingFrames";
   const unfinishedClips = Boolean(job.can_resume_pipeline || (job.kind === "film" && (job.segments || []).length > 0 && (job.segments || []).some((segment) => !segment.url)));
-  const stage = failed ? "stageFailed" : running(job) ? activeStage : job.frame_failures ? "stageFramesIncomplete" : job.review_needed ? "stageReview" : (job.pending_assembly && job.assembly?.ready !== false) ? "stageAwaitingAssembly" : unfinishedClips ? "stagePromptsReady" : "stageFinished";
+  const stage = failed ? "stageFailed" : job.status === "paused" ? "stagePaused" : job.status === "stopped" ? "stageStopped" : running(job) ? activeStage : job.frame_failures ? "stageFramesIncomplete" : job.review_needed ? "stageReview" : (job.pending_assembly && job.assembly?.ready !== false) ? "stageAwaitingAssembly" : unfinishedClips ? "stagePromptsReady" : "stageFinished";
   $("stage-title").textContent = t(stage);
   $("stage-hint").textContent = t(stage === "stageReview" && review.kind === "script" ? "stageScriptReviewHint" : `${stage}Hint`);
   $("job-error").hidden = !job.error;
@@ -392,13 +393,13 @@ function renderJob(job) {
   $("frames-count").textContent = job.progress?.frames ?? 0;
   $("clips-count").textContent = job.progress?.clips ?? 0;
   $("files-count").textContent = job.artifacts?.length ?? 0;
-  $("resume-job").hidden = !failed && !job.can_resume_frames && !job.can_resume_pipeline;
-  $("resume-job").textContent = t(job.can_resume_frames ? "resumeFrames" : "resumeJob");
-  $("resume-hint").hidden = !failed && !job.can_resume_frames && !job.can_resume_pipeline;
+  $("resume-job").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline && job.recovery_action !== "retrieve_only";
+  $("resume-job").textContent = t(job.recovery_action === "retrieve_only" ? "resumeRetrieveOnly" : job.can_resume_frames ? "resumeFrames" : "resumeJob");
+  $("resume-hint").hidden = !resumableStatus && !job.can_resume_frames && !job.can_resume_pipeline && job.recovery_action !== "retrieve_only";
   const blockedSegment = ["pipeline", "segment", "rewrite_segment", "rewrite_prompts"].includes(job.operation)
     ? (job.segments || []).find((segment) => (!job.segment_number || segment.number === job.segment_number) && (segment.submission_unknown || (segment.terminal_failed && (job.operation !== "rewrite_segment" && job.operation !== "rewrite_prompts" || job.can_resume_pipeline))))
     : null;
-  $("resume-hint").textContent = t(job.can_resume_video === false ? (blockedSegment ? (blockedSegment.submission_unknown ? "segmentSubmissionUnknown" : "segmentTerminalFailed") : "resumeBlockedHint") : "resumeHint");
+  $("resume-hint").textContent = t((job.can_resume_video === false && job.recovery_action !== "retrieve_only") ? (blockedSegment ? (blockedSegment.submission_unknown ? "segmentSubmissionUnknown" : "segmentTerminalFailed") : "resumeBlockedHint") : "resumeHint");
   $("review-section").hidden = job.kind !== "film";
   $("review-progress").textContent = t(review.kind === "script" ? "scriptPlanForReview" : "reviewSummary", { total: review.total || 0 });
   $("review-badge").textContent = t(review.complete ? "reviewComplete" : "reviewPending");
@@ -411,8 +412,9 @@ function renderJob(job) {
   $("job-output").textContent = job.output_dir;
   const logs = $("job-logs");
   const atBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 35;
-  if (logs.textContent !== (job.logs || t("logsEmpty"))) {
-    logs.textContent = job.logs || t("logsEmpty");
+  const logText = job.logs === null ? t("logsUnavailable") : (job.logs || t("logsEmpty"));
+  if (logs.textContent !== logText) {
+    logs.textContent = logText;
     if (atBottom) logs.scrollTop = logs.scrollHeight;
   }
   $("log-live").hidden = !running(job);
@@ -425,6 +427,24 @@ function renderJob(job) {
   renderResultActions();
 }
 
+async function fetchJobSnapshot(jobId) {
+  const baseUrl = `/api/jobs/${encodeURIComponent(jobId)}`;
+  try {
+    return { job: await request(baseUrl), logError: null };
+  } catch (error) {
+    if (!(error?.status >= 400) || error.status === 404) throw error;
+    try {
+      const fallback = await request(`${baseUrl}?include_logs=0`);
+      if (fallback && typeof fallback === "object" && fallback.id) {
+        return { job: fallback, logError: error };
+      }
+    } catch {
+      // Keep the primary snapshot error when the log-free fallback also fails.
+    }
+    throw error;
+  }
+}
+
 function schedulePoll(delayMs = 1400) {
   clearTimeout(state.pollTimer);
   state.pollTimer = setTimeout(refreshJob, delayMs);
@@ -434,13 +454,27 @@ async function refreshJob() {
   if (state.submitting) return;
   const revision = ++state.jobRevision;
   try {
-    const job = await request(`/api/jobs/${encodeURIComponent(state.jobId)}`);
+    const { job, logError } = await fetchJobSnapshot(state.jobId);
     if (revision !== state.jobRevision) return;
-    state.pollFailures = 0;
     state.selectedJob = job;
     renderJob(job);
-    if (state.pollError) clearNotices();
-    if (running(job)) schedulePoll();
+    if (logError) {
+      const msg = t("logsLoadFailed", { error: logError.message });
+      const banner = $("global-error");
+      if (banner.hidden || state.pollError) {
+        if (banner.hidden || banner.textContent !== msg) showError(msg);
+        state.pollError = true;
+      }
+      if (running(job)) {
+        const delay = Math.min(1400 * 2 ** state.pollFailures, 30000);
+        state.pollFailures = Math.min(state.pollFailures + 1, 6);
+        schedulePoll(delay);
+      }
+    } else {
+      state.pollFailures = 0;
+      if (state.pollError) clearNotices();
+      if (running(job)) schedulePoll();
+    }
   } catch (error) {
     if (revision !== state.jobRevision) return;
     showError(t("pollError", { error: error.message }));
@@ -514,7 +548,12 @@ $("continue-job").addEventListener("click", async () => {
   if (canGenerateVideo(job)) await runJobAction(`/api/jobs/${encodeURIComponent(job.id)}/continue`, { review_version: job.review.version, approved: true });
 });
 $("resume-job").addEventListener("click", async () => {
-  if (state.selectedJob) await runJobAction(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, {});
+  const job = state.selectedJob;
+  if (!job) return;
+  const payload = {};
+  if (job.operation_id) payload.operation_id = job.operation_id;
+  if (job.recovery_action === "retrieve_only") payload.intent = "retrieve_only";
+  await runJobAction(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, payload);
 });
 renderPage = () => renderJob(state.selectedJob);
 
@@ -523,7 +562,7 @@ async function initializeResults() {
     const revision = ++state.jobRevision;
     const langPromise = loadLanguage(state.language);
     const bootstrapPromise = typeof request === "function" ? request("/api/bootstrap") : null;
-    const jobPromise = typeof request === "function" && state.jobId ? request(`/api/jobs/${encodeURIComponent(state.jobId)}`) : null;
+    const jobPromise = typeof request === "function" && state.jobId ? fetchJobSnapshot(state.jobId) : null;
     bootstrapPromise?.catch(() => {});
     jobPromise?.catch(() => {});
     await langPromise;
@@ -534,10 +573,14 @@ async function initializeResults() {
     }
     if (!jobPromise) return;
     try {
-      const job = await jobPromise;
+      const { job, logError } = await jobPromise;
       if (revision === state.jobRevision) {
         state.selectedJob = job;
         renderJob(job);
+        if (logError) {
+          if (typeof showError === "function") showError(t("logsLoadFailed", { error: logError.message }));
+          state.pollError = true;
+        }
         if (running(job)) schedulePoll();
       }
     } catch (error) {

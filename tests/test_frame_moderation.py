@@ -114,7 +114,7 @@ class FrameModeration(unittest.TestCase):
             target = out / "frames" / "s1-1.png"
             Image.new("RGB", (8, 8), "red").save(target)
             original = target.read_bytes()
-            previous = {"prompt": "old prompt", "task": "old-task"}
+            previous = {"prompt": "old prompt", "task": "old-task", "file": str(target)}
             film.Job(out).put("frames", "s1-1", **previous)
             (out / "inputs" / "frame-edit.json").write_text(json.dumps({"key": "s1-1", "prompt": "rejected prompt",
                 "revision": "edit", "previous": previous, "task": None}))

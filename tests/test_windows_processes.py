@@ -247,6 +247,130 @@ class WindowsJobOwnership(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs["close_fds"])
         self.assertEqual(popen.call_args.args[0][-2:], ["h3ref.py", "one"])
 
+    # Value: protects=workbench/processes.py WindowsJob.has_active_processes fail-closed behavior, idempotent close_handle, and wait_for_exit exception suppression; fails_when=QueryInformationJobObject failure returns False (unlocking Windows mutex while descendants live), double close_handle invokes Win32 CloseHandle twice, or wait_for_exit propagates cleanup exceptions; why_new=existing WindowsJobOwnership tests never call has_active_processes or repeated close_handle, and test_job_pause_stop.py only mocks fake_wjob; seam=none; no_claim=real Win32 kernel32 execution (tested via WindowsJobOwnership mocked kernel32 boundary)
+    def test_has_active_processes_fail_closed_idempotent_close_and_wait_for_exit_guard(self):
+        owned = processes.WindowsJob()
+
+        # 1. ActiveProcesses > 0 -> True; ActiveProcesses == 0 -> False.
+        self.kernel.QueryInformationJobObject.side_effect = lambda h, k, acc, sz, wr: (
+            setattr(acc._obj, "ActiveProcesses", 3) or 1
+        )
+        self.assertTrue(owned.has_active_processes())
+        self.kernel.QueryInformationJobObject.side_effect = lambda h, k, acc, sz, wr: (
+            setattr(acc._obj, "ActiveProcesses", 0) or 1
+        )
+        self.assertFalse(owned.has_active_processes())
+
+        # 2. QueryInformationJobObject returning 0 or raising OSError must fail closed (True).
+        self.kernel.QueryInformationJobObject.side_effect = None
+        self.kernel.QueryInformationJobObject.return_value = 0
+        self.assertTrue(owned.has_active_processes())
+        self.kernel.QueryInformationJobObject.side_effect = OSError("access denied")
+        self.assertTrue(owned.has_active_processes())
+
+        # 3. close_handle() is idempotent and has_active_processes() returns False once handle is None.
+        owned.close_handle()
+        owned.close_handle()
+        self.kernel.CloseHandle.assert_called_once_with(0x123456789)
+        self.assertIsNone(owned.handle)
+        self.assertFalse(owned.has_active_processes())
+
+        # 4. wait_for_exit swallows cleanup exceptions instead of crashing the daemon watcher thread.
+        owned2 = processes.WindowsJob()
+        child = Mock()
+        child.wait.return_value = 0
+        with patch.object(owned2, "stop", side_effect=OSError("cleanup error")):
+            owned2.wait_for_exit(child)
+        child.wait.assert_called_once()
+
+    # Value: protects=workbench/processes.py windows_process_create_time and windows_terminate_verified_pid against Windows PID reuse; fails_when=mismatched creation FILETIME still invokes TerminateProcess or invalid identity is accepted; why_new=new Windows PID creation-time verification helper added for Pass 3 B2/B3 crash recovery; seam=none; no_claim=real Win32 kernel32 execution (mocked WinDLL)
+    def test_windows_process_create_time_and_verified_terminate_guard_pid_reuse(self):
+        fake_kernel = Mock()
+        fake_kernel.OpenProcess.return_value = 0x555
+        fake_kernel.CloseHandle.return_value = 1
+        fake_kernel.TerminateProcess.return_value = 1
+        fake_kernel.WaitForSingleObject.return_value = 0
+
+        def _fill_times(_h, created_ptr, _ex, _kt, _ut):
+            created_ptr._obj.dwLowDateTime = 0x00001234
+            created_ptr._obj.dwHighDateTime = 0x00000002
+            return 1
+
+        fake_kernel.GetProcessTimes.side_effect = _fill_times
+        expected = f"win:{(0x00000002 << 32) | 0x00001234}"
+
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=fake_kernel):
+            self.assertEqual(processes.windows_process_create_time(4321), expected)
+            # 1. Mismatched expected identity (PID reused) must NOT call TerminateProcess!
+            processes.windows_terminate_verified_pid(4321, "win:999999")
+            fake_kernel.TerminateProcess.assert_not_called()
+            # 2. Matching identity DOES invoke TerminateProcess + WaitForSingleObject.
+            processes.windows_terminate_verified_pid(4321, expected)
+            fake_kernel.TerminateProcess.assert_called_once_with(0x555, 1)
+            fake_kernel.WaitForSingleObject.assert_called_once()
+            # 3. Unverified non-win identity raises PermissionError.
+            with self.assertRaises(PermissionError):
+                processes.windows_terminate_verified_pid(4321, None)
+
+    # Value: protects=workbench/processes.py windows_process_create_time and windows_terminate_verified_pid fail-closed on non-87/GetProcessTimes errors and WaitForSingleObject exit detection when TerminateProcess fails; fails_when='inaccessible' or unexpected Win32 errors fail open, or an already-exited pinned handle raises WinError(5); why_new=prior tests did not cover non-87 OpenProcess, GetProcessTimes failure, or WaitForSingleObject(handle, 0) on TerminateProcess failure; seam=none; no_claim=real Win32 kernel32 execution (mocked WinDLL)
+    def test_windows_terminate_verified_pid_fails_closed_on_inaccessible(self):
+        expected = "win:8589939252"
+        # 1. Pre-check returns 'inaccessible' -> must raise PermissionError, not silently return None.
+        with patch.object(processes, "windows_process_create_time", return_value="inaccessible"):
+            with self.assertRaises(PermissionError):
+                processes.windows_terminate_verified_pid(4321, expected)
+
+        # 2. TerminateProcess fails and WaitForSingleObject(handle, 0) returns WAIT_TIMEOUT (still alive) -> raises WinError.
+        fake_kernel = Mock()
+        fake_kernel.OpenProcess.return_value = 0x556
+        fake_kernel.CloseHandle.return_value = 1
+        fake_kernel.TerminateProcess.return_value = 0
+        fake_kernel.WaitForSingleObject.return_value = 258  # WAIT_TIMEOUT
+
+        def _fill_times(_h, created_ptr, _ex, _kt, _ut):
+            created_ptr._obj.dwLowDateTime = 0x00001234
+            created_ptr._obj.dwHighDateTime = 0x00000002
+            return 1
+
+        fake_kernel.GetProcessTimes.side_effect = _fill_times
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=fake_kernel), \
+             patch.object(processes.ctypes, "get_last_error", create=True, return_value=5), \
+             patch.object(processes.ctypes, "WinError", create=True, side_effect=lambda c: OSError(c, f"WinError {c}")), \
+             patch.object(processes, "windows_process_create_time", return_value=expected):
+            with self.assertRaisesRegex(OSError, "WinError 5"):
+                processes.windows_terminate_verified_pid(4321, expected)
+        fake_kernel.WaitForSingleObject.assert_called_once_with(0x556, 0)
+        fake_kernel.CloseHandle.assert_called_once_with(0x556)
+
+        # 3. TerminateProcess fails but WaitForSingleObject(handle, 0) == 0 (already exited while handle pins PID) -> clean return.
+        fake_kernel.WaitForSingleObject.reset_mock()
+        fake_kernel.CloseHandle.reset_mock()
+        fake_kernel.WaitForSingleObject.return_value = 0  # WAIT_OBJECT_0
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=fake_kernel), \
+             patch.object(processes.ctypes, "get_last_error", create=True, return_value=5), \
+             patch.object(processes, "windows_process_create_time", return_value=expected):
+            processes.windows_terminate_verified_pid(4321, expected)
+        fake_kernel.WaitForSingleObject.assert_called_once_with(0x556, 0)
+        fake_kernel.CloseHandle.assert_called_once_with(0x556)
+
+        # 4. windows_process_create_time returns None ONLY on error 87; non-87 OpenProcess and GetProcessTimes failures return 'inaccessible'.
+        k_err = Mock()
+        k_err.OpenProcess.return_value = None
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=k_err), \
+             patch.object(processes.ctypes, "get_last_error", create=True, return_value=87):
+            self.assertIsNone(processes.windows_process_create_time(4321))
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=k_err), \
+             patch.object(processes.ctypes, "get_last_error", create=True, return_value=8):
+            self.assertEqual(processes.windows_process_create_time(4321), "inaccessible")
+        k_gpt = Mock()
+        k_gpt.OpenProcess.return_value = 0x557
+        k_gpt.GetProcessTimes.return_value = 0
+        k_gpt.CloseHandle.return_value = 1
+        with patch.object(processes.ctypes, "WinDLL", create=True, return_value=k_gpt):
+            self.assertEqual(processes.windows_process_create_time(4321), "inaccessible")
+        k_gpt.CloseHandle.assert_called_once_with(0x557)
+
+
 
 @unittest.skipIf(os.name == "nt", "requires POSIX process groups")
 class PosixProcessTreeIntegration(unittest.TestCase):

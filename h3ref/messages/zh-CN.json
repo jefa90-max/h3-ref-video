@@ -5,6 +5,9 @@
   "submission_exhausted": "RunningHub 第 {attempt}/{limit} 次提交失败，已达到 {limit} 次上限：{reason}。问题解决后可续跑原任务。",
   "submission_failed": "RunningHub 提交失败：{reason}",
   "submission_unknown": "第 {number} 段上次提交的结果未知，已停止自动重提，避免重复付费。请在 RunningHub 核对任务，再恢复本地任务记录：{path}",
+  "film_redo_deferred": "片段 {segments} 暂缓重生成。请在未决任务恢复结算后重新执行 --redo。",
+  "media_invalid_video_dimensions": "视频尺寸 {width}×{height} 无效：{path}",
+  "film_assembly_cleanup_failed": "无法清理 {path} 的遗留拼接文件。{detail}",
   "film_assembly_start": "全部 {count} 个片段已就绪，正在拼接完整视频…",
   "film_assembly_done": "完整视频已保存，可直接预览：{path}",
   "subtitle_check_help": "生成后一定查一次烧字幕",
@@ -12,6 +15,7 @@
   "subtitle_check_start": "正在检查字幕：第 {number}/{total} 段…",
   "subtitle_check_done": "第 {number} 段字幕检查完成。",
   "subtitle_check_failed": "第 {number} 段字幕检查未完成，继续处理：{error}",
+  "one_burned_subtitles": "注意：画面里烧了字幕/文字：{text} —— 换个种子（--seed）重跑，或者删掉那句台词",
   "frame_moderation_failed": "分镜图内容审核未通过，已记为失败且不会自动重试。请手工修改提示词后，从该分镜卡片重新生成。原始错误：{reason}",
   "frames_partial": "其余分镜已处理，{count} 张生成失败并已保留。请从分镜卡片手动处理；分镜完整后再生成视频。",
   "frame_output_missing": "分镜图输出文件缺失：{path}",
@@ -76,6 +80,7 @@
   "colab_orphan_blocked": "检测到云端已有未关联本机的孤立 Colab 会话（{sessions}），已阻止重复新开 GPU 实例以免双倍扣费。请先在 Colab 网页核对或释放旧实例。",
   "colab_drive_timeout": "等待 Google Drive 授权确认超时（{seconds} 秒），已终止本次挂载；请重新点击启动并完成浏览器授权。",
   "colab_start_failed": "Colab ComfyUI 启动失败：{reason}",
+  "colab_sessions_stdout_busy": "后台进程仍占用上次 Colab 查询的输出通道，已暂停会话查询。",
   "colab_provision_retry": "[分配] 申请 {gpu} 实例第 {attempt}/{total} 次失败（{reason}），{seconds} 秒后自动重试…",
   "colab_provision_exhausted": "连续 {attempts} 次申请 Colab {gpu} 均失败（{reason}），Google 后端可能暂时无空闲卡；请稍后重试或切换其他 GPU 规格。",
   "colab_tunnel_unready": "远端启动脚本已执行，但 /system_stats 未在预期时间内返回 HTTP 200。",
@@ -150,5 +155,6 @@
   "dialogue_rate_config_fallback": "语速覆盖配置无效，本次使用默认阈值。请检查 H3_DIALOGUE_RATE_CONFIG。",
   "dialogue_raw_shot": "{shot}（JSON 第 {raw_shot} 镜）",
   "dialogue_source_changed": "当前剧本内容与创建时源文件不同，已针对当前剧本重新估算；创建时快照保留。",
-  "dialogue_arguments_invalid": "请使用 preflight --film <路径|-> [--json] [--fail-on-warn]。"
+  "dialogue_arguments_invalid": "请使用 preflight --film <路径|-> [--json] [--fail-on-warn]。",
+  "job_paused_exit": "已按暂停请求停止新任务派发；已完成与已接单任务号均已保存到 state.json，可安全续跑。"
 }

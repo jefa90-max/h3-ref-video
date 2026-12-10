@@ -7,10 +7,11 @@ RH coins (0.2 a second on the standard machine), an enterprise key pays its wall
 resumes the task instead of paying twice.
 """
 import json
+import math
 import time
 from pathlib import Path
 
-from . import config, http
+from . import config, control, http
 from .i18n import message
 
 # nodes of the workflow we fill in, and their types (checked when the graph is loaded)
@@ -39,9 +40,10 @@ NON_RETRYABLE_STATUSES = {400, 401, 402, 403, 404, 405, 413, 422, 429}
 TERMINAL_POLL_CODES = {401, 403, 404, 807}
 
 
-def _post(path: str, body: dict, timeout: float = 60) -> dict:
+def _post(path: str, body: dict, timeout: float = 60, *, should_pause=None) -> dict:
     key = config.rh_key()
-    out = http.request(config.RH_BASE + path, key, {"apiKey": key, **body}, timeout=timeout, tries=1 if path.endswith("/create") else 3)
+    req_kw = {"should_pause": should_pause} if should_pause is not None else {}
+    out = http.request(config.RH_BASE + path, key, {"apiKey": key, **body}, timeout=timeout, tries=1 if path.endswith("/create") else 3, **req_kw)
     if not isinstance(out, dict):
         raise RuntimeError("RunningHub returned non-object response: " + json.dumps(out, ensure_ascii=False).replace(key, "[key]")[:200])
     if isinstance(out.get("data"), dict):        # connection urls carry temporary credentials
@@ -96,8 +98,13 @@ def estimate_cny(seconds: float) -> float:
 
 
 def submit(g: dict) -> str:
+    workflow_json = json.dumps(g, ensure_ascii=False)
+    checker = control.active_pause_checker()
+    if checker is not None:
+        control.check_pause(should_pause=checker)
+    post_kw = {"should_pause": checker} if checker is not None else {}
     try:
-        out = _post("/task/openapi/create", {"workflowId": config.RH_WORKFLOW_ID, "workflow": json.dumps(g, ensure_ascii=False), "addMetadata": False})
+        out = _post("/task/openapi/create", {"workflowId": config.RH_WORKFLOW_ID, "workflow": workflow_json, "addMetadata": False}, **post_kw)
     except http.HTTPResponseError as exc:
         if exc.status_code in NON_RETRYABLE_STATUSES:
             raise SubmissionRejected(message("submission_rejected", reason=str(exc))) from exc
@@ -115,14 +122,22 @@ def submit(g: dict) -> str:
     return str(task)
 
 
-def submit_with_retry(g: dict, log, *, record_submission=None) -> str:
+def submit_with_retry(g: dict, log, *, record_submission=None, should_pause=None) -> str:
     """Retry only explicit capacity rejections; never retry an ambiguous network failure."""
+    checker = should_pause if should_pause is not None else control.active_pause_checker()
     rejections = {421: 0, 415: 0}
     while True:
+        control.check_pause(should_pause=checker)
         if record_submission:
             record_submission(True)
         try:
-            return submit(g)
+            control.check_pause(should_pause=checker)
+            with control.admission_scope(checker):
+                return submit(g)
+        except (control.JobPaused, config.MissingConfiguration, ValueError) as exc:
+            if record_submission and not isinstance(exc, json.JSONDecodeError):
+                record_submission(False)
+            raise
         except QueueFull as exc:
             if record_submission:
                 record_submission(False)
@@ -134,12 +149,22 @@ def submit_with_retry(g: dict, log, *, record_submission=None) -> str:
                 log(detail)
                 raise SubmissionRejected(detail) from exc
             log(message("submission_retry", attempt=attempt, limit=limit, seconds=60, reason=exc))
-            time.sleep(60)
+            control.sleep_interruptible(60, should_pause=checker, step=1.0, sleep=time.sleep)
         except RuntimeError as exc:
             if isinstance(exc, SubmissionRejected) and record_submission:
                 record_submission(False)
             log(message("submission_failed", reason=exc))
             raise
+
+
+def _poll_metric(value) -> tuple[float, bool]:
+    if isinstance(value, bool):
+        return 0.0, False
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, False
+    return (number, True) if math.isfinite(number) and number >= 0 else (0.0, False)
 
 
 def poll(task: str, *, report_billing: bool = False) -> dict:
@@ -165,21 +190,21 @@ def poll(task: str, *, report_billing: bool = False) -> dict:
     if code == 0 and not out.get("data"):
         return {"state": "failed", "error": "completed without output media"}
     if code != 0 or not out.get("data"):
-        return {"state": "running", "note": f"{code} {out.get('msg', '')}"[:60]}
+        return {"state": "running", "unconfirmed": True, "note": f"{code} {out.get('msg', '')}"[:60]}
     items = out["data"]
     if not isinstance(items, list) or not items or not isinstance(items[0], dict):
         return {"state": "failed", "error": "completed with invalid output list"}
     item = next((d for d in items if isinstance(d, dict) and str(d.get("fileType", "")).lower() in ("mp4", "mov", "webm")), items[0])
     if not item.get("fileUrl"):
         return {"state": "failed", "error": "completed without output fileUrl"}
-    coins = float(item.get("consumeCoins") or 0)
-    money = float(item.get("consumeMoney") or 0)
-    result = {"state": "done", "url": item["fileUrl"], "cny": round(money + coins * config.RH_COIN_CNY, 4), "coins": coins,
-              "money": money, "run_seconds": float(item.get("taskCostTime") or 0)}
+    coins, coins_known = _poll_metric(item.get("consumeCoins"))
+    money, money_known = _poll_metric(item.get("consumeMoney"))
+    run_seconds, run_known = _poll_metric(item.get("taskCostTime"))
+    cny, total_finite = _poll_metric(money + coins * config.RH_COIN_CNY)
+    billing_known = total_finite and (coins_known or money_known)
+    result = {"state": "done", "url": item["fileUrl"], "cny": round(cny, 4) if billing_known else None,
+              "coins": coins if coins_known else None, "money": money if money_known else None,
+              "run_seconds": run_seconds if run_known else None, "billing_complete": total_finite and coins_known and money_known}
     if report_billing:
-        reported = [type(item.get(field)) in (int, float) or
-                    isinstance(item.get(field), str) and bool(item[field].strip())
-                    for field in ("consumeCoins", "consumeMoney")]
-        result["billing_known"] = any(reported)
-        result["billing_complete"] = all(reported)
+        result["billing_known"] = billing_known
     return result

@@ -9,6 +9,7 @@ Frame modes (--frames):
   none   no frames: characters and setting from words and pictures alone, segments chained on the last frame
 """
 import copy
+import contextvars
 import errno
 import hashlib
 import json
@@ -17,14 +18,17 @@ import os
 import random
 import re
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import check, comfy, config, frames, http, media, preflight, rewrite, rh, staging
+from . import check, comfy, config, control, frames, http, media, preflight, rewrite, rh, staging
 from .i18n import message
 from .preflight import (
     DIALOGUE_RATE_CONFIG, FilmValidationError, check_dialogue_budget, escape_markdown_cell,
@@ -49,20 +53,39 @@ def _is_trycloudflare_url(url: str | None) -> bool:
     return parts.scheme.lower() == "https" and host.endswith(".trycloudflare.com") and len(host) > len(".trycloudflare.com")
 
 
+_DRAIN_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("h3ref_film_drain_only", default=False)
+
+
+def _is_drain_only(drain_only: bool = False) -> bool:
+    return bool(drain_only or _DRAIN_ONLY.get() or os.environ.get("H3_DRAIN_ONLY") == "1")
+
+
+def _safe_video_settings(drain_only: bool = False) -> dict:
+    try:
+        return config.video_settings()
+    except ValueError:
+        if not _is_drain_only(drain_only):
+            raise
+        return config.video_settings(config.drain_video_env())
+
+
 def _relocate_trycloudflare_endpoint(job, seg_idx: int, rec: dict, endpoint_url: str | None) -> str | None:
     if not endpoint_url or not _is_trycloudflare_url(endpoint_url):
         return endpoint_url
     task_id = str(rec.get("task") or "").strip()
     if not task_id:
         return endpoint_url
-    cur_urls = config.video_settings()["comfyui_urls"]
+    drain_mode = _is_drain_only()
+    cur_urls = _safe_video_settings(drain_mode)["comfyui_urls"]
     if endpoint_url in cur_urls:
         return endpoint_url
     for cand in cur_urls:
         if cand == endpoint_url or not _is_trycloudflare_url(cand):
             continue
         try:
-            comfy.assert_resume_endpoint_key_allowed(cand, expected_key_fp=rec.get("comfyui_key_fp"))
+            comfy.assert_resume_endpoint_key_allowed(
+                cand, expected_key_fp=rec.get("comfyui_key_fp"), allow_invalid_config=drain_mode
+            )
         except RuntimeError:
             continue
         if comfy.has_task(task_id, base_url=cand):
@@ -79,11 +102,13 @@ def _num(x) -> str:
 
 # ------------------------------------------------------------------ the storyboard
 
-def load(path: Path, check_images: bool = True, *, normalized_times: bool = False) -> dict:
-    return _load_script(preflight.read_script(path), path, check_images=check_images, normalized_times=normalized_times)
+def load(path: Path, check_images: bool = True, *, normalized_times: bool = False,
+         enforce_limit: bool = True) -> dict:
+    return _load_script(preflight.read_script(path), path, check_images=check_images,
+                        normalized_times=normalized_times, enforce_limit=enforce_limit)
 
 
-def _load_script(film, path, *, check_images=True, normalized_times=False):
+def _load_script(film, path, *, check_images=True, normalized_times=False, enforce_limit: bool = True):
     if not isinstance(film, dict):
         raise FilmValidationError("film_object_invalid", field="film")
     base = path.parent
@@ -100,11 +125,12 @@ def _load_script(film, path, *, check_images=True, normalized_times=False):
     if film.get("board"):
         p = Path(film["board"]).expanduser()
         film["board"] = str((p if p.is_absolute() else (base / p)).resolve())
-    film["shots"] = normalize_shots(film.get("shots"), strict=True, normalized_times=normalized_times)
+    film["shots"] = normalize_shots(film.get("shots"), strict=True, normalized_times=normalized_times,
+                                    enforce_limit=enforce_limit)
     return film
 
 
-def plan(shots: list[dict], max_len: int = config.MAX_SECONDS) -> list[dict]:
+def plan(shots: list[dict], max_len: int = config.MAX_SECONDS, *, enforce_limit: bool = True) -> list[dict]:
     """Segments of at most `max_len` seconds, cut at shot boundaries, about the same length each."""
     total = float(shots[-1]["end"])
     n = max(1, math.ceil(total / max_len))
@@ -122,9 +148,10 @@ def plan(shots: list[dict], max_len: int = config.MAX_SECONDS) -> list[dict]:
         a, b = float(group[0]["start"]), float(group[-1]["end"])
         out.append({"idx": i, "start": a, "end": b, "shots": group,
                     "seconds": max(config.MIN_SECONDS, min(max_len, int(math.ceil(b - a - 0.25))))})
-    limit_segs = config.max_segments()
-    if len(out) > limit_segs:
-        raise SystemExit(f"分段数不能超过 {limit_segs}（当前 {len(out)}）")
+    if enforce_limit:
+        limit_segs = config.max_segments()
+        if len(out) > limit_segs:
+            raise SystemExit(f"分段数不能超过 {limit_segs}（当前 {len(out)}）")
     return out
 
 
@@ -314,25 +341,64 @@ def compile_prompt(film: dict, seg: dict, pics: list[dict], count: int, *,
 
 # ------------------------------------------------------------------ the run
 
+def validated_job_dir(path: Path) -> Path:
+    normalized = control._normalize_platform_root_alias(path)
+    if control._has_symlink_ancestor(path) or control.is_reparse_or_symlink(normalized):
+        raise OSError(f"Unsafe job directory: {path}")
+    return normalized
+
+
+def accepted_task_saved(state_file: Path, task, *, kind=None, key=None) -> bool:
+    saved, bad = control.safe_read_state_json(state_file, require_dict=True)
+    if bad:
+        # A read error cannot establish that rolling back a paid ID is safe.
+        return True
+    record = saved or {}
+    if kind is not None:
+        records = record.get(kind)
+        record = records.get(key) if isinstance(records, dict) else None
+    return isinstance(record, dict) and record.get("task") == task
+
+
 class Job:
     def __init__(self, path: Path):
-        self.dir = path.resolve()
+        self.dir = validated_job_dir(path)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.file = self.dir / "state.json"
-        self.state = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else {"frames": {}, "segs": {}}
+        state, bad = control.safe_read_state_json(self.file, require_dict=True)
+        if bad:
+            raise OSError(f"Unreadable state: {self.file}")
+        self.state = state if state is not None else {"frames": {}, "segs": {}}
         self.lock = threading.RLock()
         self.preflight_override = None
 
-    def save(self):
+    def save(self, *, durable=False):
         with self.lock:
-            tmp = self.file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding="utf-8")
-            config.atomic_replace(tmp, self.file, sleep=time.sleep)
+            text = json.dumps(self.state, ensure_ascii=False, indent=1)
+            max_bytes = control.effective_state_json_max_bytes()
+            if len(text.encode("utf-8")) > max_bytes:
+                raise OSError(f"State file exceeds {max_bytes} bytes: {self.file}")
+            control.atomic_write_text_safe(self.file, text)
+            if durable:
+                control.fsync_directory(self.dir)
 
-    def put(self, kind: str, key: str, **rec):
+    def put(self, kind: str, key: str, *, durable=False, **rec):
         with self.lock:
-            self.state[kind][key] = {**self.state[kind].get(key, {}), **rec}
-            self.save()
+            records = self.state[kind]
+            existed = key in records
+            previous = records.get(key, {})
+            records[key] = {**previous, **rec}
+            try:
+                if durable:
+                    self.save(durable=True)
+                else:
+                    self.save()
+            except BaseException:
+                if existed:
+                    records[key] = previous
+                else:
+                    del records[key]
+                raise
 
     def log(self, *parts):
         line = time.strftime("%H:%M:%S") + " " + " ".join(str(p) for p in parts)
@@ -374,60 +440,484 @@ def reference_version(paths, *, metadata=None) -> str:
 def frame_reference_versions(film: dict, segs: list[dict], records: dict, *, resolve_cache: dict[str, str] | None = None) -> dict[str, str]:
     metadata = {}
     cache = {} if resolve_cache is None else resolve_cache
-    return {_frame_key(s['idx'], j): reference_version(frame_reference_paths(film, shot, records.get(_frame_key(s['idx'], j), {}), resolve_cache=cache), metadata=metadata)
+    return {_frame_key(s['idx'], j): reference_version(
+                frame_reference_paths(film, shot, records.get(_frame_key(s['idx'], j)) if isinstance(records.get(_frame_key(s['idx'], j)), dict) else {}, resolve_cache=cache),
+                metadata=metadata)
             for s in segs for j, shot in enumerate(s['shots'])}
 
 
 def saved_compositions(records: dict, *, reference_versions: dict[str, str]) -> dict[str, dict]:
     return {key: rec['composition'] for key, rec in records.items()
-            if staging.is_structured(rec.get('composition'))
+            if isinstance(rec, dict)
+            and staging.is_structured(rec.get('composition'))
             and isinstance(rec.get('prompt'), str) and rec['prompt'].strip()
             and rec.get('composition_prompt') == rec['prompt']
             and rec.get('composition_reference_version')
             and rec['composition_reference_version'] == reference_versions.get(key)}
 
 
+def _prefer_error(current: BaseException | None, incoming: BaseException) -> BaseException | None:
+    if isinstance(incoming, (CancelledError, comfy.DispatchAbortedError)):
+        return current
+    if current is None or (isinstance(current, control.JobPaused) and not isinstance(incoming, control.JobPaused)):
+        return incoming
+    return current
+
+
+def _sticky_pause(check, paused: threading.Event):
+    lock = threading.Lock()
+
+    def is_paused():
+        with lock:
+            if not paused.is_set() and check is not None and check():
+                paused.set()
+            return paused.is_set()
+
+    return is_paused
+
+
+def _published_frame(path: Path) -> bool:
+    return frames.is_valid_image(path)
+
+
+_FRAME_BILLING_FIELDS = ("cny", "billing_complete")
+_SEGMENT_BILLING_FIELDS = (*_FRAME_BILLING_FIELDS, "coins", "run_s")
+
+
+def has_prior_billing(record: dict) -> bool:
+    return any(f"prior_{field}" in record for field in _SEGMENT_BILLING_FIELDS)
+
+
+def clear_prior_billing(record: dict) -> None:
+    for field in _SEGMENT_BILLING_FIELDS:
+        record.pop(f"prior_{field}", None)
+
+
+def collapse_prior_billing(record: dict, *, segment: bool = False, distinct: bool = False,
+                           has_output: bool = False) -> None:
+    """Collapse stashed totals, or add the independent charge of a pending frame edit."""
+    if not has_prior_billing(record):
+        return
+    if record.get("cny") is None and (has_output or record.get("file") or record.get("downloaded")):
+        record["billing_complete"] = False
+    fields = ("cny", "coins", "run_s") if segment else ("cny",)
+    for field in fields:
+        raw_prior = record.get(f"prior_{field}")
+        prior = frames.finite_nonnegative_number(raw_prior)
+        if raw_prior is not None and prior is None:
+            record["billing_complete"] = False
+        elif prior is not None:
+            if record.get(field) is None:
+                record[field] = prior
+            elif distinct:
+                current = frames.finite_nonnegative_number(record[field])
+                if current is None:
+                    record[field] = prior
+                    record["billing_complete"] = False
+                else:
+                    combined = frames.finite_nonnegative_number(current + prior)
+                    if combined is None:
+                        record["billing_complete"] = False
+                    else:
+                        record[field] = round(combined, 4 if field == "cny" else 2) if field != "coins" else combined
+    if "prior_billing_complete" in record and record["prior_billing_complete"] is not True:
+        record["billing_complete"] = False
+    clear_prior_billing(record)
+
+
+def _stash_billing(record: dict, *, segment: bool = False) -> dict:
+    fields = _SEGMENT_BILLING_FIELDS if segment else _FRAME_BILLING_FIELDS
+    if not (record.get("file") or record.get("downloaded") or record.get("revision")
+            or record.get("billing_complete", True) is not True
+            or any(record.get(field) is not None for field in fields if field != "billing_complete")
+            or has_prior_billing(record)):
+        return {}
+    # Legacy outputs without a recorded charge already have incomplete billing.
+    prior_complete = (record.get("prior_billing_complete", True) is True
+                      and record.get("billing_complete", True) is True
+                      and (not (record.get("file") or record.get("downloaded"))
+                           or frames.finite_nonnegative_number(record.get("cny")) is not None))
+    pending = record.get("unconfirmed_billing")
+    edit_billing = {"edit_revision": pending["edit_revision"]} if isinstance(pending, dict) and "edit_revision" in pending else None
+    return {
+        **{f"prior_{field}": record.get(f"prior_{field}", record.get(field, True if field == "billing_complete" else None))
+           for field in fields},
+        "file": None, "revision": None, "billed_task": None,
+        "prior_billing_complete": prior_complete,
+        **({"unconfirmed_billing": edit_billing} if "unconfirmed_billing" in record else {}),
+        **({"billing_complete": False} if prior_complete is False else {}),
+    }
+
+
+def accumulate_billing(previous: dict, incoming: dict, *, segment: bool = False) -> dict:
+    """Combine known charges and carry forward any incomplete billing."""
+    fields = ("cny", "coins", "run_s") if segment else ("cny",)
+    totals = {}
+    complete = True
+    for field in fields:
+        values = [frames.finite_nonnegative_number(record.get(field)) for record in (previous, incoming)]
+        known = [value for value in values if value is not None]
+        total = frames.finite_nonnegative_number(sum(known)) if known else None
+        totals[field] = round(total, 4 if field == "cny" else 2) if total is not None and len(known) == 2 and field != "coins" else total
+        if field == "cny":
+            complete = (not known or total is not None) and all(
+                record.get("billing_complete", True) is True
+                and (value is not None or not (record.get("cny") is not None or record.get("file") or record.get("downloaded")))
+                for record, value in zip((previous, incoming), values)
+            )
+    return {**totals, "billing_complete": complete}
+
+
+def _settled_billing(record: dict, incoming: dict, task, *, resumed: bool, segment: bool = False,
+                     has_output: bool = False) -> dict:
+    fields = _SEGMENT_BILLING_FIELDS if segment else _FRAME_BILLING_FIELDS
+    downloaded = video_download_recorded(record)
+    current_cny = frames.finite_nonnegative_number(record.get("cny"))
+    incoming_cny = frames.finite_nonnegative_number(incoming.get("cny"))
+    pending = record.get("unconfirmed_billing")
+    pending_for_task = isinstance(pending, dict) and task and pending.get("task") == task
+    same_task = bool(task and (record.get("billed_task") == task or (
+        resumed and downloaded and record.get("billed_task") is None and not has_prior_billing(record)
+        and not pending_for_task and current_cny is not None
+    )))
+    previous = {field: record.get(field) for field in fields if field in record}
+    previous.update({f"prior_{field}": record[f"prior_{field}"] for field in fields if f"prior_{field}" in record})
+    previous["file"] = record.get("file")
+    if resumed and task and not downloaded and not has_prior_billing(record) and not record.get("revision"):
+        previous["file"] = None
+    collapse_prior_billing(previous, segment=segment, has_output=has_output or bool(record.get("downloaded")))
+    metrics = ("coins", "run_s") if segment else ()
+    has_cny = "cny" in incoming
+    incoming = dict(incoming)
+    partial = pending.get("partial") if pending_for_task else None
+    prior_base = pending.get("prior") if pending_for_task else None
+    if isinstance(partial, dict):
+        if incoming_cny is None or not isinstance(prior_base, dict):
+            return {
+                **{field: previous.get(field) for field in ("cny", *metrics)},
+                "billing_complete": False,
+                "billed_task": task,
+                "unconfirmed_billing": pending,
+            }
+        previous = {**prior_base, "billing_complete": pending.get("prior_complete") is True}
+        incoming = {**partial, **{field: value for field, value in incoming.items() if value is not None}}
+        for field in metrics:
+            if pending.get(field) is True:
+                incoming.pop(field, None)
+        partial_cny = frames.finite_nonnegative_number(partial.get("cny"))
+        if incoming.get("billing_complete", True) is not True and partial_cny is not None and incoming_cny < partial_cny:
+            incoming["cny"] = partial_cny
+    elif pending_for_task:
+        # Retain the prior ledger's completeness and any provider metrics counted
+        # while CNY was still unknown, so a later poll can fill only missing values.
+        previous["file"] = None
+        if incoming_cny is not None:
+            previous["billing_complete"] = pending.get("prior_complete") is True
+        else:
+            incoming["billing_complete"] = False
+        for field in metrics:
+            if pending.get(field) is True:
+                incoming.pop(field, None)
+    elif same_task and current_cny is None and incoming_cny is not None:
+        # Older versions stamped the task ID even when no charge was known.
+        if not has_prior_billing(record):
+            previous.update(file=None, billing_complete=True)
+        for field in metrics:
+            if frames.finite_nonnegative_number(previous.get(field)) is not None:
+                incoming.pop(field, None)
+    elif same_task:
+        incoming = {field: incoming.get(field) for field in metrics
+                    if frames.finite_nonnegative_number(previous.get(field)) is None}
+    result = accumulate_billing(previous, incoming, segment=segment)
+    result["billed_task"] = task if task and (incoming_cny is not None or (same_task and current_cny is not None)) else None
+    if segment and task and (not (same_task and current_cny is not None) or pending_for_task) and incoming_cny is not None and (
+        incoming.get("billing_complete", True) is not True
+    ):
+        result["unconfirmed_billing"] = {
+            "task": task,
+            "prior_complete": accumulate_billing(previous, {}, segment=True)["billing_complete"],
+            "prior": {field: previous.get(field) for field in ("cny", *metrics)},
+            "partial": {field: incoming.get(field) for field in ("cny", *metrics)},
+            **{field: True for field in metrics if (pending_for_task and pending.get(field) is True)
+               or (same_task and current_cny is None and frames.finite_nonnegative_number(previous.get(field)) is not None)},
+        }
+    elif task and not (same_task and current_cny is not None) and incoming_cny is None and (
+        has_cny or pending_for_task
+    ):
+        result["unconfirmed_billing"] = {
+            "task": task,
+            "prior_complete": (pending.get("prior_complete") is True if pending_for_task else
+                               accumulate_billing(previous, {}, segment=segment)["billing_complete"]),
+            **{field: bool((pending_for_task and pending.get(field) is True)
+                           or (same_task and frames.finite_nonnegative_number(previous.get(field)) is not None)
+                           or frames.finite_nonnegative_number(incoming.get(field)) is not None) for field in metrics},
+        }
+    elif "unconfirmed_billing" in record:
+        result["unconfirmed_billing"] = None
+    if isinstance(pending, dict) and "edit_revision" in pending:
+        result["unconfirmed_billing"] = {
+            **(result.get("unconfirmed_billing") or {}), "edit_revision": pending["edit_revision"],
+        }
+    return result
+
+
 def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_tasks: bool = False,
-                 optimize_storyboard: bool = True):
+                 optimize_storyboard: bool = True, should_pause=None, drain_only: bool = False):
     """Plan in shot order, save before dispatch, and collect every independent drawing."""
+    drain_only = _is_drain_only(drain_only)
     (job.dir / "frames").mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     wanted = [(i, p['shot']) for i, seg in enumerate(segs) for p in pics[i] if p['kind'] == 'frame']
-    versions = frame_reference_versions(film, segs, job.state['frames'])
-    effective = saved_compositions(job.state['frames'], reference_versions=versions)
+    wanted_set = set(wanted)
+    with job.lock:
+        frames_snapshot = copy.deepcopy(job.state['frames'])
+    versions = frame_reference_versions(film, segs, frames_snapshot)
+    effective = saved_compositions(frames_snapshot, reference_versions=versions)
     changing = staging.changing_wearables(film)
     known_scenes, locked_looks, previous, previous_key = {}, {}, None, None
 
+    def frame_has_output(key):
+        try:
+            return control.require_nonempty_regular_file(job.dir, f"frames/{key}.png")
+        except OSError:
+            return True
+
     def failure(key, exc):
         reason = f"{type(exc).__name__}: {exc}"
-        job.put('frames', key, error=reason, moderation_error=exc.reason if isinstance(exc, frames.ContentPolicyError) else None)
+        if isinstance(exc, frames.ContentPolicyError):
+            with job.lock:
+                records = job.state["frames"]
+                previous = records.get(key)
+                current = dict(previous or {})
+                collapse_prior_billing(current, has_output=frame_has_output(key))
+                current.update(error=reason, moderation_error=exc.reason)
+                records[key] = current
+                try:
+                    job.save(durable=True)
+                except BaseException:
+                    if previous is None:
+                        del records[key]
+                    else:
+                        records[key] = previous
+                    raise
+        else:
+            job.put('frames', key, durable=True, error=reason, moderation_error=None)
         job.log('frame failed', key, reason)
+
+    worker_paused = threading.Event()
+    pause_check = _sticky_pause(pause_check or (lambda: control.should_pause(job.dir)), worker_paused)
 
     def draw(key, text, references, task):
         out = job.dir / 'frames' / f'{key}.png'
+        if not task and (drain_only or pause_check()):
+            return
         try:
-            cny = frames.draw(text, references, film['aspect'], out, record=lambda **k: job.put('frames', key, **k), task=task)
-            if not out.is_file():
+            # Manual edits publish from inputs/frame-<revision>.png and retain the
+            # previous file in state while their task is pending.
+            rec = frames_snapshot.get(key) or {}
+            had_prior = has_prior_billing(rec)
+            published = task and not rec.get('file') and _published_frame(out)
+            draw_options = {"published": True, "verified_publication": False} if published else {}
+            stashed = {"file": None, **_stash_billing(rec)} if not task else {}
+            settled_cny = None
+
+            def settle(cny, *, failed=False):
+                nonlocal settled_cny
+                settled_cny = frames.finite_nonnegative_number(cny)
+                with job.lock:
+                    current = job.state["frames"][key]
+                    accepted = current.get("task")
+                    if not accepted:
+                        return
+                    probe_error = None
+                    try:
+                        has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                    except OSError as exc:
+                        has_live_frame = True
+                        probe_error = exc
+                    billing = _settled_billing(
+                        current, {"cny": settled_cny, "billing_complete": settled_cny is not None},
+                        accepted, resumed=bool(task),
+                    )
+                    if not has_live_frame:
+                        current["file"] = None
+                    if probe_error is not None or (
+                        failed and (has_live_frame or rec.get("file"))
+                        and frames.finite_nonnegative_number(rec.get("cny")) is None
+                    ):
+                        billing["billing_complete"] = False
+                        if isinstance(billing.get("unconfirmed_billing"), dict):
+                            billing["unconfirmed_billing"]["prior_complete"] = False
+                    current.update(billing)
+                    clear_prior_billing(current)
+                    if probe_error is not None:
+                        raise probe_error
+                    job.save(durable=True)
+
+            def record_draw(**updates):
+                if updates.get("task_failed"):
+                    with job.lock:
+                        current = job.state["frames"].setdefault(key, {})
+                        has_live_frame = frame_has_output(key)
+                        collapse_prior_billing(current, has_output=has_live_frame)
+                        failed_task = current.get("task")
+                        if settled_cny is not None and failed_task and current.get("billed_task") != failed_task:
+                            frame_rel = f"frames/{key}.png"
+                            previous = current
+                            if not current.get("file"):
+                                if has_live_frame:
+                                    previous = {**current, "file": frame_rel}
+                                else:
+                                    current["file"] = None
+                            current.update(accumulate_billing(previous, {"cny": settled_cny}), billed_task=failed_task)
+                        current.update(updates)
+                        job.save(durable=True)
+                    return
+                if updates.get("task") and not task:
+                    with job.lock:
+                        records = job.state["frames"]
+                        previous = records.get(key)
+                        records[key] = {**(previous or {}), **stashed, "error": None, **updates}
+                        try:
+                            job.save(durable=True)
+                        except BaseException:
+                            if not accepted_task_saved(job.file, updates["task"], kind="frames", key=key):
+                                if previous is None:
+                                    records.pop(key, None)
+                                else:
+                                    records[key] = previous
+                            try:
+                                print(f"Accepted task {updates['task']} for frame {key}; state save failed", file=sys.stderr)
+                            except OSError:
+                                pass
+                            raise
+                    return
+                elif updates.get("submission_unknown") is True:
+                    with job.lock:
+                        frame_records = job.state["frames"]
+                        previous = frame_records.get(key)
+                        frame_records[key] = {**(previous or {}), **stashed, **updates}
+                        try:
+                            job.save(durable=True)
+                        except BaseException:
+                            if previous is None:
+                                del frame_records[key]
+                            else:
+                                frame_records[key] = previous
+                            raise
+                    return
+                elif stashed and updates.get("submission_unknown") is False:
+                    with job.lock:
+                        current = job.state["frames"][key]
+                        for field in stashed:
+                            if field in rec:
+                                current[field] = rec[field]
+                            else:
+                                current.pop(field, None)
+                        current.update(updates)
+                        job.save(durable=True)
+                    return
+                job.put("frames", key, durable=True, **updates)
+
+            with control.admission_scope(pause_check if not task else None):
+                cny = frames.draw(text, references, film['aspect'], out, record=record_draw, task=task, settle=settle, **draw_options)
+            if not control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)):
                 raise RuntimeError(message('frame_output_missing', path=out))
-            job.put('frames', key, file=str(out), cny=cny, error=None, moderation_error=None)
-            job.log('frame', key, f'¥{cny:.3f}')
-        except Exception as exc:
+            with job.lock:
+                current = job.state["frames"][key]
+                billing = _settled_billing(current, {"cny": cny if cny is not None else settled_cny,
+                                                    "billing_complete": cny is not None},
+                                           current.get("task") or task, resumed=bool(task))
+                if cny is None and (current.get("billed_task") != (current.get("task") or task)
+                                    or frames.finite_nonnegative_number(current.get("cny")) is None):
+                    billing["billing_complete"] = False
+                if not task or had_prior or has_prior_billing(current):
+                    current["revision"] = None
+                clear_prior_billing(current)
+                current.update(file=str(out), error=None, moderation_error=None, **billing)
+                job.save(durable=True)
+            cny = billing["cny"]
+            job.log('frame', key, f'¥{cny:.3f}' if billing["billing_complete"] and cny is not None else '—')
+        except control.JobPaused:
+            worker_paused.set()
+            return
+        except config.MissingConfiguration as exc:
+            if not drain_only:
+                raise
             failure(key, exc)
+        except Exception as exc:
+            try:
+                failure(key, exc)
+            except OSError as save_error:
+                if isinstance(exc, OSError):
+                    raise exc from save_error
+                raise
 
     futures = []
+    scheduled_keys: set[str] = set()
+    paused = False
     with ThreadPoolExecutor(4) as pool:
+        # Pass 1: schedule all pre-existing accepted tasks before admitting fresh shots so Pause never strands paid work.
+        for i, segment in enumerate(segs):
+            for j, shot in enumerate(segment['shots']):
+                if (i, j) not in wanted_set:
+                    continue
+                key = _frame_key(i, j)
+                rec = frames_snapshot.get(key) or {}
+                out = job.dir / 'frames' / f'{key}.png'
+                if not rec.get('task') or rec.get('task_failed') or rec.get('moderation_error'):
+                    continue
+                try:
+                    has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                except OSError as exc:
+                    try:
+                        failure(key, exc)
+                    except OSError as save_error:
+                        raise exc from save_error
+                    scheduled_keys.add(key)
+                    continue
+                if has_live_frame and not frames.task_pending(rec):
+                    continue
+                if (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec)):
+                    continue
+                who = [c for c in film.get('cast') or [] if in_shots(c, [shot])]
+                references = rec.get('reference_paths', frame_reference_paths(film, shot, rec))
+                text = rec.get('prompt') or frames.prompt(film, shot, who, bool(film.get('board')), rec.get('composition'))
+                scheduled_keys.add(key)
+                futures.append(pool.submit(draw, key, text, references, rec.get('task')))
+
+        # Pass 2: walk shots in order against frames_snapshot for continuity, skipping scheduled_keys.
         for i, segment in enumerate(segs):
             for j, shot in enumerate(segment['shots']):
                 key = _frame_key(i, j)
-                rec = job.state['frames'].get(key) or {}
+                rec = frames_snapshot.get(key) or {}
                 saved = effective.get(key)
                 composition = staging.scope_wearable_look(saved, film, shot, changing)
                 out = job.dir / 'frames' / f'{key}.png'
-                skip = ((i, j) not in wanted or (out.exists() and not frames.task_pending(rec))
-                        or ((rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and frames.task_pending(rec))))
+                skip = key in scheduled_keys or (i, j) not in wanted_set
                 if not skip:
+                    try:
+                        has_live_frame = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                    except OSError as exc:
+                        try:
+                            failure(key, exc)
+                        except OSError as save_error:
+                            raise exc from save_error
+                        scheduled_keys.add(key)
+                        continue
+                    pending = frames.task_pending(rec)
+                    skip = (has_live_frame and not pending) or (
+                        (rec.get('error') or rec.get('moderation_error')) and not (resume_tasks and pending))
+                if not skip:
+                    if drain_only or pause_check():
+                        if not drain_only:
+                            worker_paused.set()
+                        paused = True
+                        break
                     who = [c for c in film.get('cast') or [] if in_shots(c, [shot])]
                     references = frame_reference_paths(film, shot, rec)
                     try:
+                        control.check_pause(job.dir, should_pause=pause_check)
                         if rec.get('submission_unknown') and not rec.get('task'):
                             raise RuntimeError(message('frame_submission_unknown', path=job.file))
                         if rec.get('task'):
@@ -448,12 +938,14 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                         else:
                             job.log('staging plan', key, 'source', previous_key)
                             try:
-                                planned = frames.describe_composition(
-                                    film, shot,
-                                    previous_composition=copy.deepcopy(previous),
-                                    known_scenes=copy.deepcopy(known_scenes),
-                                    locked_looks=dict(locked_looks),
-                                )
+                                with control.admission_scope(pause_check):
+                                    control.check_pause(job.dir, should_pause=pause_check)
+                                    planned = frames.describe_composition(
+                                        film, shot,
+                                        previous_composition=copy.deepcopy(previous),
+                                        known_scenes=copy.deepcopy(known_scenes),
+                                        locked_looks=dict(locked_looks),
+                                    )
                                 composition = staging.validate_composition(planned, film, shot, known_scenes)
                                 composition = staging.scope_wearable_look(composition, film, shot, changing)
                                 if composition.get('version') == 3:
@@ -470,7 +962,12 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                                 job.log('staging fallback', key, message('frame_composition_fallback', frame_key=key, detail=str(exc)))
                                 text = frames.prompt(film, shot, who, bool(film.get('board')), None)
                                 job.put('frames', key, composition=None, prompt=text, reference_paths=references)
+                        control.check_pause(job.dir, should_pause=pause_check)
                         futures.append(pool.submit(draw, key, text, references, rec.get('task')))
+                    except control.JobPaused:
+                        worker_paused.set()
+                        paused = True
+                        break
                     except Exception as exc:
                         if isinstance(exc, http.HTTPResponseError) and exc.status_code in frames.FATAL_COMPOSITION_STATUSES and not rec.get('task') and not rec.get('submission_unknown'):
                             for future in futures:
@@ -510,12 +1007,28 @@ def stage_frames(job: Job, film: dict, segs: list[dict], pics: dict, *, resume_t
                             if ch.get('name') and ch.get('locked_look'):
                                 locked_looks.setdefault(ch['name'], ch['locked_look'])
                     previous, previous_key = composition, key
+            if paused:
+                break
         for future in futures:
             future.result()
+    incomplete = [
+        _frame_key(i, j) for i, j in wanted
+        if not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')
+        or frames.task_pending(job.state['frames'].get(_frame_key(i, j), {}))
+    ]
+    if (paused or pause_check()) and incomplete:
+        raise control.JobPaused(control_path=control.control_file(job.dir))
+    if drain_only and any(
+        not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')
+        and not job.state['frames'].get(_frame_key(i, j), {}).get('error')
+        and not job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
+        for i, j in wanted
+    ):
+        raise control.JobPaused(control_path=control.control_file(job.dir))
     failures = [_frame_key(i, j) for i, j in wanted
-                if job.state['frames'].get(_frame_key(i,j), {}).get('error')
-                or job.state['frames'].get(_frame_key(i,j), {}).get('moderation_error')
-                or not (job.dir / 'frames' / f'{_frame_key(i,j)}.png').is_file()]
+                if job.state['frames'].get(_frame_key(i, j), {}).get('error')
+                or job.state['frames'].get(_frame_key(i, j), {}).get('moderation_error')
+                or not control.has_nonempty_regular_file(job.dir, f'frames/{_frame_key(i, j)}.png')]
     job.state['frame_failures'] = failures
     job.save()
     return failures
@@ -550,11 +1063,12 @@ def segment_resume_prompt(record, script, segment, pictures, count, compositions
 def frozen_segment(record: dict) -> bool:
     return bool(record.get('task') or record.get('submission_unknown') or record.get('terminal_failed')
                 or record.get('attempt_blocked')
-                or (record.get('file') and record.get('cny') is not None))
+                or (record.get('file') and video_download_recorded(record)))
 
 
-def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
+def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict, *, should_pause=None):
     (job.dir / 'prompts').mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     compositions = saved_compositions(job.state['frames'], reference_versions=frame_reference_versions(film, segs, job.state['frames']))
 
     def one(seg):
@@ -582,8 +1096,12 @@ def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
                     job.state['segs'][str(i)].pop('unapplied_edit', None)
                     job.save()
             return
+        control.check_pause(job.dir, should_pause=pause_check)
         try:
-            h3 = rewrite.rewrite(zh, len(pics[i]), seg['seconds'], film['aspect'])
+            with control.admission_scope(pause_check):
+                h3 = rewrite.rewrite(zh, len(pics[i]), seg['seconds'], film['aspect'])
+        except control.JobPaused:
+            raise
         except Exception as exc:
             (job.dir / 'prompts' / f'seg{i + 1}.zh.txt').write_text(zh, encoding='utf-8')
             (job.dir / 'prompts' / f'seg{i + 1}.h3.txt').unlink(missing_ok=True)
@@ -607,12 +1125,29 @@ def stage_prompts(job: Job, film: dict, segs: list[dict], pics: dict):
             abort.set()
             raise
     pool = ThreadPoolExecutor(3)
+    first_error: BaseException | None = None
     try:
         futures = [pool.submit(run_one, seg) for seg in segs]
         for future in futures:
-            future.result()
+            try:
+                future.result()
+            except BaseException as exc:
+                first_error = _prefer_error(first_error, exc)
+                abort.set()
+                for pending_future in futures:
+                    pending_future.cancel()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+    if first_error is not None:
+        raise first_error
+    if pause_check is not None and pause_check():
+        missing_h3 = any(
+            not frozen_segment(job.state['segs'].get(str(seg['idx'])) or {})
+            and not (job.state['segs'].get(str(seg['idx'])) or {}).get('h3')
+            for seg in segs
+        )
+        if missing_h3:
+            raise control.JobPaused(control_path=control.control_file(job.dir))
 
 
 def picture_paths(output_dir: Path, seg: dict, pics: list[dict]) -> list[Path]:
@@ -640,12 +1175,23 @@ def gen_segment(
     reference_paths: list[Path] | None = None,
     node_pool: comfy.ComfyNodePool | None = None,
     abort: threading.Event | None = None,
+    control_dir: Path | None = None,
+    should_pause=None,
+    retry_download: bool = False,
 ) -> dict:
     try:
-        return _generate_segment(job, film, seg, pics, reference_paths=reference_paths, node_pool=node_pool, abort=abort)
-    except comfy.DispatchAbortedError:
+        return _generate_segment(
+            job, film, seg, pics,
+            reference_paths=reference_paths, node_pool=node_pool, abort=abort,
+            control_dir=control_dir, should_pause=should_pause, retry_download=retry_download,
+        )
+    except (comfy.DispatchAbortedError, control.JobPaused):
         raise
     except (Exception, SystemExit) as exc:
+        if isinstance(exc, config.MissingConfiguration) and _is_drain_only():
+            job.put('segs', str(seg['idx']), error=str(exc))
+            job.log('failed', f"seg{seg['idx'] + 1}", str(exc))
+            raise control.JobPaused(control_path=control.control_file(control_dir or job.dir)) from exc
         rec = job.state['segs'].get(str(seg['idx']), {})
         if not rec.get('terminal_failed'):
             job.put('segs', str(seg['idx']), error=message('segment_generation_failed', number=seg['idx'] + 1,
@@ -659,11 +1205,16 @@ def _video_provider_name(rec: dict | None = None) -> str:
     return config.video_settings()["provider"]
 
 
-def _comfy_endpoint_kwargs(endpoint_url: str | None) -> dict:
+def _comfy_endpoint_kwargs(endpoint_url: str | None, *, drain_only: bool = False) -> dict:
     """Pass base_url explicitly when routing across multiple nodes or to a non-default saved endpoint."""
     if not endpoint_url:
         return {}
-    vcfg = config.video_settings()
+    try:
+        vcfg = config.video_settings()
+    except ValueError:
+        if _is_drain_only(drain_only):
+            return {"base_url": endpoint_url}
+        raise
     urls = vcfg["comfyui_urls"]
     if len(urls) > 1 or (urls and endpoint_url != urls[0]) or not urls:
         return {"base_url": endpoint_url}
@@ -700,6 +1251,75 @@ def _terminal_failed_message(number: int, path: Path, error: object = None) -> s
     return message("segment_terminal_failed", number=number, path=path)
 
 
+def _segment_needs_tail(job_dir: Path, idx: int, rec: dict) -> bool:
+    return _clip_needs_tail(job_dir, f"clips/seg{idx + 1}.mp4", rec)
+
+
+def _clip_needs_tail(job_dir: Path, clip_path: str, rec: dict) -> bool:
+    return (rec.get("phase") == "tail" and clip_path.endswith(".mp4")
+            and not control.has_nonempty_regular_file(job_dir, f"{clip_path[:-4]}-last.jpg"))
+
+
+def _segment_has_download(job_dir, idx, rec) -> bool:
+    return bool(job_dir and isinstance(rec, dict) and not rec.get("terminal_failed")
+                and video_download_recorded(rec)
+                and control.require_nonempty_regular_file(job_dir, f"clips/seg{idx + 1}.mp4"))
+
+
+def segment_download_complete(job_dir, idx, rec) -> bool:
+    return _segment_has_download(job_dir, idx, rec) and not _segment_needs_tail(job_dir, idx, rec)
+
+
+def segment_local_tail_pending(job_dir, idx, rec) -> bool:
+    return _segment_has_download(job_dir, idx, rec) and _segment_needs_tail(job_dir, idx, rec)
+
+
+def is_retryable_fs_write_error(exc: Exception) -> bool:
+    if isinstance(exc, OSError):
+        return exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1), errno.EROFS, errno.EACCES, errno.EPERM, errno.EIO)
+    if isinstance(exc, (RuntimeError, subprocess.SubprocessError)):
+        detail = getattr(exc, "stderr", None) or str(exc)
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        return any(reason in detail.lower() for reason in (
+            "no space left on device", "disk quota exceeded", "read-only file system", "permission denied", "input/output error",
+            "cannot allocate memory", "out of memory", "too many open files", "resource temporarily unavailable",
+            "unrecognized option", "library not loaded", "cannot open shared object file", "symbol not found",
+            "not enough space", "text file busy", "broken pipe",
+        ))
+    return False
+
+
+def is_corrupt_media_tail_error(exc: Exception) -> bool:
+    """Identify media errors that may warrant re-polling an accepted task."""
+    if is_retryable_fs_write_error(exc):
+        return False
+    if isinstance(exc, RuntimeError):
+        return str(exc).startswith("last_frame failed to extract a frame from ")
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    detail = exc.stderr or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
+    return any(reason in detail.lower() for reason in (
+        "moov atom not found", "invalid data found", "error while decoding",
+        "invalid nal unit", "invalid packet size", "corrupt decoded frame", "partial file",
+        "does not contain any stream", "matches no streams",
+    ))
+
+
+def _finish_segment_tail(job: Job, idx: int, clip: Path, tail: Path, *, duration: float | None = None) -> None:
+    media.last_frame(clip, tail)
+    with job.lock:
+        rec = job.state["segs"][str(idx)]
+        rec.pop("phase", None)
+        rec.pop("media_task", None)
+        rec.pop("error_code", None)
+        rec["error"] = None
+        job.save(durable=True)
+    _retire_submit_backups(clip, key=str(idx), duration=duration)
+
+
 def _generate_segment(
     job: Job,
     film: dict,
@@ -709,14 +1329,41 @@ def _generate_segment(
     reference_paths: list[Path] | None = None,
     node_pool: comfy.ComfyNodePool | None = None,
     abort: threading.Event | None = None,
+    control_dir: Path | None = None,
+    should_pause=None,
+    retry_download: bool = False,
 ) -> dict:
+    ctrl_dir = control_dir or job.dir
+    pause_check = control.make_pause_checker(ctrl_dir, should_pause)
     i = seg["idx"]
     out = job.dir / "clips" / f"seg{i + 1}.mp4"
+    tail = out.with_name(f"seg{i + 1}-last.jpg")
+    _recover_segment_submit_backups(job.dir, str(i))
     rec = job.state["segs"].get(str(i)) or {}
-    if out.exists() and rec.get("cny") is not None:
-        return rec
+    resumed_task = bool(rec.get("task"))
+    prior_phase = rec.get("phase")
+    local_tail_error = None
     if rec.get("terminal_failed"):
         raise RuntimeError(_terminal_failed_message(i + 1, job.file, rec.get("error")))
+    if not retry_download:
+        if segment_download_complete(job.dir, i, rec):
+            _retire_submit_backups(out, key=str(i))
+            return rec
+        if segment_local_tail_pending(job.dir, i, rec):
+            try:
+                _finish_segment_tail(job, i, out, tail)
+            except control.JobPaused:
+                raise
+            except (RuntimeError, subprocess.CalledProcessError) as exc:
+                if not resumed_task or not is_corrupt_media_tail_error(exc):
+                    raise
+                local_tail_error = exc
+            else:
+                return rec
+    if not resumed_task:
+        if _is_drain_only():
+            raise control.JobPaused(control_path=control.control_file(ctrl_dir))
+        control.check_pause(ctrl_dir, should_pause=pause_check)
     provider_name = _video_provider_name(rec)
     backend = comfy if provider_name == "comfyui" else rh
     extra_provider = {"provider": provider_name}
@@ -725,26 +1372,107 @@ def _generate_segment(
     endpoint_url: str | None = str(rec.get("comfyui_url") or "").strip() or None
     multi_node = bool(node_pool is not None and len(node_pool.urls) > 1)
     try:
-        if not rec.get("task"):
+        if not resumed_task:
             if rec.get("submission_unknown"):
                 unknown_key = "comfy_submission_unknown" if provider_name == "comfyui" else "submission_unknown"
                 raise RuntimeError(message(unknown_key, number=i + 1, path=str(job.file)))
+            prior_rec = dict(rec)
+            stashed = {"file": None, **_stash_billing(prior_rec, segment=True)}
+
             paths = _picture_paths(job, seg, pics) if reference_paths is None else reference_paths
             missing = [str(p) for p in paths if not p.exists()]
             if missing:
                 raise SystemExit(f"第 {i + 1} 段缺参考图：{missing}")
             seed = int(rec["seed"] if rec.get("seed") is not None else random.randrange(10 ** 14, 10 ** 15))
+            persisted_unknown = False
+
+            def record_submission(unknown, endpoint_fields):
+                nonlocal persisted_unknown
+                with job.lock:
+                    records = job.state["segs"]
+                    key = str(i)
+                    existed = key in records
+                    previous = records.get(key)
+                    current = dict(previous or {})
+                    if unknown:
+                        current.update(stashed)
+                    else:
+                        for field in stashed:
+                            if field in prior_rec:
+                                current[field] = prior_rec[field]
+                            else:
+                                current.pop(field, None)
+                    current.update(submission_unknown=unknown, seed=seed, **endpoint_fields)
+                    records[key] = current
+                    try:
+                        job.save(durable=True)
+                    except BaseException:
+                        if existed:
+                            records[key] = previous
+                        else:
+                            del records[key]
+                        raise
+                    persisted_unknown = unknown
+
+            def submit_segment(backend, graph, endpoint_fields, endpoint_kwargs):
+                control.check_pause(ctrl_dir, should_pause=pause_check)
+                key = str(i)
+                with control.admission_scope(pause_check):
+                    if (not prior_rec.get("file") and prior_rec.get("cny") is None
+                            and control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
+                        stashed.update(_stash_billing({**prior_rec, "file": str(out), "billing_complete": False}, segment=True))
+                    leftovers = [path.name for path in (out, tail) if control.safe_child_exists(path.parent, path.name)]
+                    with _protect_submit_media(out.parent, key, leftovers, submission_unknown=lambda: persisted_unknown) as backup:
+                        task = backend.submit_with_retry(
+                            graph, log=lambda detail: job.log(f"seg{i + 1}", detail),
+                            record_submission=lambda unknown: record_submission(unknown, endpoint_fields),
+                            **endpoint_kwargs,
+                        )
+                        if not task:
+                            raise RuntimeError(f"Empty task ID for seg{i + 1}")
+                    with job.lock:
+                        records = job.state["segs"]
+                        existed = key in records
+                        previous = records.get(key, {})
+                        records[key] = {**previous, **stashed, **endpoint_fields, "task": task, "media_task": task,
+                                        "seed": seed, "submitted": time.time(), "phase": "poll", "submission_unknown": False}
+                        records[key].pop("subtitles", None)
+                        try:
+                            job.save(durable=True)
+                        except BaseException:
+                            if not accepted_task_saved(job.file, task, kind="segs", key=key):
+                                if existed:
+                                    records[key] = previous
+                                else:
+                                    records.pop(key, None)
+                            try:
+                                print(f"Accepted task {task} for seg{i + 1}; state save failed", file=sys.stderr)
+                            except OSError:
+                                pass
+                            raise
+                    if backup is not None:
+                        try:
+                            _mark_submit_backup_committed(backup)
+                        except OSError as exc:
+                            print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
+
             if provider_name == "comfyui" and node_pool is not None:
                 tried: set[str] = set()
                 while True:
-                    cand = node_pool.acquire(exclude=tried, abort=abort)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
+                    with control.admission_scope(pause_check):
+                        cand = node_pool.acquire(exclude=tried, abort=abort)
                     tried.add(cand)
                     leased_endpoint = cand
                     endpoint_url = cand
                     ep_kw = _comfy_endpoint_kwargs(endpoint_url)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
                     job.put("segs", str(i), phase="upload", h3_reference_version=reference_version(paths))
                     try:
-                        names = comfy.upload_many(paths, **ep_kw)
+                        with control.admission_scope(pause_check):
+                            names = comfy.upload_many(paths, **ep_kw)
+                    except control.JobPaused:
+                        raise
                     except Exception as exc:
                         node_pool.mark_unhealthy(cand, f"{type(exc).__name__}: {str(exc)[:120]}")
                         leased_endpoint = None
@@ -753,6 +1481,7 @@ def _generate_segment(
                             continue
                         raise
                     g = comfy.graph(rec["h3"], names, seg["seconds"], film["aspect"], seed)
+                    control.check_pause(ctrl_dir, should_pause=pause_check)
                     job.put("segs", str(i), phase="submit")
                     key_fp = comfy.key_fingerprint(comfy.key_for_endpoint(endpoint_url, config.comfy_key()))
                     extra_with_ep = {
@@ -761,15 +1490,12 @@ def _generate_segment(
                         **({"comfyui_key_fp": key_fp} if key_fp else {}),
                     }
                     try:
-                        task = comfy.submit_with_retry(
-                            g,
-                            log=lambda detail: job.log(f"seg{i + 1}", detail),
-                            record_submission=lambda unknown, _ep=extra_with_ep: job.put(
-                                "segs", str(i), submission_unknown=unknown, seed=seed, **_ep
-                            ),
-                            **ep_kw,
-                        )
+                        submit_segment(comfy, g, extra_with_ep, ep_kw)
+                    except control.JobPaused:
+                        raise
                     except Exception as exc:
+                        if persisted_unknown:
+                            raise
                         can_failover = (
                             (isinstance(exc, comfy.SubmissionRejected) and _is_auth_rejection(exc))
                             or comfy._is_tunnel_offline_error(exc)
@@ -781,10 +1507,6 @@ def _generate_segment(
                             job.log("pool", message("comfy_node_failover", number=i + 1, node=comfy.endpoint_label(cand)))
                             continue
                         raise
-                    job.put(
-                        "segs", str(i), task=task, seed=seed, submitted=time.time(),
-                        submission_unknown=False, **extra_with_ep,
-                    )
                     job.log(
                         "submitted", f"seg{i + 1}", f"node {comfy.endpoint_label(endpoint_url)}",
                         f"seed {seed}", f"≈¥{backend.estimate_cny(seg['seconds'])}",
@@ -792,6 +1514,7 @@ def _generate_segment(
                     rec = job.state["segs"][str(i)]
                     break
             else:
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 if provider_name == "comfyui":
                     endpoint_url = _select_single_comfy_endpoint(log=lambda detail: job.log("pool", detail))
                 ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
@@ -805,26 +1528,26 @@ def _generate_segment(
                     **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {}),
                     **({"comfyui_key_fp": key_fp} if key_fp else {}),
                 }
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 job.put("segs", str(i), phase="upload", h3_reference_version=reference_version(paths))
-                if provider_name == "comfyui":
-                    names = comfy.upload_many(paths, **ep_kw)
-                else:
-                    names = backend.upload_many(paths) if hasattr(backend, "upload_many") else [backend.upload(p) for p in paths]
+                with control.admission_scope(pause_check):
+                    if provider_name == "comfyui":
+                        names = comfy.upload_many(paths, **ep_kw)
+                    else:
+                        names = backend.upload_many(paths) if hasattr(backend, "upload_many") else [backend.upload(p) for p in paths]
                 g = backend.graph(rec["h3"], names, seg["seconds"], film["aspect"], seed)
+                control.check_pause(ctrl_dir, should_pause=pause_check)
                 job.put("segs", str(i), phase="submit")
-                task = backend.submit_with_retry(
-                    g,
-                    log=lambda detail: job.log(f"seg{i + 1}", detail),
-                    record_submission=lambda unknown: job.put("segs", str(i), submission_unknown=unknown, seed=seed, **extra_with_ep),
-                    **ep_kw,
-                )
-                job.put("segs", str(i), task=task, seed=seed, submitted=time.time(), submission_unknown=False, **extra_with_ep)
+                submit_segment(backend, g, extra_with_ep, ep_kw)
                 job.log("submitted", f"seg{i + 1}", f"seed {seed}", f"≈¥{backend.estimate_cny(seg['seconds'])}")
                 rec = job.state["segs"][str(i)]
         elif provider_name == "comfyui":
-            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
+            drain_mode = _is_drain_only()
+            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (_safe_video_settings(drain_mode)["comfyui_url"] or None)
             endpoint_url = _relocate_trycloudflare_endpoint(job, i, rec, endpoint_url)
-            comfy.assert_resume_endpoint_key_allowed(endpoint_url, expected_key_fp=rec.get("comfyui_key_fp"))
+            comfy.assert_resume_endpoint_key_allowed(
+                endpoint_url, expected_key_fp=rec.get("comfyui_key_fp"), allow_invalid_config=drain_mode
+            )
             if node_pool is not None and endpoint_url:
                 node_pool.reserve_inflight(endpoint_url)
                 reserved_inflight_endpoint = endpoint_url
@@ -832,16 +1555,25 @@ def _generate_segment(
         provider_name = _video_provider_name(rec)
         backend = comfy if provider_name == "comfyui" else rh
         if provider_name == "comfyui" and not endpoint_url:
-            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (config.video_settings()["comfyui_url"] or None)
+            endpoint_url = str(rec.get("comfyui_url") or "").strip() or (_safe_video_settings()["comfyui_url"] or None)
+        if provider_name == "comfyui" and _is_drain_only():
+            if not endpoint_url:
+                raise config.MissingConfiguration("ComfyUI: missing COMFYUI_URL")
+            if config.comfy_requires_api_key(endpoint_url) and not config.comfy_key():
+                raise config.MissingConfiguration("ComfyUI: missing COMFYUI_API_KEY")
         ep_kw = _comfy_endpoint_kwargs(endpoint_url) if provider_name == "comfyui" else {}
         extra_provider = {"provider": provider_name, **({"comfyui_url": endpoint_url} if provider_name == "comfyui" and endpoint_url else {})}
-        job.put("segs", str(i), phase="poll")
+        defer_poll_phase = (resumed_task and prior_phase is None and rec.get("media_task") == rec["task"]
+                            and control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir)))
+        if resumed_task and prior_phase not in ("download", "tail") and not defer_poll_phase:
+            job.put("segs", str(i), phase="poll")
         poll_interval = 5 if provider_name == "comfyui" else 20
         poll_limit = 1440 if provider_name == "comfyui" else 360
         started_at = float(rec.get("submitted") or time.time())
         last_progress_sig = None
         last_progress_log = 0.0
         last_progress_save = 0.0
+        saw_running = False
         for _ in range(poll_limit):
             try:
                 st = backend.poll(rec["task"], **ep_kw) if provider_name == "comfyui" else backend.poll(rec["task"])
@@ -853,6 +1585,11 @@ def _generate_segment(
                 raise
             if st["state"] != "running":
                 break
+            if not st.get("unconfirmed"):
+                saw_running = True
+                if defer_poll_phase:
+                    job.put("segs", str(i), phase="poll")
+                    defer_poll_phase = False
             if provider_name == "comfyui":
                 now = time.time()
                 elapsed = max(0.0, now - started_at)
@@ -878,31 +1615,108 @@ def _generate_segment(
             if "live_progress" in cur_seg:
                 cur_seg.pop("live_progress", None)
                 job.save()
+        bound_clip = resumed_task and not saw_running and (
+            prior_phase == "tail" or (prior_phase in (None, "download") and rec.get("media_task") == rec["task"])
+        )
         if st["state"] == "failed":
             err = st.get("error")
+            moderated = st.get("moderation_failed") or frames.is_moderation_error(err)
+            try:
+                has_live_clip = control.require_nonempty_regular_file(job.dir, out.relative_to(job.dir))
+                readable_clip = has_live_clip
+            except OSError:
+                has_live_clip, readable_clip = True, False
+            corrupt_clip = False
+            if bound_clip and readable_clip and not moderated:
+                # A failed tail extraction can leave a valid, paid video on disk.
+                try:
+                    duration = media.duration(out, require_video=True)
+                except subprocess.CalledProcessError as exc:
+                    if not is_corrupt_media_tail_error(exc):
+                        raise
+                    corrupt_clip = True
+                else:
+                    corrupt_clip = duration <= 0
+                    if duration > 0:
+                        with job.lock:
+                            cur = job.state["segs"][str(i)]
+                            billing = _settled_billing(
+                                cur, {"cny": st.get("cny"), "coins": st.get("coins"),
+                                      "run_s": st.get("run_seconds"), "billing_complete": False},
+                                rec["task"], resumed=True, segment=True,
+                            )
+                            clear_prior_billing(cur)
+                            for field in ("clip_prompts", "manual_rewrite"):
+                                cur.pop(field, None)
+                            cur.update(file=str(out), phase="tail", media_task=rec["task"],
+                                       error=None, submission_unknown=False, **billing, **extra_provider)
+                            job.save(durable=True)
+                        if local_tail_error is not None:
+                            raise local_tail_error
+                        _finish_segment_tail(job, i, out, tail, duration=duration)
+                        return cur
             if provider_name == "comfyui" and st.get("prompt_lost") and node_pool is not None and endpoint_url:
                 node_pool.mark_unhealthy(endpoint_url, str(err or "prompt lost")[:120])
                 if leased_endpoint == endpoint_url:
                     leased_endpoint = None
-            job.put("segs", str(i), terminal_failed=True, error=err, **extra_provider)
+            if bound_clip and readable_clip and (moderated or corrupt_clip):
+                control.safe_unlink_child(out.parent, out.name)
+                control.safe_unlink_child(tail.parent, tail.name)
+                control.fsync_directory(out.parent)
+            with job.lock:
+                cur = job.state["segs"][str(i)]
+                incoming = {field: st.get(source) for field, source in
+                            (("cny", "cny"), ("coins", "coins"), ("run_s", "run_seconds"))
+                            if st.get(source) is not None}
+                incoming["billing_complete"] = (st.get("billing_complete", True) is True
+                                                and not (has_live_clip and cur.get("cny") is None))
+                billing = _settled_billing(cur, incoming, rec["task"], resumed=resumed_task,
+                                           segment=True, has_output=has_live_clip and not bound_clip)
+                clear_prior_billing(cur)
+                cur.pop("media_task", None)
+                cur.update(file=None, phase=None, terminal_failed=True, submission_unknown=False,
+                           error=err, **billing, **extra_provider)
+                job.save(durable=True)
             if err:
                 job.log("failed", f"seg{i + 1}", str(err))
             raise RuntimeError(_terminal_failed_message(i + 1, job.file, err))
-        job.put("segs", str(i), phase="download")
-        if provider_name == "comfyui":
-            comfy.download(st["url"], out)
-        else:
-            http.download(st["url"], out)
-        job.put("segs", str(i), phase="tail")
-        media.last_frame(out, job.dir / "clips" / f"seg{i + 1}-last.jpg")
+        preserve_tail = bound_clip and (prior_phase == "tail" or (video_download_recorded(rec)
+            and (rec.get("file") or control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir)))
+            and not control.has_nonempty_regular_file(job.dir, tail.relative_to(job.dir))))
+        needs_binding = resumed_task and not bound_clip
+        incoming = {"cny": st.get("cny"), "coins": st.get("coins"), "run_s": st.get("run_seconds"),
+                    "billing_complete": st.get("billing_complete", True) is True
+                    and frames.finite_nonnegative_number(st.get("cny")) is not None}
+        with job.lock:
+            cur = job.state["segs"][str(i)]
+            billing = _settled_billing(cur, incoming, rec["task"], resumed=resumed_task, segment=True)
+            clear_prior_billing(cur)
+            if not preserve_tail and (not bound_clip or not video_download_recorded(cur)
+                                       or not control.has_nonempty_regular_file(job.dir, out.relative_to(job.dir))):
+                cur["file"] = None
+            if needs_binding:
+                cur.pop("media_task", None)
+            cur.update(phase="tail" if preserve_tail else "download", **billing)
+            job.save(durable=True)
+
+        def bind_download():
+            job.put("segs", str(i), media_task=rec["task"], durable=True)
+
+        _publish_video_download(st["url"], out, key=str(i), provider=provider_name, tail=tail,
+                                bind=bind_download if needs_binding else None)
         with job.lock:
             cur = job.state["segs"].setdefault(str(i), {})
             cur.pop("clip_prompts", None)
             cur.pop("manual_rewrite", None)
-            cur.update(file=str(out), cny=st["cny"], coins=st.get("coins"), run_s=st.get("run_seconds"),
-                       wall_s=round(time.time() - float(rec.get("submitted") or time.time())), error=None, **extra_provider)
-            job.save()
-        job.log("done", f"seg{i + 1}", f"¥{st['cny']:.3f}", f"{st.get('run_seconds')} s on the GPU")
+            billing = _settled_billing(cur, incoming, rec["task"], resumed=resumed_task, segment=True)
+            clear_prior_billing(cur)
+            cur.update(file=str(out), phase="tail", media_task=rec["task"], submission_unknown=False,
+                       wall_s=round(time.time() - float(rec.get("submitted") or time.time())), error=None,
+                       **billing, **extra_provider)
+            job.save(durable=True)
+        _finish_segment_tail(job, i, out, tail)
+        cost_label = f"¥{billing['cny']:.3f}" if billing["billing_complete"] and billing["cny"] is not None else "—"
+        job.log("done", f"seg{i + 1}", cost_label, f"{billing['run_s']} s on the GPU")
         return job.state["segs"][str(i)]
     finally:
         if node_pool is not None:
@@ -913,24 +1727,45 @@ def _generate_segment(
 
 
 def _has_inflight_task(job: Job, seg: dict) -> bool:
-    rec = job.state["segs"].get(str(seg["idx"])) or {}
-    clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
-    return bool(rec.get("task") and not rec.get("terminal_failed") and not (clip.exists() and rec.get("cny") is not None))
+    idx = seg["idx"]
+    rec = job.state["segs"].get(str(idx)) or {}
+    if rec.get("task"):
+        return not rec.get("terminal_failed") and not segment_download_complete(job.dir, idx, rec)
+    return segment_local_tail_pending(job.dir, idx, rec)
 
 
 def preexisting_segment_blocker(job: Job, segs: list[dict]) -> dict | None:
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
-        clip = job.dir / "clips" / f"seg{seg['idx'] + 1}.mp4"
-        if clip.exists() and rec.get("cny") is not None:
+        if segment_download_complete(job.dir, seg["idx"], rec):
             continue
         if rec.get("terminal_failed") or (rec.get("submission_unknown") and not rec.get("task")) or rec.get("attempt_blocked"):
             return seg
     return None
 
 
-def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str):
+def _all_segments_complete(job: Job, segs: list[dict]) -> bool:
+    for seg in segs:
+        rec = job.state["segs"].get(str(seg["idx"])) or {}
+        if not segment_download_complete(job.dir, seg["idx"], rec):
+            return False
+    return True
+
+
+def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
+    drain_only = _is_drain_only(drain_only)
+    token = _DRAIN_ONLY.set(True) if drain_only else None
+    try:
+        return _stage_generate_impl(job, film, segs, pics, mode, should_pause=should_pause, drain_only=drain_only)
+    finally:
+        if token is not None:
+            _DRAIN_ONLY.reset(token)
+
+
+def _stage_generate_impl(job: Job, film: dict, segs: list[dict], pics: dict, mode: str, *, should_pause=None, drain_only: bool = False):
+    drain_only = _is_drain_only(drain_only)
     (job.dir / "clips").mkdir(exist_ok=True)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
     chained = any(p["kind"] == "prev" for ps in pics.values() for p in ps)
     blocker = preexisting_segment_blocker(job, segs)
     if blocker is not None:
@@ -939,52 +1774,82 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         if chained:
             for s in inflight_segs:
                 try:
-                    gen_segment(job, film, s, pics[s["idx"]])
+                    gen_segment(job, film, s, pics[s["idx"]], should_pause=pause_check)
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
         elif inflight_segs:
-            pool = ThreadPoolExecutor(max(1, config.video_settings()["concurrency"]))
             try:
-                futures = [pool.submit(gen_segment, job, film, s, pics[s["idx"]]) for s in inflight_segs]
+                max_workers = max(1, config.video_settings()["concurrency"])
+            except ValueError:
+                if not drain_only:
+                    raise
+                max_workers = 2
+            pool = ThreadPoolExecutor(max_workers)
+            try:
+                pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
+                futures = [pool.submit(contextvars.copy_context().run, gen_segment, job, film, s, pics[s["idx"]], **pause_kw) for s in inflight_segs]
                 for future in futures:
                     try:
                         future.result()
                     except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
+                        first_error = _prefer_error(first_error, exc)
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
         if first_error is not None:
             raise first_error
+        if drain_only or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
         blocker_rec = job.state["segs"].get(str(blocker["idx"])) or {}
         if blocker_rec.get("attempt_blocked") and not blocker_rec.get("terminal_failed"):
             raise RuntimeError(blocker_rec.get("error") or message(
                 "segment_generation_failed", number=blocker["idx"] + 1, phase="prepare", error_type="RuntimeError"))
-        gen_segment(job, film, blocker, pics[blocker["idx"]])
+        if pause_check is not None:
+            gen_segment(job, film, blocker, pics[blocker["idx"]], should_pause=pause_check)
+        else:
+            gen_segment(job, film, blocker, pics[blocker["idx"]])
         return
     if chained:                                         # each segment starts from the one before
         first_error = None
+        paused = False
         for seg in segs:
-            if first_error is not None and not _has_inflight_task(job, seg):
-                continue
+            is_inflight = _has_inflight_task(job, seg)
+            if not is_inflight:
+                if drain_only:
+                    continue
+                if first_error is not None:
+                    continue
+                if paused or (pause_check is not None and pause_check()):
+                    paused = True
+                    continue
             try:
-                gen_segment(job, film, seg, pics[seg["idx"]])
+                if pause_check is not None:
+                    gen_segment(job, film, seg, pics[seg["idx"]], should_pause=pause_check)
+                else:
+                    gen_segment(job, film, seg, pics[seg["idx"]])
             except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
+                if isinstance(exc, control.JobPaused):
+                    paused = True
+                first_error = _prefer_error(first_error, exc)
         if first_error is not None:
             raise first_error
+        if paused or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        if drain_only and not _all_segments_complete(job, segs):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
     else:
         inflight_segs = [s for s in segs if _has_inflight_task(job, s)]
-        other_segs = [s for s in segs if not _has_inflight_task(job, s)]
-        vcfg = config.video_settings()
+        other_segs = [] if drain_only else [s for s in segs if not _has_inflight_task(job, s)]
+        try:
+            vcfg = config.video_settings()
+        except ValueError:
+            if not drain_only:
+                raise
+            vcfg = {"provider": "runninghub", "comfyui_urls": [], "comfyui_api_key": "", "concurrency": 2}
         node_pool: comfy.ComfyNodePool | None = None
         if vcfg["provider"] == "comfyui" and len(vcfg["comfyui_urls"]) > 1:
             pending_new = [
                 s for s in other_segs
-                if not ((job.dir / "clips" / f"seg{s['idx'] + 1}.mp4").exists()
-                        and (job.state["segs"].get(str(s["idx"])) or {}).get("cny") is not None)
+                if not segment_download_complete(job.dir, s["idx"], job.state["segs"].get(str(s["idx"])))
             ]
             if pending_new or inflight_segs:
                 node_pool = comfy.ComfyNodePool(
@@ -998,28 +1863,44 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
         configured_concurrency = max(1, vcfg["concurrency"])
         new_seg_sem = threading.Semaphore(configured_concurrency)
 
+        pause_kw = {"should_pause": pause_check} if pause_check is not None else {}
+
         def run_inflight(seg):
+            drain_tok = _DRAIN_ONLY.set(True) if drain_only else None
             try:
                 if node_pool is not None:
-                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool)
-                return gen_segment(job, film, seg, pics[seg["idx"]])
+                    return gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, **pause_kw)
+                return gen_segment(job, film, seg, pics[seg["idx"]], **pause_kw)
             except BaseException:
                 abort.set()
                 if node_pool is not None:
                     node_pool.notify_all()
                 raise
+            finally:
+                if drain_tok is not None:
+                    _DRAIN_ONLY.reset(drain_tok)
 
         def run_other(seg):
             if abort.is_set():
                 return
+            if pause_check is not None and pause_check():
+                abort.set()
+                if node_pool is not None:
+                    node_pool.notify_all()
+                raise control.JobPaused(control_path=control.control_file(job.dir))
             with new_seg_sem:
                 if abort.is_set():
                     return
+                if pause_check is not None and pause_check():
+                    abort.set()
+                    if node_pool is not None:
+                        node_pool.notify_all()
+                    raise control.JobPaused(control_path=control.control_file(job.dir))
                 try:
                     if node_pool is not None:
-                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort)
+                        gen_segment(job, film, seg, pics[seg["idx"]], node_pool=node_pool, abort=abort, **pause_kw)
                     else:
-                        gen_segment(job, film, seg, pics[seg["idx"]])
+                        gen_segment(job, film, seg, pics[seg["idx"]], **pause_kw)
                 except comfy.DispatchAbortedError:
                     return
                 except BaseException:
@@ -1044,7 +1925,8 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 res_ep: str | None = None
                 if node_pool is not None:
                     rec_s = job.state["segs"].get(str(s["idx"])) or {}
-                    if _video_provider_name(rec_s) == "comfyui":
+                    local_tail = segment_local_tail_pending(job.dir, s["idx"], rec_s)
+                    if not local_tail and _video_provider_name(rec_s) == "comfyui":
                         ep_s = str(rec_s.get("comfyui_url") or "").strip() or (vcfg["comfyui_url"] or "")
                         ep_s = _relocate_trycloudflare_endpoint(job, s["idx"], rec_s, ep_s) or ""
                         if ep_s:
@@ -1075,8 +1957,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 try:
                     future.result()
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
                     abort.set()
                     if node_pool is not None:
                         node_pool.notify_all()
@@ -1086,8 +1967,7 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 try:
                     future.result()
                 except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = _prefer_error(first_error, exc)
                     abort.set()
                     if node_pool is not None:
                         node_pool.notify_all()
@@ -1097,9 +1977,13 @@ def stage_generate(job: Job, film: dict, segs: list[dict], pics: dict, mode: str
                 raise first_error
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+        if pause_check is not None and pause_check():
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        if drain_only and not _all_segments_complete(job, segs):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
 
 
-def stage_check(job: Job, film: dict, segs: list[dict]):
+def stage_check(job: Job, film: dict, segs: list[dict], *, should_pause=None):
     """Burned-subtitle check on every segment with lines (and every segment when the film has any lines)."""
     if not config.SUBTITLE_CHECKS_ENABLED:
         return
@@ -1107,14 +1991,20 @@ def stage_check(job: Job, film: dict, segs: list[dict]):
         isinstance(s.get("line"), str) and s["line"].strip() for s in film["shots"]
     ):
         return
-    total_segments = len(plan(film["shots"]))
+    total_segments = len(plan(film["shots"], enforce_limit=False))
+    pause_kw = {"should_pause": should_pause} if should_pause is not None else {}
     for seg in segs:
         rec = job.state["segs"].get(str(seg["idx"])) or {}
         if "subtitles" in rec or not rec.get("file"):
             continue
         job.log("check", message("subtitle_check_start", number=seg["idx"] + 1, total=total_segments))
         try:
-            res = check.subtitles(Path(rec["file"]))
+            clip = Path("clips") / f"seg{seg['idx'] + 1}.mp4"
+            if not control.has_nonempty_regular_file(job.dir, clip):
+                raise FileNotFoundError(job.dir / clip)
+            res = check.subtitles(job.dir / clip, **pause_kw)
+        except control.JobPaused:
+            raise
         except Exception as exc:                        # a check that can't run is reported, not fatal
             res = {"checked": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         job.put("segs", str(seg["idx"]), subtitles=res)
@@ -1126,7 +2016,7 @@ def stage_check(job: Job, film: dict, segs: list[dict]):
 
 def _read_preflight_snapshot(path):
     try:
-        result = json.loads(path.read_text(encoding="utf-8"))
+        result = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return None
     if (not isinstance(result, dict) or not isinstance(result.get("meta"), dict)
@@ -1272,51 +2162,127 @@ def _render_report_preflight(result, script, unknown):
     return lines
 
 
+def _report_metric(records, field, *, segment=False):
+    if not isinstance(records, dict):
+        return None
+    total = 0.0
+    for record in records.values():
+        if not isinstance(record, dict):
+            return None
+        record = dict(record)
+        collapse_prior_billing(record, segment=segment)
+        if field == "cny" and record.get("billing_complete", True) is not True:
+            return None
+        value = record.get(field)
+        if value is None and not record.get("file"):
+            continue
+        parsed = frames.finite_nonnegative_number(value)
+        if parsed is None:
+            return None
+        total += parsed
+    return frames.finite_nonnegative_number(total)
+
+
 def report(job: Job, film: dict, segs: list[dict], mode: str, final: Path) -> Path:
-    fr = sum(float(r.get("cny") or 0) for r in job.state["frames"].values())
-    gen = sum(float(r.get("cny") or 0) for r in job.state["segs"].values())
-    gpu = sum(float(r.get("run_s") or 0) for r in job.state["segs"].values())
-    wall = time.time() - float(job.state.get("t_start") or time.time())
+    frame_records = job.state.get("frames")
+    segment_records = job.state.get("segs")
+    fr = _report_metric(frame_records, "cny")
+    gen = _report_metric(segment_records, "cny", segment=True)
+    total = frames.finite_nonnegative_number(fr + gen) if fr is not None and gen is not None else None
+    frame_cost = f"¥{fr:.2f}" if fr is not None else "—"
+    video_cost = f"¥{gen:.2f}" if gen is not None else "—"
+    total_cost = f"¥{total:.2f}" if total is not None else "—"
+    gpu = _report_metric(segment_records, "run_s", segment=True)
+    gpu_time = f"{gpu / 60:.1f}" if gpu is not None else "—"
+    now = time.time()
+    started = frames.finite_nonnegative_number(job.state.get("t_start"))
+    wall = now - started if started is not None else 0.0
+    frame_count = len(frame_records) if isinstance(frame_records, dict) else 0
     lines = [f"# {film.get('title') or job.dir.name}", "",
              f"成片 `{final.name}`，{media.duration(final):.1f} 秒，{len(segs)} 段，分镜图模式 {mode}。", "",
-             f"花费：分镜图 {len(job.state['frames'])} 张 ¥{fr:.2f}，H3 生成 ¥{gen:.2f}，合计 ¥{fr + gen:.2f}；"
-             f"GPU {gpu / 60:.1f} 分钟，这次运行墙钟 {wall / 60:.0f} 分钟（续跑只算这一次）。", ""]
+             f"花费：分镜图 {frame_count} 张 {frame_cost}，H3 生成 {video_cost}，合计 {total_cost}；"
+             f"GPU {gpu_time} 分钟，这次运行墙钟 {wall / 60:.0f} 分钟（续跑只算这一次）。", ""]
     lines += preflight_report_lines(job, film)
-    subs = [s for s in segs if (job.state["segs"].get(str(s["idx"])) or {}).get("subtitles", {}).get("burned_text")]
-    if subs:
-        lines += ["**烧字幕了**：" + "、".join(f"第 {s['idx'] + 1} 段" for s in subs)
-                  + "。用 `--redo N` 换种子重跑这一段，或者删掉那句台词。", ""]
-    lines += ["| 段 | 秒 | 参考图 | 费用 | GPU 秒 | 字幕检查 |", "|---|---|---|---|---|---|"]
+    rows = []
+    burned_segments = []
     for s in segs:
-        r = job.state["segs"].get(str(s["idx"])) or {}
-        sub = r.get("subtitles") or {}
-        lines.append(f"| {s['idx'] + 1} | {_num(s['start'])}–{_num(s['end'])} | {len(r.get('pics') or [])} | ¥{float(r.get('cny') or 0):.3f} | "
-                     f"{r.get('run_s') or ''} | {'烧字幕：' + sub.get('text', '') if sub.get('burned_text') else ('干净' if sub.get('checked') else '—')} |")
+        r = segment_records.get(str(s["idx"])) if isinstance(segment_records, dict) else None
+        r = dict(r) if isinstance(r, dict) else {}
+        collapse_prior_billing(r, segment=True)
+        sub = r.get("subtitles")
+        sub = sub if isinstance(sub, dict) else {}
+        burned = sub.get("burned_text")
+        if burned:
+            burned_segments.append(s["idx"] + 1)
+        cny = frames.finite_nonnegative_number(r.get("cny"))
+        gpu_s = frames.finite_nonnegative_number(r.get("run_s"))
+        cost = f"¥{cny:.3f}" if cny is not None and r.get("billing_complete", True) is True else "—"
+        runtime = f"{gpu_s:g}" if gpu_s is not None else "—"
+        pictures = r.get("pics")
+        text = f"烧字幕：{sub.get('text', '')}" if burned else ("干净" if sub.get("checked") else "—")
+        rows.append(f"| {s['idx'] + 1} | {_num(s['start'])}–{_num(s['end'])} | {len(pictures) if isinstance(pictures, list) else 0} | "
+                    f"{cost} | {runtime} | {text} |")
+    if burned_segments:
+        lines += ["**烧字幕了**：" + "、".join(f"第 {number} 段" for number in burned_segments)
+                  + "。用 `--redo N` 换种子重跑这一段，或者删掉那句台词。", ""]
+    lines += ["| 段 | 秒 | 参考图 | 费用 | GPU 秒 | 字幕检查 |", "|---|---|---|---|---|---|", *rows]
     p = job.dir / "report.md"
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    control.atomic_write_text_safe(p, "\n".join(lines) + "\n")
     return p
 
 
-def _segment_task_unresolved(rec: dict) -> bool:
+def video_download_recorded(record: dict) -> bool:
+    # New clipless records can carry charges from earlier tasks.
+    # Older records that omit the file field are still checked against the actual media.
+    return ("file" not in record or bool(record["file"])) and (
+        record.get("cny") is not None or record.get("billing_complete") is False
+    )
+
+
+def _segment_task_unresolved(rec: dict, *, job_dir: Path | None = None, clip_path: str | None = None) -> bool:
+    if not isinstance(rec, dict):
+        return False
     if rec.get("submission_unknown") and not rec.get("task"):
         return True
-    if not rec.get("task") or rec.get("terminal_failed") or (rec.get("file") and rec.get("cny") is not None) or "subtitles" in rec:
+    if not rec.get("task") or rec.get("terminal_failed"):
         return False
-    return bool(rec.get("submitted") or rec.get("phase") in ("submit", "poll", "download", "tail") or ("file" in rec and not rec.get("file")))
+    if job_dir is None or clip_path is None:
+        return not (rec.get("file") and video_download_recorded(rec))
+    return (not video_download_recorded(rec) or not control.has_nonempty_regular_file(job_dir, clip_path)
+            or _clip_needs_tail(job_dir, clip_path, rec))
 
 
-def invalidated_segment_records(records: dict, mode: str, redo: list[int] | None) -> dict:
-    return {k: (dict(rec) if _segment_task_unresolved(rec) else
-                {key: rec[key] for key in ("zh", "h3", "h3_source", "h3_reference_version", "prompt_override", "manual_rewrite") if key in rec})
-            for k, rec in records.items()
-            if any(int(k) == n - 1 or (mode != "shot" and int(k) > n - 1) for n in redo or [])}
+def invalidated_segment_records(records: dict, mode: str, redo: list[int] | None, *, job_dir: Path | None = None) -> dict:
+    invalidated = {}
+    for key, rec in records.items():
+        if not isinstance(rec, dict) or not isinstance(key, str) or not key.isascii() or not key.isdecimal():
+            continue
+        number = int(key) + 1
+        if not any(number == n or (mode != "shot" and number > n) for n in redo or []):
+            continue
+        if _segment_task_unresolved(rec, job_dir=job_dir, clip_path=f"clips/seg{number}.mp4"):
+            invalidated[key] = dict(rec)
+            continue
+        replacement = {field: rec[field] for field in
+                       ("zh", "h3", "h3_source", "h3_reference_version", "prompt_override", "manual_rewrite", "billed_edit_revision")
+                       if field in rec}
+        clip_path = f"clips/seg{number}.mp4"
+        has_clip = job_dir is not None and control.require_nonempty_regular_file(job_dir, clip_path)
+        if (has_clip or rec.get("file") or rec.get("billing_complete", True) is not True or has_prior_billing(rec)
+                or any(rec.get(field) is not None for field in ("cny", "coins", "run_s"))):
+            previous = {**rec, "file": clip_path} if has_clip and not rec.get("file") else rec
+            billing = _settled_billing(previous, {}, None, resumed=False, segment=True)
+            billing.pop("billed_task")
+            replacement.update(file=None, **billing)
+        invalidated[key] = replacement
+    return invalidated
 
 
 def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, planned_count: int | None = None) -> dict | None:
-    raw_inv = invalidated_segment_records(job.state["segs"], mode, redo)
+    raw_inv = invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir)
     actually_invalidated = {
         k for k in raw_inv
-        if not _segment_task_unresolved(job.state["segs"].get(k, {}))
+        if not _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{int(k) + 1}.mp4")
     }
     indices = (
         range(planned_count)
@@ -1327,74 +2293,581 @@ def unaffected_segment_blocker(job: Job, mode: str, redo: list[int] | None, *, p
     return preexisting_segment_blocker(job, unaffected)
 
 
-def invalidate_segments(job: Job, mode: str, redo: list[int] | None):
-    """The --redo invalidation rule, shared with the workbench's reviewed-frame continuation."""
-    for k, rec in invalidated_segment_records(job.state["segs"], mode, redo).items():
-        if _segment_task_unresolved(job.state["segs"].get(k, {})):
+def _mark_submit_backup_committed(backup: Path) -> None:
+    control.atomic_write_text_safe(backup / ".committed", "h3-submit\n")
+    control.fsync_directory(backup)
+    control.safe_unlink_child(backup, ".pending")
+
+
+def _publish_video_download(url, clip, *, key, provider, tail=None, bind=None):
+    """Publish the download only after any unbound media is backed up and the task is saved."""
+    download = comfy.download if provider == "comfyui" else http.download
+    if tail is not None:
+        control.safe_mkdir_child(clip.parent.parent, clip.parent.name)
+    if control._has_symlink_ancestor(clip.parent) or control.is_reparse_or_symlink(clip.parent):
+        raise OSError(f"Unsafe video directory: {clip.parent}")
+    with tempfile.TemporaryDirectory(prefix=".video-", dir=clip.parent) as staging:
+        candidate = Path(staging) / clip.name
+        download(url, candidate)
+        if bind is not None:
+            names = [path.name for path in (clip, tail) if path is not None
+                     and control.safe_child_exists(clip.parent, path.name)]
+            # The remote task is already accepted. Do not restore old media over
+            # its output path, even if binding or publication is interrupted.
+            with _protect_submit_media(clip.parent, key, names, submission_unknown=lambda: True) as backup:
+                if backup is not None:
+                    _mark_submit_backup_committed(backup)
+            bind()
+        control.publish_staged_regular_file(candidate, clip)
+
+
+def _restore_backup_media(backup: Path, names: list[str]) -> None:
+    for name in names:
+        if not os.path.lexists(backup.parent / name) and control.safe_child_exists(backup, name):
+            control.move_regular_file(backup / name, backup.parent / name)
+    if all(not os.path.lexists(backup / name) for name in names):
+        control.fsync_directory(backup.parent)
+        control.fsync_directory(backup)
+        control.safe_unlink_child(backup, ".pending")
+        backup.rmdir()
+        control.fsync_directory(backup.parent)
+
+
+@contextmanager
+def _protect_submit_media(media_dir: Path, key: str, names: list[str], *, submission_unknown):
+    backup = Path(tempfile.mkdtemp(prefix=".submit-", dir=media_dir)) if names else None
+    try:
+        if backup is not None:
+            control.atomic_write_text_safe(backup / ".pending", f"h3-submit-pending\n{key}\n")
+            control.fsync_directory(backup)
+            control.fsync_directory(media_dir)
+            for name in names:
+                control.move_regular_file(media_dir / name, backup / name)
+            control.fsync_directory(backup)
+            control.fsync_directory(media_dir)
+        yield backup
+    except BaseException:
+        if backup is not None:
+            if submission_unknown():
+                number = 1 if key == "clip" else int(key) + 1
+                print(message("submission_unknown", number=number, path=backup), file=sys.stderr)
+            else:
+                try:
+                    _restore_backup_media(backup, names)
+                except OSError as exc:
+                    print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
+        raise
+
+
+def _submit_backups(media_dir: Path, *, single: bool = False, key: str | None = None):
+    try:
+        entries = control.safe_list_children(media_dir)
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if not entry.startswith(".submit-"):
             continue
-        job.state["segs"][k] = rec
-        (job.dir / "clips" / f"seg{int(k) + 1}.mp4").unlink(missing_ok=True)
-        (job.dir / "clips" / f"seg{int(k) + 1}-last.jpg").unlink(missing_ok=True)
-    job.save()
+        backup = media_dir / entry
+        try:
+            names = control.safe_list_children(backup)
+            pending = ".pending" in names
+            committed = ".committed" in names
+            media_names = [name for name in names if name not in (".pending", ".committed")]
+            if committed:
+                _, signature = control.safe_read_child_bytes(backup, ".committed", max_bytes=10)
+                if signature != b"h3-submit\n":
+                    continue
+            if key is None and not pending and not media_names:
+                yield backup, None, media_names, pending, committed
+                continue
+            if pending:
+                _, marker = control.safe_read_child_bytes(backup, ".pending", max_bytes=64)
+                match = re.fullmatch(rb"h3-submit-pending\n(clip|0|[1-9][0-9]{0,17})\n", marker or b"")
+                if not match:
+                    continue
+                target = match[1].decode("ascii")
+            elif single:
+                target = "clip"
+            else:
+                match = re.fullmatch(r"seg([1-9][0-9]{0,17})(?:\.mp4|-last\.jpg)", media_names[0]) if media_names else None
+                if not match:
+                    continue
+                target = str(int(match[1]) - 1)
+            if single != (target == "clip") or (key is not None and target != key):
+                continue
+            allowed = {"clip.mp4"} if single else {f"seg{int(target) + 1}.mp4", f"seg{int(target) + 1}-last.jpg"}
+            if any(name not in allowed or not control.safe_child_exists(backup, name) for name in media_names):
+                continue
+            yield backup, target, media_names, pending, committed
+        except OSError:
+            # Preserve unsafe or unreadable backups for inspection.
+            continue
+
+
+def _remove_submit_backup(backup: Path, names: list[str]) -> None:
+    for name in names:
+        control.safe_unlink_child(backup, name)
+    control.safe_unlink_child(backup, ".committed")
+    backup.rmdir()
+    control.fsync_directory(backup.parent)
+
+
+def _recover_submit_backups(media_dir: Path, *, target_status_fn, single: bool = False, key: str | None = None) -> None:
+    for backup, target, names, pending, committed in _submit_backups(media_dir, single=single, key=key):
+        try:
+            if target is None:
+                if committed:
+                    _remove_submit_backup(backup, names)
+                else:
+                    backup.rmdir()
+                    control.fsync_directory(media_dir)
+                continue
+            record = target_status_fn(target)
+            if record is None:
+                continue
+            if committed:
+                if pending:
+                    control.fsync_directory(backup)
+                    control.safe_unlink_child(backup, ".pending")
+            elif pending:
+                if record.get("task"):
+                    _mark_submit_backup_committed(backup)
+                elif not record.get("submission_unknown"):
+                    _restore_backup_media(backup, names)
+        except OSError:
+            # Interrupted recovery can be retried under the worker lock.
+            continue
+
+
+def _recover_segment_submit_backups(job_dir: Path, key: str | None = None) -> None:
+    def target_status(target):
+        state, bad = control.safe_read_state_json(job_dir / "state.json", require_dict=True)
+        segs = (state or {}).get("segs", {})
+        record = segs.get(target, {}) if isinstance(segs, dict) else None
+        return record if not bad and isinstance(record, dict) else None
+
+    _recover_submit_backups(job_dir / "clips", target_status_fn=target_status, key=key)
+
+
+def _retire_submit_backups(clip: Path, *, key: str, duration: float | None = None) -> None:
+    try:
+        backups = [(backup, names, pending) for backup, _, names, pending, committed in
+                   _submit_backups(clip.parent, single=(key == "clip"), key=key) if committed or pending]
+        if not backups:
+            return
+        fd, info = control.open_safe_regular_file(clip.parent, clip.name)
+        try:
+            if info.st_size <= 0:
+                return
+            if os.name != "nt":
+                control._fsync_fd(fd)
+        finally:
+            os.close(fd)
+        control.fsync_directory(clip.parent)
+        verified_duration = duration if duration is not None else media.duration(clip)
+        if not math.isfinite(verified_duration) or verified_duration <= 0:
+            return
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(message("film_assembly_cleanup_failed", path=clip, detail=exc), file=sys.stderr)
+        return
+    for backup, names, pending in backups:
+        try:
+            if pending:
+                _mark_submit_backup_committed(backup)
+            _remove_submit_backup(backup, names)
+        except OSError as exc:
+            print(message("film_assembly_cleanup_failed", path=backup, detail=exc), file=sys.stderr)
+
+
+def _cleanup_redo_backups(clips: Path) -> None:
+    if not clips.is_dir():
+        return
+    for backup in clips.glob(".redo-*"):
+        try:
+            if control.is_reparse_or_symlink(backup) or not backup.is_dir():
+                continue
+            fd, marker = control.open_safe_regular_file(backup, ".committed")
+            with os.fdopen(fd, "rb") as signature:
+                if time.time() - marker.st_mtime < 86400 or signature.read(10) != b"h3-redo\n":
+                    continue
+            children = [child for child in backup.iterdir() if child.name != ".committed"]
+            if any(not re.fullmatch(r"seg[0-9]+(?:\.mp4|-last\.jpg)", child.name)
+                   or not control.safe_child_exists(backup, child.name) for child in children):
+                continue
+            for child in children:
+                control.safe_unlink_child(backup, child.name)
+            control.safe_unlink_child(backup, ".committed")
+            backup.rmdir()
+        except OSError:
+            # Unmarked or unrestorable backups require inspection.
+            continue
+
+
+def _read_redo_state_bytes(state_path: Path) -> bytes | None:
+    _, raw = control.safe_read_child_bytes(
+        state_path.parent, state_path.name, max_bytes=control.effective_state_json_max_bytes(),
+    )
+    return raw
+
+
+def _redo_state_token(state: dict | None, keys: list[str]) -> str:
+    if state is None:
+        return "ABSENT"
+    segs = state.get("segs", {})
+    relevant = {key: segs.get(key) for key in keys}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _recover_redo_backups(job_dir: Path, state_path: Path) -> None:
+    clips = job_dir / "clips"
+    if control._has_symlink_ancestor(clips) or control.is_reparse_or_symlink(clips) or not clips.is_dir():
+        return
+    for backup in clips.glob(".redo-*"):
+        try:
+            if control.is_reparse_or_symlink(backup) or not backup.is_dir():
+                continue
+            names = control.safe_list_children(backup)
+            if not names:
+                backup.rmdir()
+                control.fsync_directory(clips)
+                continue
+            if ".pending" not in names:
+                continue
+            if ".committed" in names:
+                _, signature = control.safe_read_child_bytes(backup, ".committed", max_bytes=8)
+                if signature == b"h3-redo\n":
+                    control.fsync_directory(backup)
+                    control.safe_unlink_child(backup, ".pending")
+                continue
+            _, marker = control.safe_read_child_bytes(backup, ".pending", max_bytes=65536)
+            media_names = [name for name in names if name != ".pending"]
+            matches = [re.fullmatch(r"seg([1-9][0-9]{0,17})(?:\.mp4|-last\.jpg)", name) for name in media_names]
+            if not all(matches) or not all(control.safe_child_exists(backup, name) for name in media_names):
+                continue
+            state, bad = control.safe_read_state_json(state_path, require_dict=True)
+            if bad or not isinstance((state or {}).get("segs", {}), dict):
+                continue
+            legacy = re.fullmatch(rb"h3-redo-pending\n([0-9a-f]{64}|ABSENT)\n", marker or b"")
+            if legacy:
+                raw = _read_redo_state_bytes(state_path)
+                token = hashlib.sha256(raw).hexdigest() if raw is not None else "ABSENT"
+                # A changed v1 hash cannot identify which part of the state changed.
+                if token.encode("ascii") == legacy[1]:
+                    _restore_backup_media(backup, media_names)
+                continue
+            try:
+                transaction = json.loads(marker)
+            except (ValueError, TypeError, RecursionError):
+                continue
+            if not isinstance(transaction, dict) or transaction.get("v") != 2:
+                continue
+            keys = transaction.get("keys")
+            before = transaction.get("before")
+            after = transaction.get("after")
+            media_keys = {str(int(match[1]) - 1) for match in matches}
+            if (not isinstance(keys, list) or not keys or not all(
+                isinstance(key, str) and re.fullmatch(r"0|[1-9][0-9]{0,17}", key) for key in keys
+            ) or keys != sorted(set(keys)) or not media_keys.issubset(keys)
+                    or not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{64}|ABSENT", before)
+                    or ("after" in transaction and (not isinstance(after, str) or not re.fullmatch(r"[0-9a-f]{64}", after)))):
+                continue
+            token = _redo_state_token(state, keys)
+            if before == "ABSENT" and not any(key in (state or {}).get("segs", {}) for key in keys):
+                token = "ABSENT"
+            if token == before:
+                _restore_backup_media(backup, media_names)
+            elif after is not None and token == after:
+                control.atomic_write_text_safe(backup / ".committed", "h3-redo\n")
+                control.fsync_directory(backup)
+                control.safe_unlink_child(backup, ".pending")
+        except (OSError, RecursionError):
+            # An unsafe or unreadable backup must stay available for inspection.
+            continue
+
+
+def invalidate_segments(job: Job, mode: str, redo: list[int] | None, *, defer_all_on_skip: bool = False) -> list[int]:
+    """Apply --redo and return the segment numbers preserved for paid task recovery."""
+    clips = job.dir / "clips"
+    if (control._has_symlink_ancestor(clips) or control.is_reparse_or_symlink(clips)
+            or (clips.exists() and not clips.is_dir())):
+        raise OSError(f"Unsafe clips directory: {clips}")
+    _recover_redo_backups(job.dir, job.file)
+    _recover_segment_submit_backups(job.dir)
+    _cleanup_redo_backups(clips)
+    skipped = []
+    invalidated = []
+    for k, rec in invalidated_segment_records(job.state["segs"], mode, redo, job_dir=job.dir).items():
+        number = int(k) + 1
+        if _segment_task_unresolved(job.state["segs"][k], job_dir=job.dir, clip_path=f"clips/seg{number}.mp4"):
+            skipped.append(number)
+            continue
+        invalidated.append((k, rec, number))
+    if skipped and defer_all_on_skip:
+        return sorted(skipped)
+    filenames = [filename for _, _, number in invalidated
+                 for filename in (f"seg{number}.mp4", f"seg{number}-last.jpg")
+                 if control.safe_child_exists(clips, filename)]
+    previous = {key: job.state["segs"][key] for key, _, _ in invalidated}
+    if not invalidated:
+        return sorted(skipped)
+    disk_before, state_bad = control.safe_read_state_json(job.file, require_dict=True)
+    if state_bad or not isinstance((disk_before or {}).get("segs", {}), dict):
+        raise OSError(message("segment_publication_pending", path=job.file))
+    raw_before = _read_redo_state_bytes(job.file)
+    if filenames:
+        keys = sorted(key for key, _, number in invalidated
+                      if f"seg{number}.mp4" in filenames or f"seg{number}-last.jpg" in filenames)
+        after = _redo_state_token({"segs": {key: record for key, record, _ in invalidated}}, keys)
+        marker = json.dumps({"v": 2, "keys": keys, "before": _redo_state_token(disk_before, keys), "after": after},
+                            separators=(",", ":"))
+        if len(marker.encode("ascii")) > 65536:
+            raise OSError(f"Redo marker exceeds 65536 bytes: {clips}")
+    backup = Path(tempfile.mkdtemp(prefix=".redo-", dir=clips)) if filenames else None
+    save_started = False
+    try:
+        if backup is not None:
+            control.atomic_write_text_safe(backup / ".pending", marker)
+            control.fsync_directory(backup)
+            control.fsync_directory(clips)
+        for filename in filenames:
+            control.move_regular_file(clips / filename, backup / filename)
+        if backup is not None:
+            control.fsync_directory(backup)
+            control.fsync_directory(clips)
+        job.state["segs"].update((key, record) for key, record, _ in invalidated)
+        save_started = True
+        job.save(durable=True)
+    except BaseException as save_error:
+        restore_error = None
+        disk_now, state_bad = control.safe_read_state_json(job.file, require_dict=True) if save_started else (disk_before, False)
+        if not state_bad and disk_now != disk_before:
+            try:
+                if disk_before is None:
+                    control.safe_unlink_child(job.dir, job.file.name)
+                else:
+                    control.atomic_write_bytes_safe(job.file, raw_before)
+                control.fsync_directory(job.dir)
+            except BaseException as exc:
+                # A sync error can happen after the rollback replacement too.
+                restore_error = exc
+            disk_now, state_bad = control.safe_read_state_json(job.file, require_dict=True)
+        if not state_bad and disk_now == disk_before:
+            job.state["segs"].update(previous)
+            if backup is not None:
+                media_restore_failed = False
+                for filename in filenames:
+                    try:
+                        if control.safe_child_exists(backup, filename):
+                            control.move_regular_file(backup / filename, clips / filename)
+                    except OSError as exc:
+                        restore_error = exc
+                        media_restore_failed = True
+                if not media_restore_failed:
+                    try:
+                        control.safe_unlink_child(backup, ".pending")
+                        backup.rmdir()
+                    except OSError as exc:
+                        restore_error = exc
+        elif not state_bad and disk_now is not None:
+            job.state = disk_now
+        if restore_error is not None:
+            raise save_error from restore_error
+        raise
+    if backup is not None:
+        try:
+            control.atomic_write_text_safe(backup / ".committed", "h3-redo\n")
+            control.fsync_directory(backup)
+            control.safe_unlink_child(backup, ".pending")
+            for filename in filenames:
+                control.safe_unlink_child(backup, filename)
+            control.safe_unlink_child(backup, ".committed")
+            backup.rmdir()
+        except OSError as exc:
+            job.log("[WARN]", message("film_assembly_cleanup_failed", path=backup, detail=exc))
+    return sorted(skipped)
 
 
 _IN_WORKBENCH_RUNNER = threading.local()
 
 
+@contextmanager
+def hold_posix_worker_lock(job_dir: Path):
+    """Hold inputs/worker.lock exclusively for the lifetime of a direct CLI run."""
+    in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
+    if in_wb:
+        yield
+        return
+    lock_path = job_dir / "inputs" / "worker.lock"
+    if os.name == "nt":
+        try:
+            handle = control.acquire_windows_worker_lock(job_dir, create=True)
+        except OSError as exc:
+            raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+        with handle:
+            yield lock_path
+        return
+    import fcntl
+
+    try:
+        fd = control.open_safe_posix_worker_lock(job_dir, create=True)
+    except OSError as exc:
+        raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+    handle = os.fdopen(fd, "r+b")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as exc:
+            raise RuntimeError(message("segment_publication_pending", path=lock_path)) from exc
+        control.verify_posix_worker_lock(job_dir, handle.fileno())
+        control.write_posix_worker_lock_meta(handle.fileno(), {
+            "source": "cli", "pgid": os.getpgrp(), "pid": os.getpid(),
+        })
+        try:
+            yield lock_path
+        finally:
+            control.clear_posix_worker_lock_meta(handle.fileno())
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
+
+
 def _workbench_activity_locked(job_dir: Path) -> Path | None:
     in_wb = getattr(_IN_WORKBENCH_RUNNER, "active", False) or os.environ.get("H3_WORKBENCH_WORKER") == "1"
-    if not in_wb and os.name != "nt":
-        lock_path = job_dir / "inputs" / "worker.lock"
-        if lock_path.exists():
-            import fcntl
-            try:
-                with lock_path.open("a+b") as handle:
-                    try:
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        return lock_path
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError as exc:
-                if exc.errno != errno.ENOENT:
-                    return lock_path
     pending_path = job_dir / "inputs" / "segment-edit.json"
-    if pending_path.exists():
-        try:
-            pending = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+    safe_pending = control.safe_inputs_child(job_dir, "segment-edit.json")
+    if safe_pending is None:
+        return pending_path
+    pending, pending_bad = control.safe_read_json(safe_pending, require_dict=True)
+    if pending_bad:
+        return pending_path
+    if pending and not pending.get("applied"):
+        if pending.get("publishing"):
             return pending_path
-        if pending and not pending.get("applied"):
-            if pending.get("publishing") or pending.get("generated"):
-                return pending_path
-            revision = str(pending.get("revision") or "").strip()
-            number = pending.get("number")
-            if revision and isinstance(number, int) and number >= 1:
-                staged_file = job_dir / "inputs" / f"segment-{revision}" / "state.json"
-                if staged_file.is_file():
-                    try:
-                        staged = json.loads(staged_file.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        return pending_path
-                    staged_rec = (staged.get("segs") or {}).get(str(number - 1)) or {}
-                    if _segment_task_unresolved(staged_rec):
-                        return pending_path
-    frame_pending_path = job_dir / "inputs" / "frame-edit.json"
-    if frame_pending_path.exists():
+        revision = pending.get("revision")
+        number = pending.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            return pending_path
+        staged_file = control.safe_staged_state_path(job_dir, revision)
+        if staged_file is None:
+            return pending_path
+        staged, staged_bad = control.safe_read_state_json(staged_file, require_dict=True)
+        if staged_bad:
+            return pending_path
+        if staged is None and pending.get("generated"):
+            return pending_path
+        clip_path = f"clips/seg{number}.mp4"
         try:
-            frame_pending = json.loads(frame_pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            has_staged_clip = control.require_nonempty_regular_file(staged_file.parent, clip_path)
+            if has_staged_clip and not in_wb:
+                return pending_path
+        except OSError:
+            return pending_path
+        if staged is not None:
+            staged_segs = staged.get("segs")
+            if staged_segs is not None and not isinstance(staged_segs, dict):
+                return pending_path
+            staged_rec = (staged_segs or {}).get(str(number - 1))
+            if staged_rec is not None and not isinstance(staged_rec, dict):
+                return pending_path
+            rec_dict = staged_rec or {}
+            if pending.get("generated") and not rec_dict.get("terminal_failed"):
+                return pending_path
+            if _segment_task_unresolved(rec_dict, job_dir=staged_file.parent, clip_path=clip_path):
+                return pending_path
+            if (not in_wb or not rec_dict.get("terminal_failed")) and (
+                has_staged_clip or rec_dict.get("file") or rec_dict.get("billing_complete", True) is not True
+                or has_prior_billing(rec_dict)
+                or any(rec_dict.get(field) is not None for field in ("cny", "coins", "run_s"))
+            ):
+                return pending_path
+        elif has_staged_clip:
+            return pending_path
+    frame_pending_path = job_dir / "inputs" / "frame-edit.json"
+    safe_frame_pending = control.safe_inputs_child(job_dir, "frame-edit.json")
+    if safe_frame_pending is None:
+        return frame_pending_path
+    frame_pending, frame_bad = control.safe_read_json(safe_frame_pending, require_dict=True)
+    if frame_bad:
+        return frame_pending_path
+    if frame_pending and not frame_pending.get("applied"):
+        failed = frame_pending.get("task_failed")
+        moderated = frame_pending.get("moderation_error")
+        if (frame_pending.get("downloaded")
+                or (frame_pending.get("submission_unknown") and not frame_pending.get("task"))
+                or (frame_pending.get("task") and not frame_pending.get("task_failed") and not frame_pending.get("moderation_error"))):
             return frame_pending_path
-        if frame_pending and not frame_pending.get("applied"):
-            if (frame_pending.get("downloaded")
-                    or (frame_pending.get("submission_unknown") and not frame_pending.get("task"))
-                    or (frame_pending.get("task") and not frame_pending.get("task_failed") and not frame_pending.get("moderation_error"))):
+        revision = frame_pending.get("revision")
+        if revision is not None:
+            if not control.valid_revision(revision):
                 return frame_pending_path
+            try:
+                if (control.require_nonempty_regular_file(job_dir, f"inputs/frame-{revision}.png")
+                        and (not in_wb or not (failed or moderated))):
+                    return frame_pending_path
+            except OSError:
+                return frame_pending_path
+        if in_wb and not (failed or moderated):
+            if (has_prior_billing(frame_pending) or frame_pending.get("billing_complete", True) is not True
+                    or frame_pending.get("cny") is not None):
+                return frame_pending_path
+        elif not in_wb:
+            if has_prior_billing(frame_pending) or frame_pending.get("billing_complete", True) is not True:
+                return frame_pending_path
+            charge = frame_pending.get("cny")
+            if charge is not None or failed or moderated:
+                state, bad = control.safe_read_state_json(job_dir / "state.json", require_dict=True)
+                live_frames = (state or {}).get("frames", {})
+                key = frame_pending.get("key")
+                if bad or not isinstance(live_frames, dict) or not isinstance(key, str):
+                    return frame_pending_path
+                live = live_frames.get(key)
+                if not isinstance(live, dict):
+                    return frame_pending_path
+                revision = frame_pending.get("revision")
+                unconfirmed = live.get("unconfirmed_billing")
+                billed_revision = (control.valid_revision(revision) and live.get("billed_edit_revision") == revision
+                                   and not (isinstance(unconfirmed, dict) and unconfirmed.get("edit_revision") == revision))
+                if charge is not None and not (billed_revision or (
+                    frame_pending.get("task") and live.get("billed_task") == frame_pending["task"]
+                )):
+                    return frame_pending_path
+                if moderated and not live.get("moderation_error"):
+                    return frame_pending_path
+                if failed and not (live.get("task_failed") or live.get("error") or live.get("moderation_error")):
+                    return frame_pending_path
     return None
 
 
 def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
-        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True) -> Path:
+        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
+        should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
+    resolved_dir = validated_job_dir(Path(job_dir))
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    with hold_posix_worker_lock(resolved_dir):
+        return _run_locked(
+            resolved_dir, film_path, mode, redo,
+            resume_frame_tasks=resume_frame_tasks,
+            optimize_storyboard=optimize_storyboard,
+            should_pause=should_pause,
+            drain_only=drain_only,
+            no_assemble=no_assemble,
+        )
+
+
+def _run_locked(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[int] | None = None,
+        *, resume_frame_tasks: bool = False, optimize_storyboard: bool = True,
+        should_pause=None, drain_only: bool = False, no_assemble: bool = False) -> Path:
+    drain_only = _is_drain_only(drain_only)
+    no_assemble = bool(no_assemble or (drain_only and os.environ.get("H3_WORKBENCH_DRAIN_NO_ASSEMBLE") == "1"))
+    _recover_redo_backups(job_dir, job_dir / "state.json")
+    _recover_segment_submit_backups(job_dir)
     job = Job(job_dir)
+    pause_check = control.make_pause_checker(job.dir, should_pause)
+    if pause_check is not None:
+        pause_check = _sticky_pause(pause_check, threading.Event())
     if film_path:
         job.state["film_path"] = str(Path(film_path).resolve())
         job.state["mode"] = mode
@@ -1412,29 +2885,95 @@ def run(job_dir: Path, film_path: Path | None, mode: str = "shot", redo: list[in
     normalized_times = source == job.dir / "inputs" / "film.json" and source.with_name("request.json").is_file()
     script = preflight.read_script(source)
     candidate = _preflight_candidate(job, source, script=script, normalized_times=normalized_times)
-    film = _load_script(script, source, normalized_times=normalized_times)
-    segs = plan(film["shots"])
+    film = _load_script(script, source, check_images=not drain_only, normalized_times=normalized_times,
+                        enforce_limit=not drain_only)
+    segs = plan(film["shots"], enforce_limit=not drain_only)
     pics = {s["idx"]: refs(film, s, mode) for s in segs}
     _publish_preflight(job, *candidate, normalized_times=normalized_times)
-    if redo and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None:
-        invalidate_segments(job, mode, redo)
+    paused_at_start = bool(pause_check is not None and pause_check())
+    skipped_redo = []
+    if (
+        redo
+        and not drain_only
+        and not paused_at_start
+        and unaffected_segment_blocker(job, mode, redo, planned_count=len(segs)) is None
+        and not (pause_check is not None and pause_check())
+    ):
+        skipped_redo = invalidate_segments(job, mode, redo, defer_all_on_skip=True)
+        if skipped_redo:
+            job.log("[WARN]", message("film_redo_deferred", segments=", ".join(map(str, skipped_redo))))
+            no_assemble = True
     job.state["t_start"] = time.time()
     job.save()
     job.log("plan", f"{len(segs)} segments", " / ".join(f"{s['seconds']}s·{len(s['shots'])} shots·{len(pics[s['idx']])} pictures" for s in segs))
     for s in segs:
         job.put("segs", str(s["idx"]), pics=[p["kind"] for p in pics[s["idx"]]])
-    failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks, optimize_storyboard=optimize)
+    frame_kw = {}
+    if pause_check is not None:
+        frame_kw["should_pause"] = pause_check
+    if drain_only or skipped_redo:
+        frame_kw["drain_only"] = True
+    try:
+        failures = stage_frames(job, film, segs, pics, resume_tasks=resume_frame_tasks or bool(skipped_redo),
+                                optimize_storyboard=optimize, **frame_kw)
+    except control.JobPaused:
+        if any(_has_inflight_task(job, s) for s in segs):
+            stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+        raise
+    if skipped_redo:
+        if any(_has_inflight_task(job, s) for s in segs):
+            stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+        raise control.JobPaused(control_path=control.control_file(job.dir))
     if failures:
+        if (drain_only or (pause_check is not None and pause_check())) and any(_has_inflight_task(job, s) for s in segs):
+            try:
+                stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+            except control.JobPaused:
+                if drain_only or (pause_check is not None and pause_check()) or any(_has_inflight_task(job, s) for s in segs):
+                    raise
+        if drain_only or (pause_check is not None and pause_check()):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
         job.log("frames", message("frames_partial", count=len(failures)))
         return job.dir
-    if preexisting_segment_blocker(job, segs) is None:
-        stage_prompts(job, film, segs, pics)
-    stage_generate(job, film, segs, pics, mode)
+    if drain_only or (pause_check is not None and pause_check()):
+        if any(_has_inflight_task(job, s) for s in segs):
+            stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+        if (
+            (pause_check is not None and pause_check())
+            or (drain_only and (bool(redo) or no_assemble))
+            or not _all_segments_complete(job, segs)
+        ):
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+    else:
+        if preexisting_segment_blocker(job, segs) is None:
+            prompt_kw = {"should_pause": pause_check} if pause_check is not None else {}
+            try:
+                stage_prompts(job, film, segs, pics, **prompt_kw)
+            except control.JobPaused:
+                if any(_has_inflight_task(job, s) for s in segs):
+                    stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+                raise
+        if pause_check is not None and pause_check():
+            if any(_has_inflight_task(job, s) for s in segs):
+                stage_generate(job, film, segs, pics, mode, should_pause=pause_check, drain_only=True)
+            raise control.JobPaused(control_path=control.control_file(job.dir))
+        gen_kw = {}
+        if pause_check is not None:
+            gen_kw["should_pause"] = pause_check
+        stage_generate(job, film, segs, pics, mode, **gen_kw)
+    control.check_pause(job.dir, should_pause=pause_check)
+    if no_assemble:
+        raise control.JobPaused(control_path=control.control_file(job.dir))
     final = job.dir / "film.mp4"
     job.log("assemble", message("film_assembly_start", count=len(segs)))
-    media.join([Path(job.state["segs"][str(s["idx"])]["file"]) for s in segs], final)
+    clips = [Path("clips") / f"seg{s['idx'] + 1}.mp4" for s in segs]
+    for clip in clips:
+        if not control.has_nonempty_regular_file(job.dir, clip):
+            raise FileNotFoundError(job.dir / clip)
+    media.join([job.dir / clip for clip in clips], final, cleanup_stale=True)
     job.log("assembled", message("film_assembly_done", path=final))
-    stage_check(job, film, segs)
+    if not drain_only:
+        stage_check(job, film, segs, **frame_kw)
     rep = report(job, film, segs, mode, final)
     job.log("film", final, "report", rep)
     return final

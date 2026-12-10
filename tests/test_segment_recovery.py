@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from h3ref import film, media, rh
+from h3ref import control, film, media, rh
 from workbench import segments
 from workbench.jobs import write_json
 
@@ -34,16 +34,13 @@ class SegmentRecovery(unittest.TestCase):
 
     def test_interrupted_clip_backup_cannot_replace_the_only_complete_old_clip(self):
         self.prepare_clip()
-        copy_file = segments.shutil.copy2
-        def interrupted_copy(source, target, *args, **kwargs):
-            if Path(source) == self.clip:
-                Path(target).write_bytes(b'ORIG')
-                raise OSError('disk interrupted')
-            return copy_file(source, target, *args, **kwargs)
+        def interrupted_copy(source, target, *, length):
+            target.write(source.read(4))
+            raise OSError('disk interrupted')
         def render(output, *args):
             output.write_bytes(b'NEW CLIP')
         with patch('workbench.demo.render_clip', side_effect=render), patch.object(media, 'last_frame', side_effect=lambda source, output: output.write_bytes(b'NEW TAIL')), patch.object(media, 'duration', return_value=5):
-            with patch.object(segments.shutil, 'copy2', side_effect=interrupted_copy):
+            with patch.object(control.shutil, 'copyfileobj', side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, 'disk interrupted'):
                     segments.regenerate(self.request)
             self.assertEqual(self.clip.read_bytes(), b'ORIGINAL COMPLETE CLIP')
@@ -55,14 +52,11 @@ class SegmentRecovery(unittest.TestCase):
     def test_interrupted_film_backup_cannot_replace_the_only_complete_old_film(self):
         self.request['operation'] = 'assemble'
         segments.prepare_assembly(self.request, segments.assembly_status(self.request)['version'])
-        copy_file = segments.shutil.copy2
-        def interrupted_copy(source, target, *args, **kwargs):
-            if Path(source) == self.final:
-                Path(target).write_bytes(b'ORIG')
-                raise OSError('disk interrupted')
-            return copy_file(source, target, *args, **kwargs)
-        with patch.object(media, 'join', side_effect=lambda paths, output: output.write_bytes(b'NEW FILM')), patch.object(media, 'duration', return_value=5):
-            with patch.object(segments.shutil, 'copy2', side_effect=interrupted_copy):
+        def interrupted_copy(source, target, *, length):
+            target.write(source.read(4))
+            raise OSError('disk interrupted')
+        with patch.object(media, 'join', side_effect=lambda paths, output, **kwargs: output.write_bytes(b'NEW FILM')), patch.object(media, 'duration', return_value=5):
+            with patch.object(control.shutil, 'copyfileobj', side_effect=interrupted_copy):
                 with self.assertRaisesRegex(OSError, 'disk interrupted'):
                     segments.assemble(self.request)
             self.assertEqual(self.final.read_bytes(), b'ORIGINAL COMPLETE FILM')
@@ -170,7 +164,7 @@ class SegmentRecovery(unittest.TestCase):
             res = client.post('/api/jobs/job-a/resume', json={}, headers=headers)
         self.assertEqual(res.status_code, 200, res.json)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'JOINED RESUME')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'JOINED RESUME')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(req)
         self.assertEqual(self.final.read_bytes(), b'JOINED RESUME')
@@ -189,7 +183,7 @@ class SegmentRecovery(unittest.TestCase):
         new_pending = json.loads((self.out / 'inputs/assembly-edit.json').read_text())
         self.assertNotEqual(new_pending['revision'], old_rev)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'JOINED REASSEMBLE')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'JOINED REASSEMBLE')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(req)
         self.assertEqual(self.final.read_bytes(), b'JOINED REASSEMBLE')
@@ -198,15 +192,10 @@ class SegmentRecovery(unittest.TestCase):
     def test_interrupted_generated_assembly_resumes_via_http_without_rejoining(self):
         client, jobs, headers = self._app_with_job(status='interrupted', operation='assemble')
         segments.prepare_assembly(self.request, segments.assembly_status(self.request)['version'])
-        copy_file = segments.shutil.copy2
-        def interrupt_backup(src, dst, *a, **kw):
-            if Path(src) == self.final:
-                raise OSError('backup interrupted')
-            return copy_file(src, dst, *a, **kw)
         req = json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8'))
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'CANDIDATE FILM')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'CANDIDATE FILM')), \
              patch.object(media, 'duration', return_value=5), \
-             patch.object(segments.shutil, 'copy2', side_effect=interrupt_backup):
+             patch.object(control.shutil, 'copyfileobj', side_effect=OSError('backup interrupted')):
             with self.assertRaises(OSError):
                 segments.assemble(req)
         self.assertTrue(json.loads((self.out / 'inputs/assembly-edit.json').read_text())['generated'])
@@ -234,7 +223,7 @@ class SegmentRecovery(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.json)
         new_rev = json.loads(pending_path.read_text())['revision']
         self.assertNotEqual(new_rev, old_rev)
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'FRESH CANDIDATE')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'FRESH CANDIDATE')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8')))
         self.assertEqual(self.final.read_bytes(), b'FRESH CANDIDATE')
@@ -260,7 +249,7 @@ class SegmentRecovery(unittest.TestCase):
         with patch('workbench.jobs.preflight'), patch.object(jobs, 'launch'):
             res = client.post('/api/jobs/job-a/assemble', json={'version': snap['assembly']['version']}, headers=headers)
         self.assertEqual(res.status_code, 200, res.json)
-        with patch.object(media, 'join', side_effect=lambda paths, out: out.write_bytes(b'REASSEMBLED UPDATED')), \
+        with patch.object(media, 'join', side_effect=lambda paths, out, **kwargs: out.write_bytes(b'REASSEMBLED UPDATED')), \
              patch.object(media, 'duration', return_value=5):
             segments.assemble(json.loads((self.out / 'inputs/request.json').read_text(encoding='utf-8')))
         self.assertEqual(self.final.read_bytes(), b'REASSEMBLED UPDATED')
@@ -269,6 +258,56 @@ class SegmentRecovery(unittest.TestCase):
             segments.assembly_status(self.request)['version'],
         )
         self.assertTrue(json.loads((self.out / 'inputs/assembly-edit.json').read_text())['applied'])
+
+    # Generated by /ship coverage audit
+    # Value: protects=safe_unlink_child(symlink_only=True) and accepted-task staged clip symlink cleanup without deleting regular files or targets; fails_when=symlink_only unlinks regular clips or leaves staged clip symlinks blocking recovery; why_new=no existing test exercises symlink_only=True or staged clip symlink cleanup on accepted task resume; seam=none; no_claim=NTFS reparse junction behavior on Windows (POSIX symlink; unit only)
+    def test_accepted_staged_task_unlinks_only_staged_symlinks_leaving_targets_and_regular_clips_intact(self):
+        sentinel = self.out / 'sentinel.bin'
+        sentinel.write_bytes(b'SENTINEL')
+        regular = self.out / 'inputs' / 'keep.bin'
+        regular.write_bytes(b'REGULAR')
+        link = self.out / 'inputs' / 'link.bin'
+        try:
+            link.symlink_to(sentinel)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f'symlinks unavailable: {exc}')
+
+        # 1. Direct contract: symlink_only=True keeps regular files, removes symlinks without touching targets;
+        # symlink_only=False refuses symlinks with OSError.
+        control.safe_unlink_child(regular.parent, regular.name, symlink_only=True)
+        self.assertEqual(regular.read_bytes(), b'REGULAR')
+        with self.assertRaises(OSError):
+            control.safe_unlink_child(link.parent, link.name, symlink_only=False)
+        self.assertTrue(link.is_symlink())
+        control.safe_unlink_child(link.parent, link.name, symlink_only=True)
+        self.assertFalse(link.exists() or link.is_symlink())
+        self.assertEqual(sentinel.read_bytes(), b'SENTINEL')
+
+        # 2. Accepted non-terminal staged segment task unlinks stale staged clip/tail symlinks so download recovers,
+        # without touching the symlink target, while preserving existing regular staged clips.
+        self.prepare_clip(live=True)
+        staged_dir = self.out / 'inputs' / f"segment-{self.request['segment_revision']}"
+        staged_clips = staged_dir / 'clips'
+        staged_clips.mkdir(parents=True, exist_ok=True)
+        film.Job(staged_dir).put('segs', '0', task='accepted-task', provider='runninghub', h3='original prompt', zh='original')
+        staged_clip = staged_clips / 'seg1.mp4'
+        staged_tail = staged_clips / 'seg1-last.jpg'
+        try:
+            staged_clip.symlink_to(sentinel)
+            staged_tail.symlink_to(sentinel)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create staged symlink: {exc}")
+
+        poll_done = {'state': 'done', 'url': 'https://example.invalid/seg1.mp4', 'cny': 0.5, 'coins': 2, 'run_seconds': 5, 'billing_complete': True}
+        with patch.object(rh, 'poll', return_value=poll_done), \
+             patch.object(film.http, 'download', side_effect=lambda _url, dst: dst.write_bytes(b'RECOVERED CLIP')), \
+             patch.object(media, 'last_frame', side_effect=lambda _src, dst: dst.write_bytes(b'RECOVERED TAIL')), \
+             patch.object(media, 'duration', return_value=5):
+            segments.regenerate(self.request)
+
+        self.assertEqual(sentinel.read_bytes(), b'SENTINEL')
+        self.assertEqual(self.clip.read_bytes(), b'RECOVERED CLIP')
+        self.assertEqual(self.tail.read_bytes(), b'RECOVERED TAIL')
 
 
 if __name__ == '__main__':

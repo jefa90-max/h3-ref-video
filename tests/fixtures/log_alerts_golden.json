@@ -1,0 +1,54 @@
+{
+  "description": "Shared Python/JS golden log alert classification fixture (ENG-H5 / DES-H3)",
+  "cases": [
+    {
+      "name": "normal_info_lines",
+      "lines": [
+        "12:00:01 started film · live · /tmp/job",
+        "12:00:02 plan 2 segments 10s·2 shots·3 pictures",
+        "12:00:15 progress seg1 扩散采样 2/4 (50%) · 显存 31.0/40.0 GB · 已耗时 00:15",
+        "12:00:30 done seg1 ¥0.120 35.0 s on the GPU",
+        "JOB_PAUSED: Paused before dispatching new paid work control_file=/tmp/control.json operation_id=op1 side_effects=partial"
+      ],
+      "expected_levels": ["info", "info", "info", "info", "info"],
+      "expected_counts": {"warn": 0, "error": 0}
+    },
+    {
+      "name": "warnings_only",
+      "lines": [
+        "12:01:00 preflight [WARN] shot#2 dialogue over budget",
+        "12:01:02 staging fallback s1-2 回退使用原始剧本分镜提示词",
+        "12:01:03 pool 节点 node-a.example.com 不可用，已切换至备用健康节点重试。",
+        "12:01:04 SUBTITLES seg1 burned text detected",
+        "[WARNING] keyring unavailable"
+      ],
+      "expected_levels": ["warn", "warn", "warn", "warn", "warn"],
+      "expected_counts": {"warn": 5, "error": 0}
+    },
+    {
+      "name": "python_traceback_counted_once_with_inherited_error_lines",
+      "lines": [
+        "12:02:00 plan 1 segments",
+        "Traceback (most recent call last):",
+        "  File \"/app/h3ref/film.py\", line 408, in draw",
+        "    cny = frames.draw(text, references, aspect, out)",
+        "RuntimeError: upstream 502 bad gateway",
+        "12:02:01 after recovery"
+      ],
+      "expected_levels": ["info", "error", "error", "error", "error", "info"],
+      "expected_counts": {"warn": 0, "error": 1}
+    },
+    {
+      "name": "explicit_errors_and_mixed_stream",
+      "lines": [
+        "12:03:00 [WARN] retrying once",
+        "12:03:01 frame failed s1-1 RuntimeError: APIMart 500",
+        "12:03:02 failed seg1 MiniMaxH3ReferenceToVideo RuntimeError: OOM",
+        "ERROR: tunnel offline",
+        "RuntimeError: Task exited with code 1"
+      ],
+      "expected_levels": ["warn", "error", "error", "error", "error"],
+      "expected_counts": {"warn": 1, "error": 4}
+    }
+  ]
+}

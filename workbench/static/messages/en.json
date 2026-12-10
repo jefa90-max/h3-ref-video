@@ -117,6 +117,8 @@
   "logsTitle": "Run log",
   "liveLog": "Auto-refresh",
   "logsEmpty": "Job created. Waiting for the first log entry…",
+  "logsUnavailable": "Run log is currently unavailable. Job status and recovery actions remain active.",
+  "logsLoadFailed": "Log unavailable ({error}). Showing job status without logs so recovery remains available.",
   "resumeJob": "Resume with original inputs",
   "resumeHint": "Reuses the original inputs, mode, directory and saved state. Keep the local server running during generation.",
   "resumeBlockedHint": "Automatic resume is disabled because the remote submission status is unknown or the task reached terminal failure. Start a new generation or repair the target card manually to avoid duplicate charges.",
@@ -567,5 +569,14 @@
   "dialogue_limit": "Use CLI preflight to see {count} additional notes.",
   "dialogue_clean": "Dialogue preflight complete. No current notes.",
   "dialogue_submit_echo": "Review {count} preflight notes",
-  "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG."
+  "dialogue_rate_config_fallback": "The pacing override is invalid. Default thresholds were used. Check H3_DIALOGUE_RATE_CONFIG.",
+  "status_pausing": "Pausing",
+  "status_stopping": "Stopping",
+  "status_paused": "Paused",
+  "status_stopped": "Stopped",
+  "stagePaused": "Job paused",
+  "stagePausedHint": "No new paid items were dispatched after pause. Resume when ready to continue.",
+  "stageStopped": "Job stopped",
+  "stageStoppedHint": "Local worker stopped and saved remote task IDs remain preserved. Resume to retrieve or continue.",
+  "resumeRetrieveOnly": "Retrieve pending results (no new charges)"
 }

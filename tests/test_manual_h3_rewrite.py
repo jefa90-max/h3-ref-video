@@ -458,6 +458,9 @@ class ManualH3RewriteTest(unittest.TestCase):
             )
         self.assertEqual(r.status_code, 200, r.json)
         self.jobs.records["preview-pure"].update(status="succeeded", error=None, operation="frame")
+        req_after_rw = json.loads((out / "inputs/request.json").read_text(encoding="utf-8"))
+        req_after_rw["operation"] = "frame"
+        write_json(out / "inputs/request.json", req_after_rw)
         write_json(out / "inputs/review.json", {"dirty_segments": [2]})
 
         # Calling /continue without RUNNINGHUB_API_KEY fails preflight (400, code=keys) after running preview_reconciled_prompt_rewrite:
@@ -533,7 +536,7 @@ class ManualH3RewriteTest(unittest.TestCase):
         with patch("workbench.demo.shutil.which", return_value="/fake/ffmpeg"), \
              patch("workbench.demo.subprocess.run", side_effect=lambda argv, **kw: Path(argv[-1]).write_bytes(b"DEMO-MP4")), \
              patch.object(media, "last_frame", side_effect=lambda src, dst: Path(dst).write_bytes(b"DEMO-TAIL")), \
-             patch.object(media, "join", side_effect=lambda clips, dst: Path(dst).write_bytes(b"DEMO-FILM")):
+             patch.object(media, "join", side_effect=lambda clips, dst, **kwargs: Path(dst).write_bytes(b"DEMO-FILM")):
             demo.run(demo_req)
         demo_seg0 = film.Job(demo_out).state["segs"]["0"]
         self.assertNotIn("manual_rewrite", demo_seg0)

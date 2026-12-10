@@ -52,16 +52,38 @@ async function request(url, options = {}) {
   } catch (error) {
     throw new Error(t("networkError", { error: error.message }));
   }
-  const body = await response.json();
-  if (!response.ok) {
+  let body = null;
+  let rawText = "";
+  let parseFailed = false;
+  const noContent = response.status === 204 || response.status === 205;
+  if (typeof response.text === "function") {
+    rawText = await response.text();
+    if (rawText.trim()) {
+      try { body = JSON.parse(rawText); } catch { body = null; parseFailed = true; }
+    } else if (response.ok && !noContent) {
+      parseFailed = true;
+    }
+  } else if (typeof response.json === "function") {
+    if (!noContent) {
+      try { body = await response.json(); } catch { body = null; parseFailed = true; }
+    }
+  }
+  if (!response.ok || parseFailed) {
     if ((state.config?.VIDEO_PROVIDER || "runninghub") === "comfyui" && !String(url).startsWith("/api/runtime/")) {
       refreshRuntimeStatus().catch(() => {});
     }
-    const error = new Error(body.error || t("httpError", { status: response.status }));
+    const snippet = rawText ? rawText.replace(/\s+/g, " ").trim().slice(0, 160) : "";
+    const messageText = body?.error || body?.detail || (snippet ? `${t("httpError", { status: response.status })} ${snippet}` : t("httpError", { status: response.status }));
+    const error = new Error(messageText);
     error.status = response.status;
+    if (body && typeof body === "object") {
+      for (const key of ["code", "fix", "field", "recovery", "instance", "doc_anchor", "context"]) {
+        if (body[key] !== undefined) error[key] = body[key];
+      }
+    }
     throw error;
   }
-  return body;
+  return body ?? {};
 }
 
 function post(url, payload) {
@@ -78,7 +100,7 @@ function element(tag, className, content) {
 }
 
 function running(job) {
-  return job && ["queued", "running"].includes(job.status);
+  return Boolean(job && ["queued", "running", "pausing", "stopping"].includes(job.status));
 }
 
 function busy() {
