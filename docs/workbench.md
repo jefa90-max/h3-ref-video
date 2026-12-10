@@ -260,6 +260,10 @@ curl -X POST -H 'X-Workbench: 1' -H 'Accept-Language: en' \
 
 升级前先停下正在运行的任务并备份**两处数据**：任务输出目录（`state.json`、`inputs/`、`clips/`、`frames/`、`prompts/`）以及 `.workbench/jobs/*.json`。旧任务不会自动迁移或重新规划。Python 和语言 JSON 已修改，**请自行重启工作台**后体验；本次没有启动或重启服务。
 
+单段修复完成后，若原整片仍有未决任务或未开始片段，全局「续跑」会继续原整片范围：已接单段只轮询原 task，完成段不重画、不重生成，未开始段按原计划继续。终态失败和未知接单仍各自受门禁保护。原词的旧 `{version}` 请求只复用旧 H3，不增加文字改写；未改源词也不会被自动标成手改覆盖。
+
+`prompt_version` 包含本段当前实际有序参考版本；参考变更后旧草稿必须复核。新增 `source_rewrite_required` 是后端共享缓存判定，前端以它及实际草稿差异显示费用，单纯“源输入待复核”不会被误算成必需文字改写。first/none 的来源标记在首次实际上传引用时绑定，避免把尚未生成的前段尾帧当作已用素材。媒体响应先打开并校验文件描述符再发送；快照遇到发布变化会重试，保证提示词与媒体属于同一可见版本。
+
 <a id="job-control-errors"></a>
 ## 任务控制接口、退出码 75 与安全回滚
 
@@ -296,12 +300,9 @@ curl -X POST -H 'X-Workbench: 1' -H 'Accept-Language: en' \
 
 ```bash
 .venv/bin/python scripts/prepare_downgrade.py
-# 如需预检不落盘：
+# 如需预检不落盘或指定非默认存储目录（默认 <仓库>/.workbench）：
 .venv/bin/python scripts/prepare_downgrade.py --dry-run
+.venv/bin/python scripts/prepare_downgrade.py --storage <存储目录>
 ```
 
-该脚本全程持有工作台单实例锁（`server.lock`）。活跃进程、未释放的锁、提交结果未知的分镜，或旧版无法识别的无错 `task_pending` 分镜都会阻止转换。请先核对未知提交，有任务号的分镜可用 `POST /api/jobs/<id>/resume`（`{"intent": "retrieve_only"}`）取回。已解锁的单图编辑可随任务一起降级，其手动重试标记会保留。检查通过后将静止的 `paused`/`stopped` 记录转为 `interrupted`，脚本可重复执行，保留 `state.json`。Windows 离线发布包已内置 `scripts/prepare_downgrade.py`。
-
-单段修复完成后，若原整片仍有未决任务或未开始片段，全局「续跑」会继续原整片范围：已接单段只轮询原 task，完成段不重画、不重生成，未开始段按原计划继续。终态失败和未知接单仍各自受门禁保护。原词的旧 `{version}` 请求只复用旧 H3，不增加文字改写；未改源词也不会被自动标成手改覆盖。
-
-`prompt_version` 包含本段当前实际有序参考版本；参考变更后旧草稿必须复核。新增 `source_rewrite_required` 是后端共享缓存判定，前端以它及实际草稿差异显示费用，单纯“源输入待复核”不会被误算成必需文字改写。first/none 的来源标记在首次实际上传引用时绑定，避免把尚未生成的前段尾帧当作已用素材。媒体响应先打开并校验文件描述符再发送；快照遇到发布变化会重试，保证提示词与媒体属于同一可见版本。
+该脚本全程持有工作台单实例锁（`server.lock`）。活跃进程、未释放的锁、提交结果未知的分镜，或旧版无法识别的无错 `task_pending` 分镜都会阻止转换。请先核对未知提交，有任务号的分镜可用 `POST /api/jobs/<id>/resume`（`{"intent": "retrieve_only"}`）取回。已解锁的单图编辑可随任务一起降级，其手动重试标记会保留。检查通过后将静止的 `paused`/`stopped` 记录转为 `interrupted`（并按需清理 `inputs/request.json` 中旧版不识别的 `drain_only` / `_restore_operation` 标记），脚本可重复执行，保留 `state.json`。Windows 离线发布包已内置 `scripts/prepare_downgrade.py`。
