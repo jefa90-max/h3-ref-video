@@ -6,7 +6,8 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -220,6 +221,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
                 self.assertEqual(saved["s1-1"].get("task"), "blocked" if drain_only else None)
                 self.assertEqual(saved["s1-2"]["billed_task"], "paid" if drain_only else "new")
 
+    @unittest.skipIf(os.name == "nt", "Darwin APFS case-sensitivity filesystem tests require PosixPath semantics")
     def test_create_rejects_case_variant_storage_and_cleans_allocated_directory(self):
         payload = {"kind": "one", "demo": True, "prompt": "Walk."}
         for allocated in (False, True):
@@ -247,6 +249,7 @@ class PaidMediaRecoveryTests(unittest.TestCase):
                 self.assertEqual(runner.records, {})
 
     # Value: protects=Jobs.create walks ancestors for missing output_dir on darwin APFS and permits case-variant paths on case-sensitive volumes; fails_when=pathconf OSError on nonexistent output_dir skips ancestor lookup or case-sensitive darwin volumes falsely reject output_dir; why_new=test_create_rejects_case_variant_storage_and_cleans_allocated_directory mocks pathconf returning 0 even on missing leaf paths; seam=none; no_claim=real APFS volume mounting (mocked sys.platform, os.pathconf, Path.resolve, and runner.launch; unit only)
+    @unittest.skipIf(os.name == "nt", "Darwin APFS case-sensitivity filesystem tests require PosixPath semantics")
     def test_create_walks_ancestors_for_missing_output_dir_and_respects_case_sensitive_apfs(self):
         payload = {"kind": "one", "demo": True, "prompt": "Walk."}
         orig_resolve = Path.resolve
@@ -290,6 +293,20 @@ class PaidMediaRecoveryTests(unittest.TestCase):
                 self.assertGreaterEqual(len(probed), 2)
                 self.assertEqual(probed[0].name, "job1")
                 self.assertEqual(probed[1], probed[0].parent)
+
+    def test_darwin_output_overlap_uses_nearest_existing_ancestor_case_sensitivity(self):
+        output = PurePosixPath("/root/.WORKBENCH/job1")
+        storage = PurePosixPath("/root/.workbench")
+        for case_sensitive, overlaps in ((0, True), (1, False)):
+            with self.subTest(case_sensitive=case_sensitive):
+                pathconf = mock.Mock(side_effect=[FileNotFoundError(str(output)), case_sensitive])
+                darwin_os = SimpleNamespace(path=posixpath, fspath=os.fspath, pathconf=pathconf)
+                with mock.patch.object(jobs, "Path", PurePosixPath), \
+                     mock.patch.object(jobs, "sys", SimpleNamespace(platform="darwin")), \
+                     mock.patch.object(jobs, "os", darwin_os), \
+                     mock.patch.object(control, "_normalize_platform_root_alias", side_effect=lambda path: path):
+                    self.assertIs(jobs._output_paths_overlap(output, storage), overlaps)
+                self.assertEqual(pathconf.call_args_list, [mock.call(output, 11), mock.call(output.parent, 11)])
 
     def one(self, *, check_subtitles=False):
         spec = importlib.util.spec_from_file_location("h3_cli_r7p2", Path(__file__).parents[1] / "h3ref.py")

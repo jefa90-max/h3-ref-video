@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,15 +61,32 @@ class RunEightPassTwo(unittest.TestCase):
         jobs.write_json(self.frame_edit, pending)
         return pending
 
-    def segment_draft(self, staged_record, **fields):
-        pending = {"number": 1, "revision": REVISION, "previous": {}, **fields}
+    def segment_draft(self, staged_record, *, revision=REVISION, **fields):
+        pending = {"number": 1, "revision": revision, "previous": {}, **fields}
         jobs.write_json(self.segment_edit, pending)
-        staged = film.Job(self.inputs / f"segment-{REVISION}")
+        staged = film.Job(self.inputs / f"segment-{revision}")
         (staged.dir / "clips").mkdir(exist_ok=True)
         if staged_record is not None:
             staged.put("segs", "0", **staged_record)
-        request = {**self.request, "operation": "segment", "segment": 1, "segment_revision": REVISION}
+        request = {**self.request, "operation": "segment", "segment": 1, "segment_revision": revision}
         return request, pending, staged
+
+    def segment_with_staged_clip(self, *, publishing):
+        self.clip.write_bytes(b"live clip")
+        request, pending, staged = self.segment_draft(
+            {"task": "accepted", "cny": 1}, publishing=publishing, generated=True,
+            revision=REVISION if publishing else "b" * 32, version=segments.clip_version(self.clip, self.out),
+        )
+        candidate = staged.dir / "clips" / self.clip.name
+        candidate.write_bytes(b"staged clip")
+        tail = candidate.with_name(self.tail.name)
+        tail.write_bytes(b"staged tail")
+        if publishing:
+            backup = staged.dir / "previous-seg1.mp4"
+            backup.write_bytes(self.clip.read_bytes())
+            pending["files"] = {"clips/seg1.mp4": {"previous": str(backup), "next": str(candidate)}}
+            jobs.write_json(self.segment_edit, pending)
+        return request, candidate, tail
 
     def one(self):
         spec = importlib.util.spec_from_file_location("run8_p2_cli", Path(__file__).resolve().parents[1] / "h3ref.py")
@@ -139,6 +157,65 @@ class RunEightPassTwo(unittest.TestCase):
             segments.regenerate(request)
         self.assertFalse(self.clip.exists())
         self.assertFalse(json.loads(self.segment_edit.read_bytes())["publishing"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe are required")
+    def test_segment_publish_resume_retries_audio_only_staged_mp4(self):
+        request, candidate, tail = self.segment_with_staged_clip(publishing=True)
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc",
+             "-t", "0.2", "-c:a", "aac", str(candidate)],
+            check=True, capture_output=True, timeout=30,
+        )
+        self.assertGreater(media.duration(candidate), 0)
+        self.assertEqual(media.duration(candidate, require_video=True), 0)
+
+        with mock.patch.object(film, "gen_segment", wraps=film.gen_segment) as generate, \
+             mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}) as poll, \
+             self.assertRaises(RuntimeError):
+            segments.regenerate(request)
+        generate.assert_called_once()
+        self.assertIs(generate.call_args.kwargs["retry_download"], True)
+        poll.assert_called_once_with("accepted")
+        self.assertFalse(tail.exists())
+        self.assertEqual(self.clip.read_bytes(), b"live clip")
+        self.assertFalse(json.loads(self.segment_edit.read_bytes()).get("applied"))
+
+    def test_segment_corrupt_duration_repolls_and_rolls_back_expired_publication(self):
+        for publishing in (False, True):
+            with self.subTest(publishing=publishing):
+                request, candidate, tail = self.segment_with_staged_clip(publishing=publishing)
+                if publishing:
+                    self.clip.write_bytes(b"partially published clip")
+                probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="seg1.mp4: Invalid NAL unit")
+                with mock.patch.object(media, "duration", side_effect=probe_error) as probe, \
+                     mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired"}) as poll, \
+                     mock.patch.object(film, "gen_segment", wraps=film.gen_segment) as generate:
+                    with self.assertRaises(RuntimeError):
+                        segments.regenerate(request)
+                self.assertEqual(probe.call_args_list, [mock.call(candidate, require_video=True)] * 2)
+                generate.assert_called_once()
+                self.assertIs(generate.call_args.kwargs["retry_download"], True)
+                poll.assert_called_once_with("accepted")
+                self.assertFalse(tail.exists())
+                self.assertTrue(film.Job(candidate.parent.parent).state["segs"]["0"]["terminal_failed"])
+                self.assertEqual(self.clip.read_bytes(), b"live clip")
+                self.assertFalse(json.loads(self.segment_edit.read_bytes())["publishing"])
+
+    def test_segment_environmental_duration_error_leaves_staged_media(self):
+        for publishing in (False, True):
+            with self.subTest(publishing=publishing):
+                request, candidate, tail = self.segment_with_staged_clip(publishing=publishing)
+                probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="ffprobe: Permission denied")
+                with mock.patch.object(media, "duration", side_effect=probe_error) as probe, \
+                     mock.patch.object(film, "gen_segment") as generate, \
+                     self.assertRaises(subprocess.CalledProcessError) as raised:
+                    segments.regenerate(request)
+                self.assertIs(raised.exception, probe_error)
+                probe.assert_called_once_with(candidate, require_video=True)
+                generate.assert_not_called()
+                self.assertEqual(candidate.read_bytes(), b"staged clip")
+                self.assertEqual(tail.read_bytes(), b"staged tail")
+                self.assertEqual(self.clip.read_bytes(), b"live clip")
 
     def test_f04_paid_frame_conflicts_with_new_billing_or_metric_types(self):
         for previous, live in (
@@ -261,6 +338,86 @@ class RunEightPassTwo(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "时长"):
                 self.one()
         self.assertFalse(target.exists())
+
+    def test_one_corrupt_duration_in_download_recovery_repolls(self):
+        target = self.out / "clip.mp4"
+        target.write_bytes(b"corrupt clip")
+        jobs.write_json(self.job.file, {
+            "task": "accepted", "media_task": "accepted", "phase": "download",
+            "cny": 1, "billing_complete": True, "billed_task": "accepted",
+        })
+
+        def poll(task):
+            self.assertFalse(target.exists())
+            return {"state": "done", "cny": 1, "url": "fixture"}
+
+        probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="clip.mp4: Invalid NAL unit")
+        with mock.patch.object(rh, "poll", side_effect=poll) as remote, \
+             mock.patch.object(http, "download", side_effect=lambda _, path: path.write_bytes(b"replacement")), \
+             mock.patch.object(media, "duration", side_effect=[probe_error, 8]):
+            self.one()
+        remote.assert_called_once_with("accepted")
+        self.assertEqual(target.read_bytes(), b"replacement")
+        saved = json.loads(self.job.file.read_bytes())
+        self.assertEqual(saved["file"], str(target))
+        self.assertEqual(saved["cny"], 1)
+
+    def test_one_corrupt_duration_after_failed_poll_settles_task(self):
+        target = self.out / "clip.mp4"
+        target.write_bytes(b"corrupt clip")
+        jobs.write_json(self.job.file, {"task": "accepted", "media_task": "accepted", "phase": "download"})
+        probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="clip.mp4: Invalid NAL unit")
+        with mock.patch.object(rh, "poll", return_value={"state": "failed", "error": "expired", "cny": 1}), \
+             mock.patch.object(media, "duration", side_effect=probe_error), self.assertRaises(RuntimeError):
+            self.one()
+        self.assertFalse(target.exists())
+        saved = json.loads(self.job.file.read_bytes())
+        self.assertTrue(saved["terminal_failed"])
+        self.assertEqual(saved["cny"], 1)
+        self.assertIsNone(saved["file"])
+
+    def test_one_corrupt_duration_after_publication_cleans_up_download(self):
+        target = self.out / "clip.mp4"
+        jobs.write_json(self.job.file, {"task": "accepted"})
+        probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="clip.mp4: Invalid NAL unit")
+        with mock.patch.object(rh, "poll", return_value={"state": "done", "cny": 1, "url": "fixture"}), \
+             mock.patch.object(http, "download", side_effect=lambda _, path: path.write_bytes(b"corrupt clip")), \
+             mock.patch.object(media, "duration", side_effect=probe_error), self.assertRaises(RuntimeError):
+            self.one()
+        self.assertFalse(target.exists())
+        saved = json.loads(self.job.file.read_bytes())
+        self.assertEqual(saved["phase"], "download")
+        self.assertEqual(saved["cny"], 1)
+        self.assertIsNone(saved["file"])
+
+    def test_one_environmental_duration_error_preserves_paid_clip(self):
+        target = self.out / "clip.mp4"
+        for phase in ("download recovery", "failed poll", "published download"):
+            with self.subTest(phase=phase):
+                initial = {"task": "accepted"}
+                if phase == "published download":
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(b"paid clip")
+                    initial.update(media_task="accepted", phase="download", cny=1)
+                    if phase == "download recovery":
+                        initial["billing_complete"] = True
+                jobs.write_json(self.job.file, initial)
+                finished = {"state": "done", "cny": 1, "url": "fixture"}
+                failed = {"state": "failed", "error": "expired", "cny": 1}
+                probe_error = subprocess.CalledProcessError(1, "ffprobe", stderr="ffprobe: Permission denied")
+                with mock.patch.object(rh, "poll", return_value=failed if phase == "failed poll" else finished) as poll, \
+                     mock.patch.object(http, "download", side_effect=lambda _, path: path.write_bytes(b"paid clip")), \
+                     mock.patch.object(media, "duration", side_effect=probe_error) as probe, \
+                     self.assertRaises(subprocess.CalledProcessError) as raised:
+                    self.one()
+                self.assertIs(raised.exception, probe_error)
+                probe.assert_called_once_with(target, require_video=True)
+                self.assertEqual(poll.call_count, 0 if phase == "download recovery" else 1)
+                self.assertEqual(target.read_bytes(), b"paid clip")
+                saved = json.loads(self.job.file.read_bytes())
+                self.assertEqual(saved["cny"], 1)
+                self.assertFalse(saved.get("terminal_failed"))
 
     def test_f14_diagnostic_truncation_does_not_fail_complete_session_query(self):
         manager = colab_runtime.ColabRuntimeManager(self.out)
